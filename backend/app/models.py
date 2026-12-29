@@ -469,3 +469,15 @@ class ModelEvaluation(Base):
     dataset_fingerprint: Mapped[str] = mapped_column(String(64))
     metrics: Mapped[dict[str, Any]] = mapped_column(JSON)
     evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class GuestAccessPolicy(Base):
+    """Super Admin policy for anonymous, read-only public exploration."""
+    __tablename__ = "guest_access_policy"
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    public_modules: Mapped[list[str]] = mapped_column(JSON, default=list)
+    requests_per_minute: Mapped[int] = mapped_column(Integer, default=60)
+    session_minutes: Mapped[int] = mapped_column(Integer, default=240)
+    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

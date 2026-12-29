@@ -5,13 +5,23 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 from sqlalchemy import select
 
-from app.models import NotificationDelivery, User
+from app.integrations import ensure_catalog
+from app.models import ApiIntegration, NotificationDelivery, User
 from tests.conftest import register
 
 
 def client_for(app):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                              headers={"X-FG-Request": "web"})
+
+
+def enable_test_integration(api_app, key):
+    with api_app.state.test_session_factory() as db:
+        ensure_catalog(db)
+        integration = db.get(ApiIntegration, key)
+        integration.enabled = True
+        integration.auth_type = "none"
+        db.commit()
 
 
 def test_liveness(api_app):
@@ -143,7 +153,8 @@ def test_role_protected_warning_approval_and_in_app_delivery(api_app):
             assert approved.status_code == 200, approved.text
             assert approved.json()["alert"]["state"] == "active"
             assert approved.json()["in_app_recipient_count"] == 1
-            public = await client.get("/api/v1/alerts/public")
+            guest = (await client.post("/api/v1/public/session")).json()["session_token"]
+            public = await client.get("/api/v1/alerts/public", headers={"X-FG-Guest-Session": guest})
             assert len(public.json()["alerts"]) == 1
             notifications = await client.get("/api/v1/notifications", headers=headers)
             assert len(notifications.json()) == 1
@@ -210,12 +221,13 @@ def test_phone_verification_and_sms_preferences_are_persisted(api_app, monkeypat
     import app.main as main_module
     sent_messages = []
 
-    async def fake_send_sms(phone_number, message):
+    async def fake_send_sms(phone_number, message, integration=None):
         sent_messages.append((phone_number, message))
         return "sms-provider:accepted"
 
-    monkeypatch.setattr(main_module, "sms_configured", lambda: True)
+    monkeypatch.setattr(main_module, "sms_configured", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(main_module, "send_sms", fake_send_sms)
+    enable_test_integration(api_app, "africas_talking")
 
     async def scenario():
         async with client_for(api_app) as client:
@@ -245,12 +257,13 @@ def test_phone_verification_expires_after_five_wrong_codes(api_app, monkeypatch)
     import app.main as main_module
     sent_messages = []
 
-    async def fake_send_sms(phone_number, message):
+    async def fake_send_sms(phone_number, message, integration=None):
         sent_messages.append(message)
         return "sms-provider:accepted"
 
-    monkeypatch.setattr(main_module, "sms_configured", lambda: True)
+    monkeypatch.setattr(main_module, "sms_configured", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(main_module, "send_sms", fake_send_sms)
+    enable_test_integration(api_app, "africas_talking")
 
     async def scenario():
         async with client_for(api_app) as client:
@@ -276,7 +289,7 @@ def test_alert_approval_queues_sms_for_verified_opted_in_recipient(api_app, monk
     import app.tasks as task_module
 
     queued = []
-    monkeypatch.setattr(main_module, "sms_configured", lambda: True)
+    monkeypatch.setattr(main_module, "sms_configured", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(task_module.deliver_alert_sms, "delay",
                         lambda alert_id, user_id: queued.append((alert_id, user_id)))
 
@@ -324,7 +337,9 @@ def test_location_search_is_explicitly_disabled_without_provider(api_app):
         settings.geocoder_provider = "none"
         try:
             async with client_for(api_app) as client:
-                response = await client.get("/api/v1/locations/search?q=Hola%20Kenya")
+                guest = (await client.post("/api/v1/public/session")).json()["session_token"]
+                response = await client.get("/api/v1/locations/search?q=Hola%20Kenya",
+                                            headers={"X-FG-Guest-Session": guest})
                 assert response.status_code == 503
                 assert "not configured" in response.json()["detail"]
         finally:
@@ -343,7 +358,7 @@ def test_cookie_refresh_requires_browser_request_header(api_app):
 def test_weather_provider_response_persists_source_and_forecast(api_app, monkeypatch):
     from app.main import ATTRIBUTION
 
-    async def fake_forecast(latitude, longitude):
+    async def fake_forecast(latitude, longitude, *, endpoint_url=None):
         valid = datetime.now(timezone.utc)
         return {
             "provider": "Open-Meteo", "product_kind": "forecast_model",
@@ -378,7 +393,7 @@ def test_weather_provider_response_persists_source_and_forecast(api_app, monkeyp
 def test_glofas_modelled_discharge_is_persisted_and_location_scoped(api_app, monkeypatch):
     from app.main import RIVER_ATTRIBUTION, RIVER_PROVIDER_NAME
 
-    async def fake_river_discharge(latitude, longitude):
+    async def fake_river_discharge(latitude, longitude, *, endpoint_url=None, api_key=None, auth_field=None):
         return {
             "provider": RIVER_PROVIDER_NAME,
             "product_kind": "modelled_river_discharge",

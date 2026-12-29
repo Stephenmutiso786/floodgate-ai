@@ -420,3 +420,19 @@ class WeatherBundle(BaseModel):
     current: dict[str, Any]
     hourly: list[dict[str, Any]]
     stale_after_minutes: int = 90
+
+
+class GuestAccessSettingsUpdate(BaseModel):
+    enabled: bool
+    public_modules: list[str] = Field(max_length=12)
+    requests_per_minute: int = Field(ge=5, le=300)
+    session_minutes: int = Field(ge=15, le=1440)
+
+    @field_validator("public_modules")
+    @classmethod
+    def only_supported_public_modules(cls, value: list[str]) -> list[str]:
+        allowed = {"dashboard", "map", "alerts", "weather", "predictions", "agriculture", "education"}
+        cleaned = [item.strip().lower() for item in value]
+        if len(cleaned) != len(set(cleaned)) or any(item not in allowed for item in cleaned):
+            raise ValueError("Choose unique supported public modules.")
+        return cleaned

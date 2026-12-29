@@ -1,0 +1,205 @@
+import React, { useEffect, useState } from 'react';
+import { MapContainer, TileLayer, CircleMarker, Popup, useMapEvents } from 'react-leaflet';
+import { Activity, ArrowRight, Bell, BookOpen, CloudRain, Compass, Droplets, Gauge, Globe2, Leaf, LockKeyhole, MapPin, Search, ShieldAlert, Users, Waves } from 'lucide-react';
+
+const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+const MODULES = [
+  ['overview', 'Situation overview', Activity], ['map', 'Live map', Globe2],
+  ['alerts', 'Public alerts', Bell], ['weather', 'Weather', CloudRain],
+  ['predictions', 'Forecasting', Gauge], ['agriculture', 'Agriculture & livestock', Leaf],
+  ['education', 'Preparedness', BookOpen],
+];
+
+async function read(response) {
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.detail || `Request failed (${response.status}).`);
+  return body;
+}
+
+function PickPoint({ onPick }) {
+  useMapEvents({ click(event) { onPick(event.latlng.lat, event.latlng.lng); } });
+  return null;
+}
+
+function fmt(value) {
+  if (!value) return 'Time unavailable';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Time unavailable' : date.toLocaleString();
+}
+
+export default function GuestExperience({ onRequestAuth }) {
+  const [screen, setScreen] = useState('landing');
+  const [section, setSection] = useState('overview');
+  const [policy, setPolicy] = useState(null);
+  const [policyError, setPolicyError] = useState('');
+  const [guestToken, setGuestToken] = useState(() => sessionStorage.getItem('fg-guest-session'));
+  const [alerts, setAlerts] = useState([]);
+  const [alertState, setAlertState] = useState('loading');
+  const [prediction, setPrediction] = useState(null);
+  const [weather, setWeather] = useState(null);
+  const [weatherState, setWeatherState] = useState('idle');
+  const [coords, setCoords] = useState([-1.2864, 36.8172]);
+  const [place, setPlace] = useState('Nairobi');
+  const [query, setQuery] = useState('');
+  const [matches, setMatches] = useState([]);
+  const [message, setMessage] = useState('');
+  const [guestExpiresAt, setGuestExpiresAt] = useState(() => Number(sessionStorage.getItem('fg-guest-expires-at')) || null);
+  const [clockNow, setClockNow] = useState(Date.now());
+
+  useEffect(() => {
+    let alive = true;
+    fetch(`${API}/api/v1/public/access`).then(read).then(async (data) => {
+      if (!alive) return;
+      setPolicy(data);
+      if (!data.enabled) return;
+      const savedToken = sessionStorage.getItem('fg-guest-session');
+      const savedExpiry = Number(sessionStorage.getItem('fg-guest-expires-at'));
+      if (savedToken && savedExpiry > Date.now() + 5000) {
+        setGuestToken(savedToken);
+        setGuestExpiresAt(savedExpiry);
+        return;
+      }
+      try {
+        const session = await read(await fetch(`${API}/api/v1/public/session`, { method: 'POST' }));
+        if (!alive) return;
+        const expiry = new Date(session.expires_at).getTime();
+        sessionStorage.setItem('fg-guest-session', session.session_token);
+        sessionStorage.setItem('fg-guest-expires-at', String(expiry));
+        setGuestToken(session.session_token);
+        setGuestExpiresAt(expiry);
+      } catch (error) {
+        if (alive) setMessage(error.message);
+      }
+    }).catch((error) => { if (alive) { setPolicyError(error.message); setPolicy({ enabled: false, public_modules: [] }); } });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!policy?.enabled || !policy.public_modules?.includes('alerts')) { setAlertState('disabled'); return; }
+    if (!guestToken) return;
+    let alive = true;
+    fetch(`${API}/api/v1/alerts/public`, { headers: { 'X-FG-Guest-Session': guestToken } }).then(read).then((data) => {
+      if (alive) { setAlerts(data.alerts || []); setAlertState('ready'); }
+    }).catch((error) => { if (alive) { setMessage(error.message); setAlertState('error'); } });
+    return () => { alive = false; };
+  }, [guestToken, policy]);
+
+  useEffect(() => {
+    if (!policy?.enabled || !policy.public_modules?.includes('predictions') || !guestToken) return;
+    let alive = true;
+    fetch(`${API}/api/v1/public/predictions/status`, { headers: { 'X-FG-Guest-Session': guestToken } }).then(read).then((data) => { if (alive) setPrediction(data); })
+      .catch((error) => { if (alive) setPrediction({ available: false, message: error.message }); });
+    return () => { alive = false; };
+  }, [guestToken, policy]);
+
+  useEffect(() => {
+    if (screen !== 'explore' || !policy?.enabled || !policy.public_modules?.includes('weather') || !guestToken) return;
+    let alive = true;
+    setWeatherState('loading');
+    const [latitude, longitude] = coords;
+    fetch(`${API}/api/v1/public/weather?latitude=${latitude}&longitude=${longitude}`, { headers: { 'X-FG-Guest-Session': guestToken } }).then(read).then((data) => {
+      if (alive) { setWeather(data); setWeatherState('ready'); }
+    }).catch((error) => { if (alive) { setWeather(null); setWeatherState('error'); setMessage(error.message); } });
+    return () => { alive = false; };
+  }, [coords, guestToken, policy, screen]);
+
+  useEffect(() => {
+    if (screen !== 'explore' || !guestExpiresAt) return undefined;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setClockNow(now);
+      if (now >= guestExpiresAt) {
+        window.clearInterval(timer);
+        sessionStorage.removeItem('fg-guest-expires-at');
+        sessionStorage.removeItem('fg-guest-session');
+        setGuestToken(null);
+        setGuestExpiresAt(null);
+        setScreen('landing');
+        setMessage('Your guest Explore session expired. Start another session to continue browsing.');
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [guestExpiresAt, screen]);
+
+  async function startExplore() {
+    if (!policy?.enabled) return;
+    try {
+      let token = guestToken;
+      let expires = guestExpiresAt;
+      if (!token || !expires || expires <= Date.now() + 5000) {
+        const session = await read(await fetch(`${API}/api/v1/public/session`, { method: 'POST' }));
+        token = session.session_token;
+        expires = new Date(session.expires_at).getTime();
+        sessionStorage.setItem('fg-guest-session', token);
+        sessionStorage.setItem('fg-guest-expires-at', String(expires));
+        setGuestToken(token);
+        setGuestExpiresAt(expires);
+      }
+      setClockNow(Date.now());
+      setScreen('explore');
+    } catch (error) { setMessage(error.message); }
+  }
+
+  async function search(event) {
+    event.preventDefault();
+    if (query.trim().length < 3) return;
+    setMatches([]); setMessage('Searching public place names…');
+    try {
+      const data = await read(await fetch(`${API}/api/v1/locations/search?q=${encodeURIComponent(query.trim())}&limit=5`, { headers: guestToken ? { 'X-FG-Guest-Session': guestToken } : {} }));
+      setMatches(data.results || []);
+      if (data.results?.length) setSection('map');
+      setMessage(data.results?.length ? '' : 'No result returned. Select a point directly on the map.');
+    } catch (error) { setMessage(error.message); }
+  }
+
+  function selectPlace(item) {
+    const latitude = Number(item.latitude);
+    const longitude = Number(item.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+    setPlace(item.display_name || item.name || query.trim());
+    setCoords([latitude, longitude]);
+    setMatches([]);
+    setQuery(item.display_name || item.name || '');
+    setSection('map');
+    setScreen('explore');
+  }
+
+  function selectPoint(latitude, longitude) {
+    setCoords([Number(latitude.toFixed(4)), Number(longitude.toFixed(4))]);
+    setPlace('Selected map point');
+    setSection('map');
+  }
+
+  function auth(destination, reason, mode = 'login') {
+    onRequestAuth(destination, reason, mode);
+  }
+
+  if (screen === 'landing') return <main className="explore-landing">
+    <header className="explore-topbar"><a href="#home" className="explore-brand"><img src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>ENVIRONMENTAL INTELLIGENCE</small></span></a><nav aria-label="Public portal"><a href="#public-access">Public access</a><a href="#principles">Data principles</a><button className="enterprise-button" onClick={() => auth('Dashboard', 'Sign in to your FLOOD GATE account.')}>Sign in</button></nav></header>
+    <section className="explore-hero" id="home"><div className="explore-hero-copy"><p className="eyebrow"><i /> PUBLIC ENVIRONMENTAL INTELLIGENCE</p><h1>Understand the conditions.<br /><em>Make safer decisions.</em></h1><p className="explore-lede">Explore published flood warnings, source-attributed weather and preparedness information for Kenya. Browse first; create an account only when you need personal tools.</p><div className="explore-actions"><button className="enterprise-primary" disabled={policy === null || !policy.enabled} onClick={startExplore}>{policy === null ? 'Preparing public access…' : policy.enabled ? 'Explore FLOOD GATE' : 'Public access is paused'} <ArrowRight size={17} /></button><button className="enterprise-quiet" onClick={() => auth('Dashboard', 'Create an account for saved locations and personal alerts.', 'register')}>Create an account</button></div><p className="access-note">{message || (policy?.enabled ? 'No account required to explore public information.' : policyError || 'Public access is currently disabled by the platform administrator.')}</p></div>
+      <div className="explore-hero-brief"><div className="brief-top"><span>PUBLIC SITUATION BRIEF</span><span className="brief-live"><i /> LIVE PUBLIC FEED</span></div><div className="brief-number">{alertState === 'ready' ? String(alerts.length).padStart(2, '0') : alertState === 'loading' ? '—' : '—'}</div><p>active approved warnings</p><div className="brief-divider" /><div className="brief-row"><ShieldAlert size={17} /><span>Public warnings require authorized review.</span></div><div className="brief-row"><CloudRain size={17} /><span>Weather values show provider and retrieval time.</span></div><div className="brief-row"><LockKeyhole size={17} /><span>Private monitoring and administration stay protected.</span></div></div>
+    </section>
+    <section className="explore-capabilities" id="public-access"><div className="section-kicker">OPEN PUBLIC ACCESS</div><h2>Explore the information that is safe to share.</h2><div className="capability-grid">{[
+      [Globe2, 'Public map', 'Explore Kenya on a real interactive map and inspect weather at a location you choose.'],
+      [Bell, 'Approved alerts', 'Read active warnings published by authorized FLOOD GATE reviewers.'],
+      [CloudRain, 'Provider weather', 'Review a current forecast with provider attribution and model limitations.'],
+      [Leaf, 'Agriculture and livestock', 'Read general preparedness guidance. Private farm records and AI scans require an account.'],
+    ].map(([Icon, title, detail]) => <article className="capability" key={title}><Icon size={19} /><div><h3>{title}</h3><p>{detail}</p></div></article>)}</div></section>
+    <footer className="explore-footer" id="principles"><span>FLOOD GATE · National environmental intelligence</span><span>Public information is not an all-clear. Follow official emergency instructions.</span></footer>
+  </main>;
+
+  const enabled = (key) => Boolean(policy?.enabled && policy.public_modules?.includes(key));
+  const activeWarnings = alerts.filter((alert) => ['HIGH', 'VERY HIGH', 'EXTREME'].includes(alert.severity)).length;
+  const current = weather?.current || {};
+  const pageTitle = MODULES.find(([key]) => key === section)?.[1] || 'Situation overview';
+  const content = !enabled(section === 'overview' ? 'dashboard' : section) ? <section className="explore-panel"><div className="explore-empty"><LockKeyhole size={22} /><h2>This public module is unavailable</h2><p>The Super Admin has disabled guest access to this information.</p></div></section> : section === 'map' ? <div className="explore-map-layout"><section className="explore-panel explore-map-panel"><div className="explore-panel-head"><div><span className="section-kicker">GEOSPATIAL CONTEXT</span><h2>Kenya environmental map</h2><p>Base map and selected forecast point. No live station or risk overlay is published here.</p></div><span className="source-chip"><i /> Map tiles</span></div><form className="explore-search" onSubmit={search}><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search a town, county or place" aria-label="Search public location" /><button type="submit">Search</button></form>{matches.length > 0 && <div className="explore-search-results">{matches.map((item, index) => <button key={`${item.display_name}-${index}`} onClick={() => selectPlace(item)}>{item.display_name || item.name}<small>{Number(item.latitude).toFixed(4)}, {Number(item.longitude).toFixed(4)}</small></button>)}</div>}{message && <p className="explore-inline-status" role="status">{message}</p>}<div className="explore-leaflet"><MapContainer center={coords} zoom={6} scrollWheelZoom aria-label="Interactive public map of Kenya"><TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" /><PickPoint onPick={selectPoint} /><CircleMarker center={coords} radius={8} pathOptions={{ color: '#f4f5ef', weight: 2, fillColor: '#3aaf70', fillOpacity: 1 }}><Popup>{place}<br />Forecast query point</Popup></CircleMarker></MapContainer></div><p className="map-data-note">Map tiles © OpenStreetMap contributors. Selecting a point requests weather only; it does not indicate flood risk.</p></section><aside className="explore-panel explore-weather"><span className="section-kicker">WEATHER AT SELECTED POINT</span><h2>{place}</h2>{weatherState === 'loading' && <div className="explore-empty">Retrieving provider forecast…</div>}{weatherState === 'error' && <div className="explore-empty">{message || 'Provider forecast unavailable.'}</div>}{weatherState === 'ready' && <><div className="weather-primary"><b>{current.temperature_2m == null ? '—' : `${Math.round(current.temperature_2m)}°`}</b><span>temperature</span></div><dl className="weather-details"><div><dt><Droplets size={15} /> Rainfall</dt><dd>{current.precipitation == null ? '—' : `${current.precipitation} mm`}</dd></div><div><dt>Humidity</dt><dd>{current.relative_humidity_2m == null ? '—' : `${current.relative_humidity_2m}%`}</dd></div><div><dt>Wind</dt><dd>{current.wind_speed_10m == null ? '—' : `${current.wind_speed_10m} km/h`}</dd></div></dl><p className="data-provenance">{weather.provider} · retrieved {fmt(weather.retrieved_at)}<br />{weather.attribution}</p><p className="data-warning">{weather.warning}</p></>}</aside></div> : section === 'alerts' ? <section className="explore-panel"><div className="explore-panel-head"><div><span className="section-kicker">OFFICIAL PUBLICATIONS</span><h2>Active public warnings</h2><p>Only alerts approved by an authorized administrator are listed.</p></div><span className="source-chip">{alerts.length} active</span></div>{alertState === 'loading' ? <p className="explore-inline-status">Loading public warnings…</p> : alertState === 'error' ? <p className="explore-inline-status" role="alert">{message}</p> : alerts.length ? <div className="guest-alert-list">{alerts.map((alert) => <article key={alert.id}><span className={`guest-severity ${alert.severity?.toLowerCase().replaceAll(' ', '-')}`}>{alert.severity}</span><div><h3>{alert.title}</h3><p>{alert.area_label} · {fmt(alert.starts_at || alert.created_at)}</p><p>{alert.message}</p><p><b>Recommended action:</b> {alert.safety_action}</p><small>Source: {alert.information_source}</small></div></article>)}</div> : <div className="explore-empty"><ShieldAlert size={22} /><h3>No active approved warnings</h3><p>This means no warning is currently published to this feed. It is not a flood all-clear.</p></div>}</section> : section === 'weather' ? <section className="explore-panel"><div className="explore-panel-head"><div><span className="section-kicker">PROVIDER CONDITIONS</span><h2>Weather outlook</h2><p>Use the live map to choose another location.</p></div><button className="enterprise-button" onClick={() => setSection('map')}>Open map</button></div>{weatherState !== 'ready' ? <div className="explore-empty">{weatherState === 'loading' ? 'Retrieving forecast…' : weatherState === 'error' ? message : 'Open the map to request provider weather.'}</div> : <div className="weather-table-wrap"><table><thead><tr><th>Valid time</th><th>Rainfall</th><th>Rain chance</th><th>Temperature</th><th>Humidity</th></tr></thead><tbody>{(weather.hourly || []).slice(0, 12).map((row, index) => <tr key={`${row.valid_at}-${index}`}><td>{fmt(row.valid_at)}</td><td>{row.precipitation_mm ?? '—'} mm</td><td>{row.precipitation_probability ?? '—'}%</td><td>{row.temperature_c ?? '—'}°C</td><td>{row.relative_humidity_pct ?? '—'}%</td></tr>)}</tbody></table></div>}<p className="data-provenance">{weather?.provider || 'Provider unavailable'} · {weather?.attribution || 'Source attribution appears with retrieved provider data.'}</p><p className="data-warning">Forecast model values are not local gauge measurements or official flood warnings.</p></section> : section === 'predictions' ? <section className="explore-panel"><span className="section-kicker">MODEL GOVERNANCE</span><h2>Flood forecasting intelligence</h2><div className="model-status"><span className="model-status-dot" /><div><b>{prediction?.available ? 'Public model available' : 'No validated public prediction model'}</b><p>{prediction?.message || 'Checking public model status…'}</p></div></div><p className="data-warning">Current provider weather is available through the map. FLOOD GATE does not convert weather into a flood probability without a reviewed model and documented validation.</p></section> : section === 'agriculture' ? <section className="explore-panel"><span className="section-kicker">PUBLIC AGRICULTURAL INFORMATION</span><h2>Farm and livestock preparedness</h2><div className="public-guidance-grid"><article><Leaf size={19} /><h3>Crop health</h3><p>Inspect crops regularly, compare symptoms across plants and seek county extension advice before applying treatment.</p><button onClick={() => auth('Crop Scanner', 'Crop image scanning stores a private image and requires an account.')}>Open crop scanner <LockKeyhole size={14} /></button></article><article><Activity size={19} /><h3>Livestock health</h3><p>Separate animals with possible contagious symptoms and contact a qualified veterinary professional for assessment.</p><button onClick={() => auth('Livestock Health', 'Livestock assessments and animal records are private to your account.')}>Open health assistant <LockKeyhole size={14} /></button></article><article><Gauge size={19} /><h3>Farm outlook</h3><p>Farmer-facing yield estimates require a locally reviewed agricultural model and complete farm inputs.</p><button onClick={() => auth('Farm Predictions', 'Farm predictions use private farm records and require an account.')}>Open farm predictions <LockKeyhole size={14} /></button></article></div><p className="data-warning">General information only. This public page does not provide disease diagnosis, medicine or pesticide dosing.</p></section> : section === 'education' ? <section className="explore-panel"><span className="section-kicker">PREPAREDNESS</span><h2>Information for safer decisions</h2><div className="preparedness-list"><article><b>Before heavy rain</b><p>Identify safer routes and higher ground. Keep important documents and essential supplies accessible.</p></article><article><b>During flooding</b><p>Follow official county and national emergency instructions. Never walk or drive through moving floodwater.</p></article><article><b>Source awareness</b><p>Community reports may be unverified. Forecast output is not an official warning or an all-clear.</p></article></div></section> : <>
+    <div className="explore-stat-grid"><article><span>APPROVED PUBLIC WARNINGS</span><b>{alertState === 'ready' ? alerts.length : '—'}</b><small>{activeWarnings} high severity · authorized feed</small></article><article><span>FORECAST LOCATION</span><b>{weatherState === 'ready' && current.temperature_2m != null ? `${Math.round(current.temperature_2m)}°C` : '—'}</b><small>{weatherState === 'ready' ? `${place} · ${weather.provider}` : weatherState === 'loading' ? 'Provider request in progress' : 'Open map for a forecast'}</small></article><article><span>FLOOD PREDICTION MODEL</span><b>{prediction?.available ? 'Available' : 'Not deployed'}</b><small>Validated public model status</small></article><article><span>PERSONAL TOOLS</span><b>Sign-in required</b><small>Saved sites, reports and scans</small></article></div>
+    <div className="explore-dashboard-grid"><section className="explore-panel explore-map-panel"><div className="explore-panel-head"><div><span className="section-kicker">GEOGRAPHICAL CONTEXT</span><h2>Public monitoring map</h2><p>Choose a point to retrieve weather from the configured provider.</p></div><button className="enterprise-button" onClick={() => setSection('map')}>Open full map <ArrowRight size={15} /></button></div><div className="explore-leaflet overview-map"><MapContainer center={coords} zoom={5} scrollWheelZoom aria-label="Public environmental map of Kenya"><TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" /><PickPoint onPick={(lat, lon) => { selectPoint(lat, lon); }} /><CircleMarker center={coords} radius={7} pathOptions={{ color: '#f4f5ef', weight: 2, fillColor: '#3aaf70', fillOpacity: 1 }}><Popup>{place} · forecast query point</Popup></CircleMarker></MapContainer></div><p className="map-data-note">No operational station layer or flood-risk surface is configured for public display.</p></section><aside className="explore-rail"><section className="explore-panel"><div className="explore-panel-head"><div><span className="section-kicker">PUBLIC WARNING FEED</span><h2>Current alerts</h2></div><button className="enterprise-text" onClick={() => setSection('alerts')}>View all</button></div>{alertState === 'loading' ? <p className="explore-inline-status">Loading approved warnings…</p> : alerts.length ? alerts.slice(0, 4).map((alert) => <article className="brief-alert" key={alert.id}><span className={`alert-rail ${alert.severity?.toLowerCase().replaceAll(' ', '-')}`} /><div><b>{alert.title}</b><small>{alert.area_label} · {alert.severity} · {fmt(alert.starts_at || alert.created_at)}</small></div></article>) : <p className="explore-inline-status">No active approved warnings. This is not an all-clear.</p>}</section><section className="explore-panel"><span className="section-kicker">WEATHER PROVIDER</span><h2>{place}</h2>{weatherState === 'ready' ? <div className="weather-primary compact"><b>{current.temperature_2m == null ? '—' : `${Math.round(current.temperature_2m)}°C`}</b><span>{current.precipitation == null ? 'Rainfall unavailable' : `${current.precipitation} mm current precipitation`}</span><small>{weather.provider} · {fmt(weather.retrieved_at)}</small></div> : <p className="explore-inline-status">{weatherState === 'loading' ? 'Retrieving provider forecast…' : weatherState === 'error' ? message : 'Provider data not loaded.'}</p>}<button className="enterprise-button full" onClick={() => setSection('map')}>Select location</button></section><section className="explore-panel guest-protected"><div><LockKeyhole size={17} /><b>Personal monitoring</b></div><p>Save locations, subscribe to alerts, submit field reports and keep private farm records.</p><button className="enterprise-text" onClick={() => auth('Locations', 'Saved monitoring locations are private to your account.')}>Sign in for personal tools <ArrowRight size={14} /></button></section></aside></div>
+    <div className="explore-bottom-grid"><button onClick={() => setSection('predictions')}><Gauge size={19} /><span><b>Forecasting</b><small>{prediction?.available ? 'Public model available' : 'No validated flood model deployed'}</small></span><ArrowRight size={16} /></button><button onClick={() => setSection('agriculture')}><Leaf size={19} /><span><b>Agriculture and livestock</b><small>Public guidance and protected assessment tools</small></span><ArrowRight size={16} /></button><button onClick={() => setSection('education')}><BookOpen size={19} /><span><b>Preparedness resources</b><small>Source-aware information for safer decisions</small></span><ArrowRight size={16} /></button></div>
+  </>;
+
+  return <main className="explore-workspace">
+    <aside className="explore-sidebar"><a href="#home" className="explore-brand"><img src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>PUBLIC EXPLORE</small></span></a><div className="explore-sidebar-label">PUBLIC INTELLIGENCE</div><nav aria-label="Explore public information">{MODULES.map(([key, label, Icon]) => <button key={key} className={section === key ? 'selected' : ''} onClick={() => setSection(key)}><Icon size={17} /><span>{label}</span></button>)}</nav><div className="explore-sidebar-bottom"><div className="guest-indicator"><span /> Guest access</div><button onClick={() => auth('Dashboard', 'Sign in to access your personal FLOOD GATE workspace.')}><Users size={16} /> Sign in or register</button></div></aside>
+    <section className="explore-main"><header className="explore-console-header"><div className="explore-breadcrumb"><span>FLOOD GATE</span><i>/</i>{pageTitle}</div><div className="explore-header-actions"><label className="console-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') search(event); }} placeholder="Search public locations" aria-label="Search public locations" /><button onClick={search} aria-label="Search"><ArrowRight size={15} /></button></label><span className="public-mode-tag"><i /> PUBLIC MODE</span><button className="enterprise-button" onClick={() => auth('Dashboard', 'Sign in to access your account.')}>Sign in</button></div></header><div className="explore-content"><div className="explore-page-heading"><div><span className="section-kicker">PUBLIC ENVIRONMENTAL INTELLIGENCE</span><h1>{pageTitle}</h1><p>Public information and provider outputs are labeled with their source and limitations.</p></div><span className="guest-readonly"><LockKeyhole size={14} /> Read-only public access</span></div>{content}<footer className="explore-console-footer">FLOOD GATE · Public data does not replace emergency authority directions. <span>Guest session · {Math.max(0, Math.ceil((guestExpiresAt - clockNow) / 60000))} minutes remaining</span></footer></div></section>
+  </main>;
+}

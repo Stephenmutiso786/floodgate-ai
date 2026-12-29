@@ -3,6 +3,7 @@ import { MapContainer, TileLayer, CircleMarker, Popup, useMap, useMapEvents } fr
 import {
   Activity, Bell, CloudRain, Compass, Download, Droplets, Gauge, Globe2, Leaf,
   LocateFixed, LogOut, MapPin, Menu, Moon, Plus, RefreshCw, ShieldAlert, Sun,
+  LockKeyhole, PanelLeftClose, PanelLeftOpen, Search,
   Trash2, Users, Waves, X
 } from 'lucide-react';
 import {
@@ -10,6 +11,7 @@ import {
 } from 'recharts';
 import 'leaflet/dist/leaflet.css';
 import { AgricultureGovernance, ApiManagement, CropScanner, FarmPredictions, LivestockHealth } from './modules.jsx';
+import GuestExperience from './GuestExperience.jsx';
 
 const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
@@ -97,8 +99,8 @@ function MapView({ locations, selected, onSelect, onPick, center, markerKind = '
   </MapContainer>;
 }
 
-function AuthScreen({ onAuthenticated, notice, resetToken }) {
-  const [mode, setMode] = useState(resetToken ? 'reset' : 'login');
+function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClose, initialMode = 'login' }) {
+  const [mode, setMode] = useState(resetToken ? 'reset' : initialMode);
   const [form, setForm] = useState({ email: '', full_name: '', password: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -120,7 +122,9 @@ function AuthScreen({ onAuthenticated, notice, resetToken }) {
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }
   }
-  return <div className="auth-shell">
+  return <div className={`auth-shell ${modal ? 'auth-dialog-overlay' : ''}`} role={modal ? 'presentation' : undefined} onMouseDown={modal ? onClose : undefined}>
+    <div className={modal ? 'auth-dialog-content' : undefined} role={modal ? 'dialog' : undefined} aria-modal={modal ? 'true' : undefined} aria-labelledby={modal ? 'auth-dialog-title' : undefined} onMouseDown={modal ? (event) => event.stopPropagation() : undefined}>
+    {modal && <button className="auth-dialog-close" onClick={onClose} aria-label="Close sign in"><X size={18} /></button>}
     <header className="public-nav"><Brand /><span className="public-portal-pill">PUBLIC PORTAL</span><a href="#public-alerts">Active warnings</a><a href="#safety">Flood safety</a><a href="#about">How it works</a></header>
     <main className="auth-main">
       <section className="hero-copy"><div className="eyebrow"><span className="pulse" /> ENVIRONMENTAL MONITORING</div>
@@ -130,7 +134,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken }) {
         <div className="public-alerts" id="public-alerts"><h3><Bell size={17} /> Current public warnings</h3><PublicAlertList /></div>
       </section>
       <section className="auth-card"><div className="auth-tabs"><button className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>Sign in</button><button className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError(''); }}>Create account</button></div>
-        <h2>{mode === 'login' ? 'Welcome back' : mode === 'register' ? 'Create your account' : mode === 'forgot' ? 'Reset your password' : 'Choose a new password'}</h2><p className="subtext">{mode === 'login' ? 'Sign in to your FLOOD GATE workspace.' : mode === 'register' ? 'Your personal monitoring locations stay private to your account.' : mode === 'forgot' ? 'We will send a reset link if the account exists.' : 'Use a new password with at least 12 characters.'}</p>
+        <h2 id={modal ? 'auth-dialog-title' : undefined}>{mode === 'login' ? 'Welcome back' : mode === 'register' ? 'Create your account' : mode === 'forgot' ? 'Reset your password' : 'Choose a new password'}</h2><p className="subtext">{mode === 'login' ? 'Sign in to your FLOOD GATE workspace.' : mode === 'register' ? 'Your personal monitoring locations stay private to your account.' : mode === 'forgot' ? 'We will send a reset link if the account exists.' : 'Use a new password with at least 12 characters.'}</p>
         <form className="stack-form" onSubmit={submit}>
           {mode === 'register' && <Field label="Full name" value={form.full_name} onChange={(value) => setForm({ ...form, full_name: value })} required />}
           {mode !== 'reset' && <Field label="Email address" type="email" value={form.email} onChange={(value) => setForm({ ...form, email: value })} required />}
@@ -144,6 +148,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken }) {
       </section>
     </main>
     <PublicInfo />
+    </div>
   </div>;
 }
 
@@ -186,8 +191,14 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [resetToken, setResetToken] = useState(null);
+  const [guestAuthOpen, setGuestAuthOpen] = useState(false);
+  const [guestAuthMode, setGuestAuthMode] = useState('login');
+  const [guestAuthReason, setGuestAuthReason] = useState('');
   const [page, setPage] = useState('Dashboard');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  const [commandQuery, setCommandQuery] = useState('');
+  const [commandSearchOpen, setCommandSearchOpen] = useState(false);
   const [theme, setTheme] = useState('light');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -206,6 +217,7 @@ export default function App() {
   const [farmForm, setFarmForm] = useState({ name: '', county: '', crop_type: '', latitude: '', longitude: '', area_hectares: '' });
   const [reportForm, setReportForm] = useState({ location_name: '', county: '', latitude: '', longitude: '', rainfall_mm: '', river_level_m: '', notes: '' });
   const [admin, setAdmin] = useState({ overview: null, users: [], alerts: [], audit: [] });
+  const [guestSettings, setGuestSettings] = useState({ enabled: true, public_modules: ['dashboard', 'map', 'alerts', 'weather', 'predictions', 'agriculture', 'education'], requests_per_minute: 60, session_minutes: 240 });
   const [draft, setDraft] = useState({ area_label: '', severity: 'MODERATE', title: '', message: '', safety_action: '', information_source: '' });
   const [emailAlerts, setEmailAlerts] = useState(false);
   const [notificationPreferences, setNotificationPreferences] = useState({
@@ -231,7 +243,11 @@ export default function App() {
     : portalKey === 'administration' && user?.role === 'SUPER_ADMIN'
       ? [...PORTAL_NAV.administration, { page: 'Agriculture & livestock', label: 'Agriculture & livestock', icon: Leaf }, { page: 'API Management', label: 'API management', icon: Globe2 }]
       : PORTAL_NAV[portalKey];
-  const activeNavItem = portalNav.find((item) => item.page === page);
+  const administrationNav = user?.role === 'SUPER_ADMIN'
+    ? [...portalNav, { page: 'Access Management', label: 'Access management', icon: LockKeyhole }]
+    : portalNav;
+  const activeNavItem = administrationNav.find((item) => item.page === page);
+  const commandMatches = administrationNav.filter((item) => !commandQuery.trim() || `${item.label} ${item.page}`.toLowerCase().includes(commandQuery.trim().toLowerCase())).slice(0, 6);
   const selectedLocation = useMemo(() => locations.find((item) => item.id === selectedId) || locations[0] || null, [locations, selectedId]);
 
   function setSession(data) {
@@ -239,6 +255,23 @@ export default function App() {
     setToken(data.access_token);
     setUser(data.user);
     setNotice('');
+  }
+
+  function requestGuestAuth(destination = 'Dashboard', reason = '', mode = 'login') {
+    if (destination) sessionStorage.setItem('fg-return-to', destination);
+    setGuestAuthReason(reason);
+    setGuestAuthMode(mode);
+    setGuestAuthOpen(true);
+  }
+
+  function finishGuestAuth(data) {
+    const destination = sessionStorage.getItem('fg-return-to');
+    sessionStorage.removeItem('fg-return-to');
+    setSession(data);
+    const known = [...PORTAL_NAV.public, ...PORTAL_NAV.operations, ...PORTAL_NAV.administration,
+      { page: 'Agriculture & livestock' }, { page: 'API Management' }, { page: 'Access Management' }].map((item) => item.page);
+    setPage(destination && known.includes(destination) ? destination : 'Dashboard');
+    setGuestAuthOpen(false);
   }
 
   async function api(path, options = {}) {
@@ -417,6 +450,21 @@ export default function App() {
       }
     } catch (err) { showError(err.message); }
   }
+
+  async function loadGuestSettings() {
+    try { setGuestSettings(await api('/api/v1/admin/access-settings')); }
+    catch (err) { showError(err.message); }
+  }
+
+  async function saveGuestSettings(event) {
+    event.preventDefault(); setBusy(true);
+    try {
+      const saved = await api('/api/v1/admin/access-settings', { method: 'PUT', body: guestSettings });
+      setGuestSettings(saved);
+      flash('Guest Explore access policy saved and recorded in the audit log.');
+    } catch (err) { showError(err.message); }
+    finally { setBusy(false); }
+  }
   async function saveDraft(event) {
     event.preventDefault(); setBusy(true);
     try { const alert = await api('/api/v1/admin/alerts', { method: 'POST', body: draft }); setAdmin((value) => ({ ...value, alerts: [alert, ...value.alerts] })); setDraft({ area_label: '', severity: 'MODERATE', title: '', message: '', safety_action: '', information_source: '' }); flash('Warning saved as a draft. An administrator must approve it before publication.'); }
@@ -483,10 +531,11 @@ export default function App() {
   }
 
   useEffect(() => { if (page === 'Administration') loadAdmin(); }, [page, user?.role]);
+  useEffect(() => { if (page === 'Access Management' && user?.role === 'SUPER_ADMIN') loadGuestSettings(); }, [page, user?.role]);
   useEffect(() => { if (page === 'Research') loadResearch(); }, [page, user?.role]);
   useEffect(() => { if (token && isMonitor) loadAdmin(); }, [token, user?.role]);
   useEffect(() => {
-    if (user && !portalNav.some((item) => item.page === page)) {
+    if (user && !administrationNav.some((item) => item.page === page)) {
       setPage('Dashboard');
       setMenuOpen(false);
     }
@@ -495,7 +544,10 @@ export default function App() {
   const highCount = alerts.filter((alert) => ['HIGH', 'VERY HIGH', 'EXTREME'].includes(alert.severity)).length;
   const unreadCount = notifications.filter((item) => !item.read_at).length;
   if (authChecking) return <div className="loading-screen"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><p>Opening your FLOOD GATE workspace…</p></div>;
-  if (!user || !token) return <AuthScreen notice={notice} resetToken={resetToken} onAuthenticated={setSession} />;
+  if (!user || !token) {
+    if (resetToken) return <AuthScreen notice={notice} resetToken={resetToken} onAuthenticated={setSession} />;
+    return <><GuestExperience onRequestAuth={requestGuestAuth} />{guestAuthOpen && <AuthScreen modal initialMode={guestAuthMode} notice={guestAuthReason} onClose={() => setGuestAuthOpen(false)} onAuthenticated={finishGuestAuth} />}</>;
+  }
 
   let content;
   if (page === 'Dashboard' && portalKey === 'public') {
@@ -655,6 +707,17 @@ export default function App() {
   else if (page === 'API Management') content = user.role === 'SUPER_ADMIN'
     ? <ApiManagement api={api} busy={busy} flash={flash} showError={showError} />
     : <section className="panel"><Empty title="Super Admin access required" body="API credentials and integration controls are restricted to the Super Admin." /></section>;
+  else if (page === 'Access Management') content = user.role === 'SUPER_ADMIN' ? <>
+    <SectionHeading eyebrow="PUBLIC ACCESS POLICY" title="Guest Explore access" detail="Control which read-only public modules anonymous visitors can browse. Administrative and private APIs remain protected regardless of these settings." />
+    <section className="panel access-policy-panel"><form className="form-grid" onSubmit={saveGuestSettings}>
+      <label className="access-policy-toggle full-span"><input type="checkbox" checked={guestSettings.enabled} onChange={(event) => setGuestSettings({ ...guestSettings, enabled: event.target.checked })} /><span><b>Allow guest browsing</b><small>Visitors can explore approved public information without creating an account.</small></span></label>
+      <div className="access-module-grid full-span"><b>Public modules</b><p className="muted">Every public endpoint checks this policy on the backend.</p>{[['dashboard', 'Public dashboard'], ['map', 'Interactive public map'], ['alerts', 'Approved public alerts'], ['weather', 'Provider weather'], ['predictions', 'Prediction status'], ['agriculture', 'Agricultural guidance'], ['education', 'Preparedness resources']].map(([key, label]) => <label key={key}><input type="checkbox" checked={guestSettings.public_modules.includes(key)} onChange={(event) => setGuestSettings({ ...guestSettings, public_modules: event.target.checked ? [...guestSettings.public_modules, key] : guestSettings.public_modules.filter((item) => item !== key) })} /><span>{label}</span></label>)}</div>
+      <Field label="Anonymous request limit per IP per minute" type="number" min="5" max="300" value={guestSettings.requests_per_minute} onChange={(value) => setGuestSettings({ ...guestSettings, requests_per_minute: Number(value) })} required />
+      <Field label="Guest Explore session expiry (minutes)" type="number" min="15" max="1440" value={guestSettings.session_minutes} onChange={(value) => setGuestSettings({ ...guestSettings, session_minutes: Number(value) })} required />
+      <div className="full-span access-admin-note"><LockKeyhole size={17} /><span>Super Admin, administrator, research and personal APIs remain authenticated and role protected. Turning off guest browsing does not change signed-in permissions.</span></div>
+      <button className="primary form-submit" disabled={busy}>{busy ? 'Saving…' : 'Save access policy'}</button>
+    </form></section>
+  </> : <section className="panel"><Empty title="Access denied" body="Only the Super Admin can configure public guest access." /></section>;
   else if (page === 'Research') content = <>
     <SectionHeading eyebrow="RESEARCH WORKSPACE" title="Data and model evaluation" detail="The repository includes a provenance-gated research training pipeline. No sourced flood-event dataset or validated production model is currently configured." right={['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user.role) && <button className="secondary" onClick={loadResearch}><RefreshCw size={15} /> Refresh research</button>} />
     <div className="stats-grid"><Stat icon={Gauge} label="Prediction model" value="Unavailable" foot="No validated model deployed" /><Stat icon={CloudRain} label="Stored forecast locations" value={locations.length} foot="User-owned subscriptions" /><Stat icon={Waves} label="Available community reports" value={observations.length} foot="Unverified reports, not flood labels" /><Stat icon={ShieldAlert} label="Operational prediction" value="Disabled" foot="Warnings require human approval" /></div>
@@ -677,18 +740,19 @@ export default function App() {
     {isAdmin && <><section className="panel"><h3>Account access management</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Verified</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td>{target.full_name}<small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
     </>}</> : <section className="panel"><Empty title="Access denied" body="The administration workspace requires a monitoring officer or administrator role." /></section>;
 
-  return <div className={`workspace theme-${theme} portal-${portalKey}`}>
+  return <div className={`workspace theme-${theme} portal-${portalKey} ${navCollapsed ? 'nav-collapsed' : ''}`}>
     {menuOpen && <button className="sidebar-scrim" aria-label="Close portal navigation" onClick={() => setMenuOpen(false)} />}
     <aside className={`sidebar ${menuOpen ? 'mobile-open' : ''}`}>
       <Brand />
+      <button className="sidebar-collapse" onClick={() => setNavCollapsed((value) => !value)} aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'} title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}>{navCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}</button>
       <div className="portal-sidebar-head"><small>SECURE WORKSPACE</small><b>{portalTitle}</b><span>{portalMeta.subtitle}</span></div>
       <small className="nav-label">{portalMeta.section}</small>
       <nav className="portal-nav" aria-label={`${portalTitle} navigation`}>
-        {portalNav.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={`nav-item ${page === targetPage ? 'active' : ''}`} onClick={() => { setPage(targetPage); setMenuOpen(false); }}><Icon size={17} />{label}{targetPage === 'Alerts' && unreadCount > 0 && <span className="nav-count">{unreadCount}</span>}</button>)}
+        {administrationNav.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={`nav-item ${page === targetPage ? 'active' : ''}`} onClick={() => { setPage(targetPage); setMenuOpen(false); }}><Icon size={17} /><span>{label}</span>{targetPage === 'Alerts' && unreadCount > 0 && <span className="nav-count">{unreadCount}</span>}</button>)}
       </nav>
-      <div className="sidebar-bottom"><div className="user-mini"><div className="avatar">{user.full_name.slice(0, 1).toUpperCase()}</div><div><b>{user.full_name}</b><small>{user.role.replaceAll('_', ' ')}</small></div></div><button className="nav-item signout" onClick={signOut}><LogOut size={16} />Sign out</button></div>
+      <div className="sidebar-bottom"><div className="user-mini"><div className="avatar">{user.full_name.slice(0, 1).toUpperCase()}</div><div><b>{user.full_name}</b><small>{user.role.replaceAll('_', ' ')}</small></div></div><button className="nav-item signout" onClick={signOut}><LogOut size={16} /><span>Sign out</span></button></div>
     </aside>
-    <main className="main-content"><header className="topbar"><button className="nav-menu-button" title="Open portal navigation" aria-label="Open portal navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><Menu size={19} /></button><div className="crumb"><small>FLOOD GATE</small><span>/</span><small>{activeNavItem?.label || page}</small></div><div className="top-actions"><span className="role-pill">{portalTitle}</span><button className="theme-button" title="Change theme" onClick={() => setTheme((old) => old === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>{portalKey === 'public' && <button className="profile-button" title="Open alerts and preferences" onClick={() => setPage('Alerts')}><Bell size={17} />{unreadCount > 0 && <i />}</button>}</div></header>
+    <main className="main-content"><header className="topbar"><button className="nav-menu-button" title="Open portal navigation" aria-label="Open portal navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><Menu size={19} /></button><div className="crumb"><small>FLOOD GATE</small><span>/</span><small>{activeNavItem?.label || page}</small></div><div className="workspace-command-search"><Search size={15} /><input aria-label="Search workspace features" placeholder="Search features…" value={commandQuery} onFocus={() => setCommandSearchOpen(true)} onBlur={() => window.setTimeout(() => setCommandSearchOpen(false), 150)} onChange={(event) => { setCommandQuery(event.target.value); setCommandSearchOpen(true); }} onKeyDown={(event) => { if (event.key === 'Escape') { setCommandSearchOpen(false); setCommandQuery(''); } else if (event.key === 'Enter' && commandMatches[0]) { setPage(commandMatches[0].page); setCommandSearchOpen(false); setCommandQuery(''); } }} />{commandSearchOpen && <div className="workspace-search-results" role="listbox">{commandMatches.map((item) => <button key={item.page} role="option" aria-selected="false" onMouseDown={(event) => event.preventDefault()} onClick={() => { setPage(item.page); setCommandSearchOpen(false); setCommandQuery(''); }}><item.icon size={15} /><span>{item.label}</span><small>Open</small></button>)}{!commandMatches.length && <p>No matching workspace feature.</p>}</div>}</div><div className="top-actions"><span className="role-pill">{portalTitle}</span><button className="theme-button" title="Change theme" onClick={() => setTheme((old) => old === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>{portalKey === 'public' && <button className="profile-button" title="Open alerts and preferences" onClick={() => setPage('Alerts')}><Bell size={17} />{unreadCount > 0 && <i />}</button>}</div></header>
       <div className="page-container">{notice && <div className="toast success" role="status">{notice}<button onClick={() => setNotice('')}><X size={15} /></button></div>}{error && <div className="toast failure" role="alert">{error}<button onClick={() => setError('')}><X size={15} /></button></div>}{content}<footer className="app-footer">FLOOD GATE · Provider source and data freshness are shown with environmental information. Follow official emergency authority directions.</footer></div>
     </main>
   </div>;

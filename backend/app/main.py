@@ -13,7 +13,9 @@ import re
 from secrets import randbelow, token_urlsafe
 from typing import Any
 
+import jwt
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -29,6 +31,7 @@ from app.integrations import (AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADA
                               use_integration, validate_endpoint_url)
 from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
                         AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction,
+                        GuestAccessPolicy,
                         InAppNotification, ModelTrainingJob, ModelVersion,
                         LivestockAnimal, LivestockCareRecord, LivestockHealthAssessment,
                         ModelEvaluation, MonitoredLocation, NotificationDelivery, Observation,
@@ -56,10 +59,10 @@ from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
                          ModelReview, NotificationPreferences,
                          NotificationPreferencesUpdate, ObservationCreate, PasswordResetComplete,
                          PhoneVerificationConfirm, PhoneVerificationRequest,
-                         PasswordResetRequest, RefreshResponse, RoleUpdate,
+                         PasswordResetRequest, RefreshResponse, RoleUpdate, GuestAccessSettingsUpdate,
                          ResearchDatasetPublic, TrainingJobCreate, UserCreate, UserPublic, WeatherBundle)
 from app.security import (create_access_token, create_refresh_session,
-                          get_current_user, hash_password, opaque_hash,
+                          bearer, get_current_user, hash_password, opaque_hash,
                           require_roles, revoke_refresh_session,
                           rotate_refresh_session, verify_password,
                           DUMMY_PASSWORD_HASH)
@@ -69,6 +72,8 @@ ALERT_AUTHOR_ROLES = ("SUPER_ADMIN", "ADMIN", "MONITORING_OFFICER")
 RESEARCH_ROLES = ADMIN_ROLES + ("RESEARCHER",)
 RESEARCH_PROVENANCE_FIELDS = {"source_name", "source_url", "license", "geography", "period",
                               "label_definition", "sampling_method", "known_limitations"}
+PUBLIC_ACCESS_MODULES = ("dashboard", "map", "alerts", "weather", "predictions", "agriculture", "education")
+DEFAULT_PUBLIC_MODULES = list(PUBLIC_ACCESS_MODULES)
 
 
 @asynccontextmanager
@@ -116,7 +121,7 @@ app.add_middleware(
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-FG-Request"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-FG-Request", "X-FG-Guest-Session"],
 )
 app.add_middleware(SecurityHeadersMiddleware)
 
@@ -338,9 +343,19 @@ async def list_locations(user: User = Depends(get_current_user), db: Session = D
 
 
 @app.get("/api/v1/locations/search")
-async def search_location_names(request: Request, q: str = Query(min_length=3, max_length=160), limit: int = Query(default=5, ge=1, le=5)):
+async def search_location_names(request: Request, q: str = Query(min_length=3, max_length=160),
+                                limit: int = Query(default=5, ge=1, le=5),
+                                credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+                                db: Session = Depends(get_db)):
     # This is an explicit submit action, not client-side autocomplete. Nominatim's public
     # service is optional and globally throttled; coordinates can always be entered manually.
+    policy = _guest_policy(db)
+    _public_module(policy, "map")
+    await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
+    if credentials:
+        await get_current_user(credentials, db)
+    else:
+        _require_guest_session(request)
     if request:
         await enforce_rate_limit(request, "location-search", limit=10, window_seconds=60)
     results = await search_locations(q.strip(), limit)
@@ -775,7 +790,11 @@ async def list_predictions(location_id: int, user: User = Depends(get_current_us
 
 
 @app.get("/api/v1/alerts/public")
-async def public_alerts(db: Session = Depends(get_db)):
+async def public_alerts(request: Request, db: Session = Depends(get_db)):
+    policy = _guest_policy(db)
+    _public_module(policy, "alerts")
+    await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
+    _require_guest_session(request)
     now = utcnow()
     rows = db.scalars(select(Alert).where(Alert.state == "active").order_by(Alert.created_at.desc()).limit(200)).all()
     active = []
@@ -788,7 +807,7 @@ async def public_alerts(db: Session = Depends(get_db)):
             expires = alert.expires_at if alert.expires_at.tzinfo else alert.expires_at.replace(tzinfo=timezone.utc)
             if expires <= now:
                 continue
-        active.append(alert)
+        active.append(_public_alert_data(alert))
     return {"alerts": active, "source_policy": "Only alerts explicitly approved by an authorized administrator are public."}
 
 
@@ -989,11 +1008,143 @@ def _api_record(db: Session, key: str) -> ApiIntegration:
     return record
 
 
+def _guest_policy(db: Session) -> GuestAccessPolicy:
+    policy = db.get(GuestAccessPolicy, 1)
+    if policy is None:
+        policy = GuestAccessPolicy(id=1, enabled=True, public_modules=DEFAULT_PUBLIC_MODULES,
+                                   requests_per_minute=60, session_minutes=240)
+        db.add(policy)
+        db.commit()
+        db.refresh(policy)
+    return policy
+
+
+def _public_module(policy: GuestAccessPolicy, module: str) -> None:
+    if not policy.enabled or module not in (policy.public_modules or []):
+        raise HTTPException(status_code=403, detail="Guest access to this public module is disabled by the Super Admin.")
+
+
+def _public_alert_data(alert: Alert) -> dict[str, Any]:
+    # Only approved public-facing fields leave this boundary. In particular, do not
+    # disclose the private monitored-location id or internal reviewer/account ids.
+    return {
+        "id": alert.id, "area_label": alert.area_label, "severity": alert.severity,
+        "title": alert.title, "message": alert.message, "safety_action": alert.safety_action,
+        "information_source": alert.information_source, "state": "active",
+        "starts_at": alert.starts_at, "expires_at": alert.expires_at, "created_at": alert.created_at,
+    }
+
+
+def _guest_access_data(policy: GuestAccessPolicy) -> dict[str, Any]:
+    return {"enabled": policy.enabled, "public_modules": policy.public_modules or [],
+            "requests_per_minute": policy.requests_per_minute,
+            "session_minutes": policy.session_minutes, "administration_always_private": True}
+
+
+def _require_guest_session(request: Request) -> dict[str, Any]:
+    token = request.headers.get("x-fg-guest-session")
+    if not token:
+        raise HTTPException(status_code=401, detail="Start a public Explore session to continue.")
+    try:
+        claims = jwt.decode(token, settings.jwt_secret.get_secret_value(), algorithms=["HS256"])
+        if claims.get("type") != "guest" or claims.get("scope") != "public-explore":
+            raise jwt.InvalidTokenError("wrong token type")
+        return claims
+    except jwt.InvalidTokenError as error:
+        raise HTTPException(status_code=401, detail="The public Explore session is invalid or expired.") from error
+
+
+@app.post("/api/v1/public/session", status_code=status.HTTP_201_CREATED)
+async def create_guest_session(request: Request, db: Session = Depends(get_db)):
+    policy = _guest_policy(db)
+    await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
+    if not policy.enabled:
+        raise HTTPException(status_code=403, detail="Public Explore access is currently disabled.")
+    now = utcnow()
+    expires_at = now + timedelta(minutes=policy.session_minutes)
+    token = jwt.encode({
+        "type": "guest", "scope": "public-explore", "iat": now,
+        "exp": expires_at, "jti": token_urlsafe(18),
+    }, settings.jwt_secret.get_secret_value(), algorithm="HS256")
+    return {"session_token": token, "expires_at": expires_at, "session_minutes": policy.session_minutes}
+
+
+@app.get("/api/v1/public/access")
+async def public_access_configuration(request: Request, db: Session = Depends(get_db)):
+    policy = _guest_policy(db)
+    await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
+    return _guest_access_data(policy)
+
+
+@app.get("/api/v1/public/weather")
+async def public_weather_forecast(
+    request: Request,
+    latitude: float = Query(ge=-90, le=90),
+    longitude: float = Query(ge=-180, le=180),
+    db: Session = Depends(get_db),
+):
+    policy = _guest_policy(db)
+    _public_module(policy, "weather")
+    await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
+    _require_guest_session(request)
+    integration = _api_record(db, "open_meteo")
+    use_integration(integration, "guest_weather_forecast")
+    try:
+        data = await fetch_forecast(latitude, longitude, endpoint_url=integration.endpoint_url)
+    except ProviderUnavailable:
+        append_log(db, integration, "guest_weather_forecast", "failure",
+                   detail={"scope": "anonymous_public_forecast", "message": "Provider request failed."})
+        db.commit()
+        raise HTTPException(status_code=502, detail="The public weather provider is unavailable.")
+    append_log(db, integration, "guest_weather_forecast", "success", status_code=200,
+               detail={"scope": "anonymous_public_forecast"})
+    db.commit()
+    return {"status": "fresh", "provider": data["provider"], "product_kind": data["product_kind"],
+            "retrieved_at": data["retrieved_at"], "valid_at": data["valid_at"],
+            "attribution": data["attribution"], "current": data["current"],
+            "hourly": data["hourly"][:24],
+            "warning": "Forecast model output, not a local gauge measurement or official flood warning."}
+
+
+@app.get("/api/v1/public/predictions/status")
+async def public_prediction_status(request: Request, db: Session = Depends(get_db)):
+    policy = _guest_policy(db)
+    _public_module(policy, "predictions")
+    await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
+    _require_guest_session(request)
+    return {"available": False, "status": "no_validated_public_model",
+            "message": "No validated public flood probability model is currently deployed. FLOOD GATE will not display a fabricated prediction."}
+
+
 @app.get("/api/v1/admin/api-integrations")
 async def list_api_integrations(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
     ensure_catalog(db)
     records = list(db.scalars(select(ApiIntegration).order_by(ApiIntegration.category, ApiIntegration.display_name)).all())
     return [integration_public(record) for record in records]
+
+
+@app.get("/api/v1/admin/access-settings")
+async def get_access_settings(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
+    return _guest_access_data(_guest_policy(db))
+
+
+@app.put("/api/v1/admin/access-settings")
+async def update_access_settings(payload: GuestAccessSettingsUpdate,
+                                 actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                 db: Session = Depends(get_db)):
+    policy = _guest_policy(db)
+    policy.enabled = payload.enabled
+    policy.public_modules = payload.public_modules
+    policy.requests_per_minute = payload.requests_per_minute
+    policy.session_minutes = payload.session_minutes
+    policy.updated_by_id = actor.id
+    policy.updated_at = utcnow()
+    _audit(db, actor.id, "access.guest_settings_updated", "guest_access_policy", policy.id,
+           {"enabled": policy.enabled, "public_modules": policy.public_modules,
+            "requests_per_minute": policy.requests_per_minute, "session_minutes": policy.session_minutes})
+    db.commit()
+    db.refresh(policy)
+    return _guest_access_data(policy)
 
 
 @app.get("/api/v1/admin/agriculture/overview")
