@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" fill="none" role="img" aria-labelledby="title">
+  <title id="title">FLOOD GATE shield, dam and water logo</title>
+  <path d="M160 15 286 68l18 62-18 105-126 69L34 235l-18-105 18-62z" stroke="#17B827" stroke-opacity=".22" stroke-width="24" stroke-linejoin="round"/>
+  <path d="M160 15 286 68l18 62-18 105-126 69L34 235l-18-105 18-62z" stroke="#22C72B" stroke-width="13" stroke-linejoin="round"/>
+  <path d="M160 35 271 81l14 49-15 90-110 61L50 220l-15-90 14-49z" fill="#061D20" stroke="#087936" stroke-width="3" stroke-linejoin="round"/>
+
+  <!-- Connected rain and river monitoring signal -->
+  <path d="M108 92c13-22 32-33 52-33s39 11 52 33l-9 5c-11-17-26-24-43-24s-32 7-43 24z" fill="#7BFA42"/>
+  <path d="M126 108c9-17 21-26 34-26s25 9 34 26l-10 5c-6-11-14-17-24-17s-18 6-24 17z" fill="#45D53C"/>
+  <path d="M144 122c5-9 10-13 16-13s11 4 16 13l-9 4c-2-4-4-6-7-6s-5 2-7 6z" fill="#39BC3D"/>
+  <circle cx="160" cy="127" r="8" fill="#22D538"/>
+
+  <!-- Hills and horizon -->
+  <path d="m186 150 35-39 24 26 20-19 27 30v25H186z" fill="#128B3A"/>
+  <path d="m203 143 18-20 14 14 10-10 21 18" stroke="#69D22D" stroke-width="3" stroke-linejoin="round"/>
+
+  <!-- Concrete dam -->
+  <path d="M48 137h224v18H48z" fill="#D7E8F7"/>
+  <path d="M54 155h212l-13 72H67z" fill="#112B49" stroke="#7897B4" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M62 155h26l-8 77H55zM117 155h26l-5 79h-27zM176 155h26l6 79h-27zM232 155h26l11 77h-26z" fill="#B9CFE1" stroke="#EDF7FF" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M89 162h28v65H89zM144 162h32v66h-32zM201 162h30v67h-30z" fill="#063A6C"/>
+
+  <!-- Bright spillways -->
+  <path d="M96 166c9 5 10 14 2 21v28c0 12 7 17 16 23v14h18v-16c-12-8-14-14-14-25v-30c0-7-5-13-12-16z" fill="#08BDF2"/>
+  <path d="M151 166c9 5 10 14 2 21v34c0 12 7 18 16 23v8h18v-13c-12-8-14-15-14-27v-27c0-8-5-14-12-19z" fill="#13C9FF"/>
+  <path d="M207 166c9 5 10 14 2 21v31c0 12 7 18 16 23v11h18v-15c-12-8-14-15-14-27v-25c0-8-5-14-12-19z" fill="#087DED"/>
+  <path d="M103 175v27m55-27v34m56-34v31" stroke="#D9FFFF" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Green leaf shield accent -->
+  <path d="M237 231c0-37 22-64 60-75-2 36-19 65-53 78l-7-3z" fill="#36C92A" stroke="#08752E" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M242 230c16-20 31-39 49-58" stroke="#B8F65C" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Protective river waves -->
+  <path d="M31 226c38-17 66-12 100 4 35 17 59 19 94 2 26-12 47-11 68-1v27c-28-11-48-10-73 2-36 17-69 17-105 0-31-14-52-19-83-6z" fill="#0755C6" stroke="#063892" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M39 233c35-9 56-3 84 9 36 15 65 17 100 1 28-13 48-13 69-4" stroke="#51DFFF" stroke-width="6" stroke-linecap="round"/>
+  <path d="M30 250c34-11 56-5 84 8 38 17 69 18 106 2 29-12 48-11 72-1l-27 23-105 28-101-40z" fill="#0864D8" stroke="#06429D" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M57 257c33 2 54 15 82 21 28 6 52 3 82-7" stroke="#11C8FF" stroke-width="4" stroke-linecap="round"/>
+</svg>

@@ -158,7 +158,7 @@ function PublicInfo() {
   return <section className="public-info" id="about"><div><span className="eyebrow">HOW IT WORKS</span><h2>Traceable information for local decisions.</h2><p>Weather forecasts are labeled as model output. Community observations remain unverified reports. Only approved warnings appear publicly. FLOOD GATE does not claim a validated flood prediction model until a sourced event dataset has been evaluated.</p></div><div className="safety-box" id="safety"><h3>In an emergency</h3><p>Follow official instructions from county and national emergency authorities. Never cross moving floodwater or use an app forecast as an all-clear.</p></div></section>;
 }
 
-function Brand() { return <div className="brand"><div className="logo">FG</div><div><b>FLOOD GATE</b><small>ENVIRONMENTAL INTELLIGENCE</small></div></div>; }
+function Brand() { return <div className="brand"><img className="logo" src="/brand/flood-gate-mark.svg" alt="" /><div><b>FLOOD GATE</b><small>ENVIRONMENTAL INTELLIGENCE</small></div></div>; }
 function Field({ label, value, onChange, type = 'text', required = false, min, max, step, minLength, inputMode }) {
   return <label className="field">{label}<input type={type} inputMode={inputMode} value={value ?? ''} onChange={(e) => onChange(e.target.value)} required={required} min={min} max={max} step={step} minLength={minLength} /></label>;
 }
@@ -494,7 +494,7 @@ export default function App() {
 
   const highCount = alerts.filter((alert) => ['HIGH', 'VERY HIGH', 'EXTREME'].includes(alert.severity)).length;
   const unreadCount = notifications.filter((item) => !item.read_at).length;
-  if (authChecking) return <div className="loading-screen"><div className="logo">FG</div><p>Opening your FLOOD GATE workspace…</p></div>;
+  if (authChecking) return <div className="loading-screen"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><p>Opening your FLOOD GATE workspace…</p></div>;
   if (!user || !token) return <AuthScreen notice={notice} resetToken={resetToken} onAuthenticated={setSession} />;
 
   let content;
