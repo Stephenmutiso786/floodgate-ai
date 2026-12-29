@@ -19,6 +19,9 @@ depends_on = None
 
 def upgrade() -> None:
     bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        # Alembic creates this column as VARCHAR(32); this revision ID and the next are longer.
+        op.execute("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(64)")
     Base.metadata.create_all(bind=bind, checkfirst=True)
     with Session(bind=bind) as session:
         for item in CATALOG:
