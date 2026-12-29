@@ -188,7 +188,23 @@ class Farm(Base):
     latitude: Mapped[float] = mapped_column(Float)
     longitude: Mapped[float] = mapped_column(Float)
     area_hectares: Mapped[float | None] = mapped_column(Float, nullable=True)
+    boundary_points: Mapped[list[dict[str, float]] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FarmMedia(Base):
+    __tablename__ = "farm_media"
+    __table_args__ = (Index("ix_farm_media_owner_created", "owner_id", "created_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    farm_id: Mapped[int] = mapped_column(ForeignKey("farms.id", ondelete="CASCADE"), index=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    media_type: Mapped[str] = mapped_column(String(20), index=True)
+    mime_type: Mapped[str] = mapped_column(String(80))
+    file_name: Mapped[str] = mapped_column(String(180))
+    media_data: Mapped[bytes] = mapped_column(LargeBinary)
+    source_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
 class ApiIntegration(Base):

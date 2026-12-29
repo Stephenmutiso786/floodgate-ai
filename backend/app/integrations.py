@@ -51,10 +51,10 @@ CATALOG: tuple[dict[str, Any], ...] = (
      "test_url": None, "auth_type": "bearer", "secret_label": "OAuth access token", "default_enabled": False,
      "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
     {"key": "olympus_sms", "name": "Olympus SMS", "category": "SMS notifications",
-     "description": "Selected SMS provider. Connection setup is waiting for the official Olympus API documentation and sample request so the adapter can be implemented safely.",
-     "docs_url": "https://olympus-networks.com/bulk-sms/", "endpoint_url": None,
-     "test_url": None, "auth_type": "none", "secret_label": "Olympus API key", "default_enabled": False,
-     "modules": ["Flood alerts", "Phone verification", "Farmer alerts"], "integration_kind": "pending_adapter"},
+     "description": "Bearer credentials and the documented Contacts endpoint can be configured and checked here. The supplied documentation does not include the outbound SMS request, so alert and phone-verification delivery stays disabled until that contract is supplied.",
+     "docs_url": "https://sms.ots.co.ke/api/v3/contacts", "endpoint_url": "https://sms.ots.co.ke/api/v3/contacts",
+     "test_url": "https://sms.ots.co.ke/api/v3/contacts", "auth_type": "bearer", "secret_label": "Olympus API token", "default_enabled": False,
+     "modules": ["Provider connection check", "Phone book contacts"], "integration_kind": "pending_delivery"},
     {"key": "whatsapp_cloud", "name": "WhatsApp Cloud API", "category": "WhatsApp notifications",
      "description": "Meta WhatsApp Business Cloud API. Requires business approval and approved templates for production messaging.",
      "docs_url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/overview", "endpoint_url": "https://graph.facebook.com/v27.0/",
@@ -150,6 +150,14 @@ def ensure_catalog(db: Session) -> None:
                 health_status="available" if item["default_enabled"] else "not_configured",
             ))
             changed = True
+        elif (item["key"] == "olympus_sms" and not record.enabled and not record.secret_ciphertext):
+            # Migrate the former placeholder into the documented read-only Contacts API setup.
+            if record.endpoint_url != item["endpoint_url"] or record.auth_type != "bearer":
+                record.endpoint_url = item["endpoint_url"]
+                record.auth_type = "bearer"
+                record.auth_field = None
+                record.updated_at = utcnow()
+                changed = True
     # Retire the old catalogue integration without deleting its encrypted history.
     legacy_sms = db.get(ApiIntegration, "africas_talking")
     if legacy_sms:

@@ -76,12 +76,30 @@ class LocationPublic(BaseModel):
     created_at: datetime
 
 
+class FarmBoundaryPoint(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+
 class FarmCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     county: str = Field(min_length=2, max_length=100)
     crop_type: str | None = Field(default=None, max_length=80)
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
+    area_hectares: float | None = Field(default=None, gt=0, le=1_000_000)
+    boundary_points: list[FarmBoundaryPoint] = Field(default_factory=list, max_length=500)
+
+    @field_validator("boundary_points")
+    @classmethod
+    def validate_boundary_points(cls, value: list[FarmBoundaryPoint]) -> list[FarmBoundaryPoint]:
+        if value and len(value) < 3:
+            raise ValueError("A farm boundary needs at least three recorded corners.")
+        return value
+
+
+class FarmBoundaryUpdate(BaseModel):
+    boundary_points: list[FarmBoundaryPoint] = Field(min_length=3, max_length=500)
     area_hectares: float | None = Field(default=None, gt=0, le=1_000_000)
 
 
@@ -94,6 +112,19 @@ class FarmPublic(BaseModel):
     latitude: float
     longitude: float
     area_hectares: float | None
+    boundary_points: list[FarmBoundaryPoint] | None = None
+    created_at: datetime
+
+
+class FarmMediaPublic(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    farm_id: int
+    media_type: str
+    mime_type: str
+    file_name: str
+    source_name: str | None = None
+    source_url: str | None = None
     created_at: datetime
 
 

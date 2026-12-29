@@ -10,6 +10,7 @@ import io
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from PIL import Image, ImageOps, UnidentifiedImageError
 from secrets import randbelow, token_urlsafe
 from typing import Any
@@ -36,7 +37,7 @@ from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, A
                         GuestAccessPolicy,
                         InAppNotification, ModelTrainingJob, ModelVersion,
                         LivestockAnimal, LivestockCareRecord, LivestockHealthAssessment,
-                        UserProfileImage,
+                        FarmMedia, UserProfileImage,
                         ModelEvaluation, MonitoredLocation, NotificationDelivery, Observation,
                         PhoneVerification,
                         RiverDischargeForecast,
@@ -54,7 +55,7 @@ from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
                          AgriculturePredictionCreate, AgriculturePredictionPublic,
                          AlertCreate, AiProviderConnectionRequest, ApiIntegrationUpdate, ApiMessage, AuthResponse,
                          CropScanPublic, CustomApiCreate, EmailTokenRequest,
-                         FarmCreate, FarmPublic,
+                         FarmBoundaryUpdate, FarmCreate, FarmMediaPublic, FarmPublic,
                          LivestockAnimalCreate, LivestockAnimalPublic,
                          LivestockAssessmentCreate, LivestockAssessmentPublic,
                          LivestockCareRecordCreate, LivestockCareRecordPublic,
@@ -678,6 +679,223 @@ async def create_farm(payload: FarmCreate, user: User = Depends(get_current_user
     db.commit()
     db.refresh(farm)
     return farm
+
+
+def _owned_farm(db: Session, farm_id: int, user: User) -> Farm:
+    farm = db.scalar(select(Farm).where(Farm.id == farm_id, Farm.owner_id == user.id))
+    if not farm:
+        raise HTTPException(status_code=404, detail="Farm not found in this account.")
+    return farm
+
+
+def _latest_gibs_date_on_or_before(capabilities: bytes, requested_day: date) -> date | None:
+    root = ET.fromstring(capabilities)
+    for layer in root.iter():
+        if not layer.tag.endswith("Layer"):
+            continue
+        name = next((node.text for node in layer if node.tag.endswith("Name")), None)
+        if name != "VIIRS_SNPP_CorrectedReflectance_TrueColor":
+            continue
+        available: list[date] = []
+        for node in layer:
+            if not node.tag.endswith("Extent") or node.attrib.get("name", "").lower() != "time":
+                continue
+            for value in (node.text or "").split(","):
+                pieces = value.strip().split("/")
+                try:
+                    first = date.fromisoformat(pieces[0][:10])
+                    last = date.fromisoformat(pieces[1][:10]) if len(pieces) > 1 else first
+                except (ValueError, IndexError):
+                    continue
+                if first <= requested_day:
+                    available.append(min(last, requested_day))
+        return max(available) if available else None
+    return None
+
+
+def _is_nonempty_imagery(content: bytes) -> bool:
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            return not all(low == high for low, high in image.convert("RGB").getextrema())
+    except (UnidentifiedImageError, OSError, ValueError):
+        return False
+
+
+@app.put("/api/v1/farms/{farm_id}/boundary", response_model=FarmPublic)
+async def save_farm_boundary(farm_id: int, payload: FarmBoundaryUpdate,
+                             user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    farm = _owned_farm(db, farm_id, user)
+    farm.boundary_points = [point.model_dump() for point in payload.boundary_points]
+    if farm.area_hectares is None and payload.area_hectares is not None:
+        farm.area_hectares = payload.area_hectares
+    _audit(db, user.id, "farm.boundary_updated", "farm", farm.id,
+           {"corner_count": len(farm.boundary_points)})
+    db.commit()
+    db.refresh(farm)
+    return farm
+
+
+@app.get("/api/v1/farms/{farm_id}/media", response_model=list[FarmMediaPublic])
+async def list_farm_media(farm_id: int, user: User = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    _owned_farm(db, farm_id, user)
+    return list(db.scalars(select(FarmMedia).where(
+        FarmMedia.farm_id == farm_id, FarmMedia.owner_id == user.id
+    ).order_by(FarmMedia.created_at.desc())).all())
+
+
+@app.get("/api/v1/farms/{farm_id}/media/{media_id}/content")
+async def get_farm_media_content(farm_id: int, media_id: int,
+                                 user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    item = db.scalar(select(FarmMedia).where(
+        FarmMedia.id == media_id, FarmMedia.farm_id == farm_id, FarmMedia.owner_id == user.id
+    ))
+    if not item:
+        raise HTTPException(status_code=404, detail="Farm media not found in this account.")
+    return Response(item.media_data, media_type=item.mime_type, headers={
+        "Cache-Control": "private, no-store", "Content-Disposition": "inline",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@app.post("/api/v1/farms/{farm_id}/media", response_model=FarmMediaPublic,
+          status_code=status.HTTP_201_CREATED)
+async def upload_farm_media(farm_id: int, request: Request, file: UploadFile = File(...),
+                            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    farm = _owned_farm(db, farm_id, user)
+    await enforce_rate_limit(request, f"farm-media-upload:{user.id}", limit=12, window_seconds=3600)
+    content = await file.read(50 * 1024 * 1024 + 1)
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Farm media files are limited to 50 MB each.")
+    if not content:
+        raise HTTPException(status_code=422, detail="Choose a non-empty photo or video.")
+    declared = (file.content_type or "").lower()
+    if declared.startswith("image/"):
+        if len(content) > 8 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Farm photos are limited to 8 MB each.")
+        mime_type = _image_format(content, declared)
+        media_type = "photo"
+    elif declared in {"video/mp4", "video/webm", "video/quicktime"}:
+        valid_mp4 = len(content) >= 12 and content[4:8] == b"ftyp"
+        valid_webm = content.startswith(b"\x1aE\xdf\xa3")
+        if not (valid_mp4 or valid_webm):
+            raise HTTPException(status_code=415, detail="Upload a valid MP4, WebM or QuickTime video.")
+        mime_type = declared
+        media_type = "video"
+    else:
+        raise HTTPException(status_code=415, detail="Upload a JPEG, PNG, WebP photo or MP4, WebM or QuickTime video.")
+    recent_count = db.scalar(select(func.count(FarmMedia.id)).where(
+        FarmMedia.owner_id == user.id, FarmMedia.created_at >= utcnow() - timedelta(days=1)
+    )) or 0
+    if recent_count >= 20:
+        raise HTTPException(status_code=429, detail="This account can save up to 20 farm media items per day.")
+    requested_name = (file.filename or "farm-media").replace("\\", "/").split("/")[-1]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", requested_name)[:180] or "farm-media"
+    item = FarmMedia(farm_id=farm.id, owner_id=user.id, media_type=media_type,
+                     mime_type=mime_type, file_name=safe_name, media_data=content)
+    db.add(item)
+    db.flush()
+    _audit(db, user.id, "farm.media_uploaded", "farm_media", item.id,
+           {"farm_id": farm.id, "media_type": media_type, "size_bytes": len(content)})
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.post("/api/v1/farms/{farm_id}/satellite-snapshot", response_model=FarmMediaPublic,
+          status_code=status.HTTP_201_CREATED)
+async def capture_farm_satellite_snapshot(farm_id: int, request: Request,
+                                          observation_date: str | None = Query(default=None, max_length=10),
+                                          user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    farm = _owned_farm(db, farm_id, user)
+    await enforce_rate_limit(request, f"farm-satellite:{user.id}", limit=12, window_seconds=3600)
+    try:
+        day = date.fromisoformat(observation_date) if observation_date else utcnow().date() - timedelta(days=1)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="Satellite date must use YYYY-MM-DD.") from error
+    points = farm.boundary_points or []
+    if points:
+        longitudes = [float(point["longitude"]) for point in points]
+        latitudes = [float(point["latitude"]) for point in points]
+        west, east = min(longitudes), max(longitudes)
+        south, north = min(latitudes), max(latitudes)
+        if east - west < 0.04:
+            west -= 0.02
+            east += 0.02
+        if north - south < 0.04:
+            south -= 0.02
+            north += 0.02
+    else:
+        lat_radius = 0.08
+        lon_radius = lat_radius / max(0.25, math.cos(math.radians(farm.latitude)))
+        west, east = farm.longitude - lon_radius, farm.longitude + lon_radius
+        south, north = farm.latitude - lat_radius, farm.latitude + lat_radius
+    west, east = max(-180, west), min(180, east)
+    south, north = max(-90, south), min(90, north)
+    snapshot_url = "https://wvs.earthdata.nasa.gov/api/v1/snapshot"
+    params = {
+        "REQUEST": "GetSnapshot", "TIME": f"{day.isoformat()}T00:00:00Z",
+        "BBOX": f"{west:.6f},{south:.6f},{east:.6f},{north:.6f}",
+        "CRS": "EPSG:4326", "LAYERS": "VIIRS_SNPP_CorrectedReflectance_TrueColor",
+        "WRAP": "none", "FORMAT": "image/jpeg", "WIDTH": "1200", "HEIGHT": "900",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), follow_redirects=False) as client:
+            headers = {"Accept": "image/jpeg", "User-Agent": "FLOOD-GATE/1.0"}
+            response = await client.get(snapshot_url, params=params, headers=headers)
+            if response.status_code == 200 and response.headers.get("content-type", "").startswith("image/") and not _is_nonempty_imagery(response.content):
+                capabilities = await client.get(
+                    "https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi",
+                    params={"SERVICE": "WMS", "REQUEST": "GetCapabilities", "VERSION": "1.1.1"},
+                    headers={"Accept": "application/xml", "User-Agent": "FLOOD-GATE/1.0"},
+                )
+                if capabilities.status_code == 200:
+                    try:
+                        fallback_day = _latest_gibs_date_on_or_before(capabilities.content, day - timedelta(days=1))
+                    except ET.ParseError:
+                        fallback_day = None
+                    if fallback_day and fallback_day < day:
+                        day = fallback_day
+                        params["TIME"] = f"{day.isoformat()}T00:00:00Z"
+                        response = await client.get(snapshot_url, params=params, headers=headers)
+    except httpx.TransportError as error:
+        raise HTTPException(status_code=502, detail="NASA Worldview could not be reached. Try again later.") from error
+    if response.status_code != 200 or not response.headers.get("content-type", "").startswith("image/"):
+        raise HTTPException(status_code=502, detail="NASA has no satellite snapshot for that area and date yet.")
+    content = response.content
+    if not _is_nonempty_imagery(content):
+        raise HTTPException(status_code=502, detail="NASA returned no usable imagery for this area and date. Choose a different date or try again later.")
+    if len(content) > 12 * 1024 * 1024:
+        raise HTTPException(status_code=502, detail="NASA returned an unexpectedly large satellite image.")
+    mime_type = _image_format(content, response.headers.get("content-type", "").split(";", 1)[0])
+    if mime_type != "image/jpeg":
+        raise HTTPException(status_code=502, detail="NASA returned an unsupported satellite image format.")
+    item = FarmMedia(
+        farm_id=farm.id, owner_id=user.id, media_type="satellite", mime_type=mime_type,
+        file_name=f"nasa-worldview-{day.isoformat()}.jpg", media_data=content,
+        source_name=f"NASA GIBS / Worldview · imagery date {day.isoformat()}", source_url=str(response.url),
+    )
+    db.add(item)
+    db.flush()
+    _audit(db, user.id, "farm.satellite_snapshot_captured", "farm_media", item.id,
+           {"farm_id": farm.id, "observation_date": day.isoformat(), "source": "NASA GIBS"})
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.delete("/api/v1/farms/{farm_id}/media/{media_id}", response_model=ApiMessage)
+async def delete_farm_media(farm_id: int, media_id: int,
+                            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    item = db.scalar(select(FarmMedia).where(
+        FarmMedia.id == media_id, FarmMedia.farm_id == farm_id, FarmMedia.owner_id == user.id
+    ))
+    if not item:
+        raise HTTPException(status_code=404, detail="Farm media not found in this account.")
+    _audit(db, user.id, "farm.media_deleted", "farm_media", item.id, {"farm_id": farm_id})
+    db.delete(item)
+    db.commit()
+    return ApiMessage(message="Farm media deleted.")
 
 
 @app.delete("/api/v1/farms/{farm_id}", response_model=ApiMessage)
@@ -1749,8 +1967,10 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
                                  db: Session = Depends(get_db)):
     record = _api_record(db, integration_key)
     item = CATALOG_BY_KEY.get(integration_key, {})
+    if item.get("integration_kind") == "pending_delivery" and payload.enabled:
+        raise HTTPException(status_code=409, detail="Olympus credentials can be saved and its documented contacts endpoint tested, but SMS delivery stays disabled until the official send-message endpoint, fields and response contract are supplied.")
     if item.get("integration_kind") == "pending_adapter" and payload.enabled:
-        raise HTTPException(status_code=409, detail="Olympus SMS is selected, but its provider adapter cannot be enabled until the official API documentation and sample request are added.")
+        raise HTTPException(status_code=409, detail="This provider's adapter cannot be enabled until its official API documentation and sample request are added.")
     if item.get("integration_kind") == "reference_only" and payload.enabled:
         raise HTTPException(status_code=409, detail="This catalogue entry is an information source, not a public API integration. Register a specific licensed endpoint as a custom API.")
     if payload.enabled and integration_key not in SUPPORTED_ADAPTERS:

@@ -10,10 +10,11 @@ import {
   CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis
 } from 'recharts';
 import 'leaflet/dist/leaflet.css';
-import { AgricultureGovernance, ApiManagement, CropScanner, FarmPredictions, LivestockHealth } from './modules.jsx';
+import { AgricultureGovernance, ApiManagement, CropScanner, FarmPredictions, FarmWorkspace, LivestockHealth } from './modules.jsx';
 import GuestExperience from './GuestExperience.jsx';
 import AccountSetup from './AccountSetup.jsx';
 import KenyaCountyLayer from './KenyaCountyLayer.jsx';
+import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
 
 const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
@@ -197,6 +198,8 @@ function RiverDischargeChart({ rows }) {
 
 export default function App() {
   const tokenRef = useRef(null);
+  const pageRef = useRef('Dashboard');
+  const refreshPromiseRef = useRef(null);
   const postSetupPageRef = useRef('My profile');
   const [token, setToken] = useState(null);
   const [user, setUser] = useState(null);
@@ -205,7 +208,7 @@ export default function App() {
   const [guestAuthOpen, setGuestAuthOpen] = useState(false);
   const [guestAuthMode, setGuestAuthMode] = useState('login');
   const [guestAuthReason, setGuestAuthReason] = useState('');
-  const [page, setPage] = useState('Dashboard');
+  const [page, setPageState] = useState('Dashboard');
   const [menuOpen, setMenuOpen] = useState(false);
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
@@ -265,6 +268,18 @@ export default function App() {
   const commandMatches = administrationNav.filter((item) => !commandQuery.trim() || `${item.label} ${item.page}`.toLowerCase().includes(commandQuery.trim().toLowerCase())).slice(0, 6);
   const selectedLocation = useMemo(() => locations.find((item) => item.id === selectedId) || locations[0] || null, [locations, selectedId]);
 
+  function setPage(nextPage) {
+    const target = typeof nextPage === 'function' ? nextPage(pageRef.current) : nextPage;
+    if (!target || target === pageRef.current) return;
+    pageRef.current = target;
+    if (user?.id) {
+      const state = { ...(window.history.state || {}), fgApp: 'floodgate', fgPage: target };
+      if (window.history.state?.fgApp === 'floodgate') window.history.pushState(state, '', window.location.href);
+      else window.history.replaceState(state, '', window.location.href);
+    }
+    setPageState(target);
+  }
+
   function setSession(data) {
     tokenRef.current = data.access_token;
     setToken(data.access_token);
@@ -292,20 +307,31 @@ export default function App() {
   }
 
   async function api(path, options = {}) {
-    const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+    const { responseType, noRefresh = false, ...requestOptions } = options;
+    const isFormData = typeof FormData !== 'undefined' && requestOptions.body instanceof FormData;
     const makeRequest = (bearer) => fetch(`${API}${path}`, {
-      ...options,
+      ...requestOptions,
       credentials: 'include',
-      headers: { ...(options.body && typeof options.body !== 'string' && !isFormData ? { 'Content-Type': 'application/json' } : {}), 'X-FG-Request': 'web', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...options.headers },
-      body: options.body && typeof options.body !== 'string' && !isFormData ? JSON.stringify(options.body) : options.body
+      headers: { ...(requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? { 'Content-Type': 'application/json' } : {}), 'X-FG-Request': 'web', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...requestOptions.headers },
+      body: requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? JSON.stringify(requestOptions.body) : requestOptions.body
     });
     let response = await makeRequest(tokenRef.current);
-    if (response.status === 401 && !options.noRefresh && tokenRef.current) {
+    if (response.status === 401 && !noRefresh && tokenRef.current) {
       try {
-        const renewed = await decode(await fetch(`${API}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' } }));
-        tokenRef.current = renewed.access_token; setToken(renewed.access_token); setUser(renewed.user);
+        if (!refreshPromiseRef.current) {
+          refreshPromiseRef.current = fetch(`${API}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' } })
+            .then(decode).then((renewed) => {
+              tokenRef.current = renewed.access_token; setToken(renewed.access_token); setUser(renewed.user);
+              return renewed;
+            }).finally(() => { refreshPromiseRef.current = null; });
+        }
+        const renewed = await refreshPromiseRef.current;
         response = await makeRequest(renewed.access_token);
       } catch { tokenRef.current = null; setToken(null); setUser(null); }
+    }
+    if (responseType === 'blob') {
+      if (!response.ok) await decode(response);
+      return response.blob();
     }
     return decode(response);
   }
@@ -342,6 +368,26 @@ export default function App() {
     return () => { alive = false; };
   }, []);
 
+  useEffect(() => {
+    if (!user?.id || !token) return;
+    if (window.history.state?.fgApp !== 'floodgate') {
+      window.history.replaceState({ ...(window.history.state || {}), fgApp: 'floodgate', fgPage: pageRef.current }, '', window.location.href);
+    }
+    const restorePage = (event) => {
+      const target = event.state?.fgApp === 'floodgate' ? event.state.fgPage : 'Dashboard';
+      pageRef.current = target || 'Dashboard';
+      setPageState(pageRef.current);
+      setMenuOpen(false);
+    };
+    window.addEventListener('popstate', restorePage);
+    return () => window.removeEventListener('popstate', restorePage);
+  }, [user?.id, Boolean(token)]);
+
+  useEffect(() => {
+    if (page !== 'My profile' || !user?.id) return;
+    api('/api/v1/auth/me').then(setUser).catch(() => {});
+  }, [page, user?.id]);
+
   useEffect(() => { if (token && user?.profile_complete) loadWorkspace(); }, [token, user?.profile_complete]);
   useEffect(() => {
     let active = true;
@@ -371,17 +417,28 @@ export default function App() {
   function showError(message) { setError(message); setNotice(''); }
   function useGps(target = 'location') {
     if (!navigator.geolocation) { showError('Browser location is unavailable. Enter coordinates or select a point on the map.'); return; }
-    navigator.geolocation.getCurrentPosition((position) => {
+    navigator.geolocation.getCurrentPosition(async (position) => {
       const latitude = position.coords.latitude.toFixed(6); const longitude = position.coords.longitude.toFixed(6);
-      if (target === 'farm') setFarmForm((value) => ({ ...value, latitude, longitude }));
-      else { setLocationForm((value) => ({ ...value, latitude, longitude })); setReportForm((value) => ({ ...value, latitude, longitude })); }
-      flash('Coordinates received from browser GPS. Save a monitoring location to start collecting forecasts.');
+      let county = '';
+      try { county = countyForCoordinates(await loadKenyaCounties(), Number(latitude), Number(longitude)) || ''; } catch { /* coordinates remain usable without the county file */ }
+      if (target === 'farm') setFarmForm((value) => ({ ...value, latitude, longitude, county: county || value.county, name: value.name || (county ? `Farm · ${county}` : '') }));
+      else {
+        setLocationForm((value) => ({ ...value, latitude, longitude, county: county || value.county, name: value.name || (county ? `${county} County` : '') }));
+        setReportForm((value) => ({ ...value, latitude, longitude, county: county || value.county, location_name: value.location_name || (county ? `${county} County` : '') }));
+      }
+      flash(county ? `${county} County and coordinates filled from your device location.` : 'Coordinates received from your device. The county map could not identify this point.');
     }, () => showError('Location permission was not granted. Enter coordinates or select a point on the map.'), { enableHighAccuracy: true, timeout: 12000, maximumAge: 300000 });
   }
-  function pickCoordinates(latitude, longitude, target = 'location') {
+  async function pickCoordinates(latitude, longitude, target = 'location') {
     const coords = { latitude: latitude.toFixed(6), longitude: longitude.toFixed(6) };
-    if (target === 'farm') setFarmForm((value) => ({ ...value, ...coords }));
-    else { setLocationForm((value) => ({ ...value, ...coords })); setReportForm((value) => ({ ...value, ...coords })); }
+    let county = '';
+    try { county = countyForCoordinates(await loadKenyaCounties(), latitude, longitude) || ''; } catch { /* coordinate selection remains available if county data is offline */ }
+    if (target === 'farm') {
+      setFarmForm((value) => ({ ...value, ...coords, county: county || value.county, name: value.name || (county ? `Farm · ${county}` : '') }));
+    } else {
+      setLocationForm((value) => ({ ...value, ...coords, county: county || value.county, name: value.name || (county ? `${county} County` : '') }));
+      setReportForm((value) => ({ ...value, ...coords, county: county || value.county, location_name: value.location_name || (county ? `${county} County` : '') }));
+    }
   }
   async function searchLocations(event) {
     event.preventDefault(); if (searchText.trim().length < 3) return;
@@ -615,7 +672,7 @@ export default function App() {
 
   let content;
   if (page === 'My profile') {
-    content = <div className="profile-workspace"><div className="command-heading"><div><span className="command-eyebrow"><i /> ACCOUNT AND VERIFICATION</span><h1>My profile</h1><p>Manage how FLOOD GATE identifies and contacts you.</p></div></div><section className="panel profile-id-card"><div className="profile-photo">{pictureUrl ? <img src={pictureUrl} alt={`${user.full_name} profile`} /> : <span>{user.full_name.slice(0, 1).toUpperCase()}</span>}</div><div className="profile-id-details"><span className="profile-card-kicker">FLOOD GATE ACCOUNT</span><h2>{user.full_name}</h2><p>{user.email}</p><div className="profile-card-fields"><div><small>PHONE / WHATSAPP TARGET</small><b>{user.phone_number || 'Not added'}</b><span>{user.phone_verified ? 'Verified number' : 'Phone verification required before messaging'}</span>{!user.phone_verified && <button className="text-button" onClick={() => setPage('Alerts')}>Verify phone and manage WhatsApp alerts</button>}</div><div><small>NATIONAL ID REVIEW</small><b className={`identity-status ${user.identity_status}`}>{(user.identity_status || 'not submitted').replaceAll('_', ' ')}</b><span>Identity is confirmed only after an authorized review.</span></div></div></div><label className="profile-picture-change">{pictureUrl ? 'Change picture' : 'Add profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadProfilePicture(event.target.files?.[0])} /></label></section><section className="panel profile-security-note"><LockKeyhole size={17} /><p>Your national ID number and document images are kept in a separate encrypted record and are not included in this profile view. Contact an administrator if you need to replace submitted identity documents.</p></section></div>;
+    content = <div className="profile-workspace"><div className="command-heading"><div><span className="command-eyebrow"><i /> ACCOUNT AND VERIFICATION</span><h1>My profile</h1><p>Manage how FLOOD GATE identifies and contacts you.</p></div></div><section className="panel profile-id-card"><div className="profile-photo">{pictureUrl ? <img src={pictureUrl} alt={`${user.full_name} profile`} /> : <span>{user.full_name.slice(0, 1).toUpperCase()}</span>}</div><div className="profile-id-details"><span className="profile-card-kicker">FLOOD GATE ACCOUNT</span><h2 className="profile-name">{user.full_name}{String(user.identity_status || "").toLowerCase() === "verified" && <img className="identity-verified-badge" src="/brand/identity-verified.png" alt="Identity verified" title="Identity verified" />}</h2><p>{user.email}</p><div className="profile-card-fields"><div><small>PHONE / WHATSAPP TARGET</small><b>{user.phone_number || 'Not added'}</b><span>{user.phone_verified ? 'Verified number' : 'Phone verification required before messaging'}</span>{!user.phone_verified && <button className="text-button" onClick={() => setPage('Alerts')}>Verify phone and manage WhatsApp alerts</button>}</div><div><small>NATIONAL ID REVIEW</small><b className={`identity-status ${user.identity_status}`}>{(user.identity_status || 'not submitted').replaceAll('_', ' ')}</b><span>Identity is confirmed only after an authorized review.</span></div></div></div><label className="profile-picture-change">{pictureUrl ? 'Change picture' : 'Add profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadProfilePicture(event.target.files?.[0])} /></label></section><section className="panel profile-security-note"><LockKeyhole size={17} /><p>Your national ID number and document images are kept in a separate encrypted record and are not included in this profile view. Contact an administrator if you need to replace submitted identity documents.</p></section></div>;
   } else if (page === 'Dashboard' && portalKey === 'public') {
     const latestDischarge = riverDischarge?.series?.at(-1)?.discharge_m3s;
     const current = weather?.current || {};
@@ -714,7 +771,7 @@ export default function App() {
       <form className="search-row" onSubmit={searchLocations}><input value={searchText} onChange={(event) => setSearchText(event.target.value)} placeholder="Search a town or locality" minLength="3" /><button className="secondary" disabled={busy}>Search</button></form>
       {searchResults.map((result, index) => <button className="search-result" key={`${result.latitude}-${index}`} onClick={() => setLocationForm((old) => ({ ...old, name: result.locality || result.display_name.split(',')[0], county: result.county || '', sub_county: result.sub_county || '', locality: result.locality || '', country_code: result.country_code || 'KE', latitude: result.latitude, longitude: result.longitude }))}><MapPin size={16} /><span>{result.display_name}<small>{result.latitude.toFixed(5)}, {result.longitude.toFixed(5)} · {result.attribution}</small></span></button>)}
       <div className="map-picker"><MapView locations={locations} selected={selectedId} onSelect={setSelectedId} onPick={(lat, lon) => pickCoordinates(lat, lon)} center={locationForm.latitude ? [Number(locationForm.latitude), Number(locationForm.longitude)] : undefined} alerts={alerts} /><span className="map-hint">Click the map to set coordinates · county boundaries and satellite imagery available</span></div>
-      <div className="button-row"><button className="secondary" onClick={() => useGps('location')}><LocateFixed size={15} /> Use my location</button></div>
+      <div className="button-row"><button className="secondary" type="button" onClick={() => useGps('location')}><LocateFixed size={15} /> Detect and fill from GPS</button><span className="muted">Browser permission is requested when you tap this button.</span></div>
       <form className="form-grid" onSubmit={saveLocation}>
         <Field label="Location name" value={locationForm.name} onChange={(value) => setLocationForm({ ...locationForm, name: value })} required />
         <Field label="Country code" value={locationForm.country_code} onChange={(value) => setLocationForm({ ...locationForm, country_code: value.toUpperCase() })} required />
@@ -745,11 +802,16 @@ export default function App() {
       <form className="form-grid" onSubmit={saveObservation}><Field label="Location name" value={reportForm.location_name} onChange={(value) => setReportForm({ ...reportForm, location_name: value })} required /><Field label="County / region" value={reportForm.county} onChange={(value) => setReportForm({ ...reportForm, county: value })} required /><Field label="Latitude" type="number" step="any" value={reportForm.latitude} onChange={(value) => setReportForm({ ...reportForm, latitude: value })} required /><Field label="Longitude" type="number" step="any" value={reportForm.longitude} onChange={(value) => setReportForm({ ...reportForm, longitude: value })} required /><Field label="Reported rainfall (mm)" type="number" min="0" step="any" value={reportForm.rainfall_mm} onChange={(value) => setReportForm({ ...reportForm, rainfall_mm: value })} /><Field label="Reported river level (m)" type="number" min="0" step="any" value={reportForm.river_level_m} onChange={(value) => setReportForm({ ...reportForm, river_level_m: value })} /><label className="field full-span">Notes<textarea rows="3" maxLength="3000" value={reportForm.notes} onChange={(event) => setReportForm({ ...reportForm, notes: event.target.value })} /></label><button className="primary form-submit" disabled={busy}>Submit observation</button></form>
     </section><section className="panel"><h3>Recent reports</h3>{observations.length ? observations.map((item) => <article className="report-card" key={item.id}><div className="report-icon"><Waves size={17} /></div><div><b>{item.location_name}, {item.county}</b><small>{formatDate(item.observed_at)} · User submitted · {item.source}</small><p>{item.rainfall_mm != null ? `${item.rainfall_mm} mm reported rainfall` : 'No rainfall value'}{item.river_level_m != null ? ` · ${item.river_level_m} m reported river level` : ''}</p>{item.notes && <p>{item.notes}</p>}</div></article>) : <p className="muted">No reports saved to this account.</p>}</section></div>
   </>;
-  else if (page === 'My farms') content = <>
-    <SectionHeading eyebrow="AGRICULTURAL LOCATIONS" title="Farm profiles" detail="Farm points can be monitored alongside weather data. No crop disease or satellite product is claimed by this version." />
-    <div className="two-col"><section className="panel"><h3>Register a farm location</h3><div className="button-row"><button className="secondary" onClick={() => useGps('farm')}><LocateFixed size={15} /> Fill coordinates from GPS</button></div><form className="form-grid" onSubmit={saveFarm}><Field label="Farm name" value={farmForm.name} onChange={(value) => setFarmForm({ ...farmForm, name: value })} required /><Field label="County / region" value={farmForm.county} onChange={(value) => setFarmForm({ ...farmForm, county: value })} required /><Field label="Main crop" value={farmForm.crop_type} onChange={(value) => setFarmForm({ ...farmForm, crop_type: value })} /><Field label="Area (hectares)" type="number" min="0.01" step="any" value={farmForm.area_hectares} onChange={(value) => setFarmForm({ ...farmForm, area_hectares: value })} /><Field label="Latitude" type="number" step="any" value={farmForm.latitude} onChange={(value) => setFarmForm({ ...farmForm, latitude: value })} required /><Field label="Longitude" type="number" step="any" value={farmForm.longitude} onChange={(value) => setFarmForm({ ...farmForm, longitude: value })} required /><button className="primary form-submit" disabled={busy}>Save farm</button></form></section>
-    <section className="panel"><h3>Your farms</h3>{farms.length ? farms.map((farm) => <article className="location-card" key={farm.id}><div className="location-main"><div className="location-pin green"><Leaf size={18} /></div><div><b>{farm.name}</b><small>{farm.county} · {farm.crop_type || 'Crop not specified'}{farm.area_hectares ? ` · ${farm.area_hectares} ha` : ''}<br />{farm.latitude.toFixed(5)}, {farm.longitude.toFixed(5)}</small></div></div><button className="icon-button danger" onClick={() => deleteFarm(farm)} title="Remove farm"><Trash2 size={15} /></button></article>) : <p className="muted">No farm profiles saved.</p>}</section></div>
-  </>;
+  else if (page === 'My farms') content = <FarmWorkspace
+    api={api}
+    farms={farms}
+    onFarmCreated={(farm) => setFarms((items) => [farm, ...items])}
+    onFarmUpdated={(updated) => setFarms((items) => items.map((farm) => farm.id === updated.id ? updated : farm))}
+    onFarmDeleted={(deleted) => setFarms((items) => items.filter((farm) => farm.id !== deleted.id))}
+    busy={busy}
+    flash={flash}
+    showError={showError}
+  />;
   else if (page === 'Alerts') content = <>
     <SectionHeading eyebrow="WARNING CENTRE" title="Approved warnings and notifications" detail="Warnings are public only after authorized administrator approval. Email is sent only to verified accounts that opt in." />
     <section className="panel"><div className="section-heading compact"><div><h3>Alert preferences</h3><p>In-app approved warnings are recorded for active monitoring subscriptions.</p></div></div>
@@ -803,7 +865,7 @@ export default function App() {
     <div className="two-col"><section className="panel"><h3>Provider status</h3>{admin.overview.provider_states?.length ? admin.overview.provider_states.map((provider) => <article className="provider-row" key={provider.name}><span className={`health-dot ${provider.state}`} /><div><b>{provider.name}</b><small>{provider.state} · Last success {provider.last_success_at ? formatDate(provider.last_success_at) : 'not recorded'}</small></div></article>) : <p className="muted">No provider jobs have reported status yet.</p>}<p className="notice-line"><ShieldAlert size={16} /> A connected weather provider does not mean flood predictions are available.</p></section>
     <section className="panel"><h3>Draft an official warning</h3><p className="muted">A draft is not public. An administrator must approve it. Use a sourced observation or official information reference.</p><form className="form-grid" onSubmit={saveDraft}><Field label="Affected area" value={draft.area_label} onChange={(value) => setDraft({ ...draft, area_label: value })} required /><label className="field">Severity<select value={draft.severity} onChange={(event) => setDraft({ ...draft, severity: event.target.value })}>{['LOW', 'MODERATE', 'HIGH', 'VERY HIGH', 'EXTREME'].map((item) => <option key={item}>{item}</option>)}</select></label><Field label="Title" value={draft.title} onChange={(value) => setDraft({ ...draft, title: value })} required /><Field label="Information source" value={draft.information_source} onChange={(value) => setDraft({ ...draft, information_source: value })} required /><label className="field full-span">Warning message<textarea rows="3" value={draft.message} onChange={(event) => setDraft({ ...draft, message: event.target.value })} required minLength="10" /></label><label className="field full-span">Recommended safety action<textarea rows="3" value={draft.safety_action} onChange={(event) => setDraft({ ...draft, safety_action: event.target.value })} required minLength="10" /></label><button className="primary form-submit" disabled={busy}>Save draft</button></form></section></div>
     <section className="panel"><h3>Warning review queue</h3>{admin.alerts.length ? admin.alerts.map((alert) => <article className="admin-alert" key={alert.id}><div><span className={`state-tag ${alert.state}`}>{alert.state}</span><b>{alert.title}</b><small>{alert.area_label} · {alert.severity} · {formatDate(alert.created_at)}</small><p>{alert.information_source}</p></div>{isAdmin && alert.state === 'draft' && <button className="primary small-button" onClick={() => approveAlert(alert)}>Approve and notify</button>}</article>) : <p className="muted">No warning records.</p>}</section>
-    {isAdmin && <><section className="panel"><h3>Account access and identity review</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email verified</th><th>Identity</th><th>Phone</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td>{target.full_name}<small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td><span className={`state-tag ${target.identity_status || 'not_submitted'}`}>{(target.identity_status || 'not submitted').replaceAll('_', ' ')}</span>{target.identity_status && target.identity_status !== 'not_submitted' && <button className="text-button identity-review-link" disabled={identityBusy} onClick={() => openIdentityReview(target)}>Review documents</button>}</td><td>{target.phone_number ? `${target.phone_verified ? 'Verified' : 'Unverified'} · ${target.phone_number}` : 'Not added'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
+    {isAdmin && <><section className="panel"><h3>Account access and identity review</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email verified</th><th>Identity</th><th>Phone</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td>{target.full_name}<small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td><span className={`state-tag ${target.identity_status || 'not_submitted'}`}>{(target.identity_status || 'not submitted').replaceAll('_', ' ')}</span>{target.identity_status === 'verified' && <img className="identity-verified-badge identity-verified-badge-small" src="/brand/identity-verified.png" alt="Identity verified" title="Identity verified" />}{target.identity_status && target.identity_status !== 'not_submitted' && <button className="text-button identity-review-link" disabled={identityBusy} onClick={() => openIdentityReview(target)}>Review documents</button>}</td><td>{target.phone_number ? `${target.phone_verified ? 'Verified' : 'Unverified'} · ${target.phone_number}` : 'Not added'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
     </>}</> : <section className="panel"><Empty title="Access denied" body="The administration workspace requires a monitoring officer or administrator role." /></section>;
 
   return <div className={`workspace theme-${theme} portal-${portalKey} ${navCollapsed ? 'nav-collapsed' : ''}`}>

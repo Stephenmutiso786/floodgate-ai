@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     jwt_secret: SecretStr = SecretStr("local-development-secret-change-before-production")
     integration_encryption_key: SecretStr | None = None
-    access_token_minutes: int = 15
+    access_token_minutes: int = 60
     refresh_token_days: int = 30
     cookie_secure: bool = False
     cookie_samesite: str = "lax"

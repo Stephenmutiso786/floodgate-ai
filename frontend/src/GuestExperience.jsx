@@ -46,6 +46,11 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
   const [policy, setPolicy] = useState(null);
   const [policyError, setPolicyError] = useState('');
   const [guestToken, setGuestToken] = useState(() => sessionStorage.getItem('fg-guest-session'));
+  const guestTokenRef = useRef(guestToken);
+  const guestExpiryRef = useRef(Number(sessionStorage.getItem('fg-guest-expires-at')) || null);
+  const guestSessionPromise = useRef(null);
+  const guestHistoryReady = useRef(false);
+  const guestHistoryPop = useRef(false);
   const [alerts, setAlerts] = useState([]);
   const [alertState, setAlertState] = useState('loading');
   const [prediction, setPrediction] = useState(null);
@@ -64,6 +69,69 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [guestExpiresAt, setGuestExpiresAt] = useState(() => Number(sessionStorage.getItem('fg-guest-expires-at')) || null);
   const [clockNow, setClockNow] = useState(Date.now());
+
+  function storeGuestSession(session) {
+    const expiry = new Date(session.expires_at).getTime();
+    guestTokenRef.current = session.session_token;
+    guestExpiryRef.current = expiry;
+    sessionStorage.setItem('fg-guest-session', session.session_token);
+    sessionStorage.setItem('fg-guest-expires-at', String(expiry));
+    setGuestToken(session.session_token);
+    setGuestExpiresAt(expiry);
+    setClockNow(Date.now());
+    return session.session_token;
+  }
+
+  async function ensureGuestSession(force = false) {
+    const expiry = guestExpiryRef.current || Number(sessionStorage.getItem('fg-guest-expires-at'));
+    const token = guestTokenRef.current || sessionStorage.getItem('fg-guest-session');
+    if (!force && token && expiry > Date.now() + 5000) return token;
+    if (guestSessionPromise.current) return guestSessionPromise.current;
+    guestSessionPromise.current = fetch(`${API}/api/v1/public/session`, { method: 'POST' })
+      .then(read)
+      .then(storeGuestSession)
+      .finally(() => { guestSessionPromise.current = null; });
+    return guestSessionPromise.current;
+  }
+
+  async function publicRequest(path, init = {}) {
+    let token = await ensureGuestSession();
+    const request = (sessionToken) => fetch(`${API}${path}`, {
+      ...init,
+      headers: { ...(init.headers || {}), 'X-FG-Guest-Session': sessionToken },
+    });
+    let response = await request(token);
+    if (response.status === 401) {
+      token = await ensureGuestSession(true);
+      response = await request(token);
+    }
+    return read(response);
+  }
+
+  useEffect(() => {
+    const state = { ...(window.history.state || {}), fgGuest: 'floodgate', fgScreen: screen, fgSection: section };
+    if (guestHistoryPop.current || !guestHistoryReady.current) {
+      window.history.replaceState(state, '', window.location.href);
+      guestHistoryPop.current = false;
+      guestHistoryReady.current = true;
+      return;
+    }
+    if (window.history.state?.fgGuest !== 'floodgate' || window.history.state?.fgScreen !== screen || window.history.state?.fgSection !== section) {
+      window.history.pushState(state, '', window.location.href);
+    }
+  }, [screen, section]);
+
+  useEffect(() => {
+    const restoreGuestView = (event) => {
+      guestHistoryPop.current = true;
+      setScreen(event.state?.fgGuest === 'floodgate' ? event.state.fgScreen || 'landing' : 'landing');
+      setSection(event.state?.fgGuest === 'floodgate' ? event.state.fgSection || 'overview' : 'overview');
+      setSidebarOpen(false);
+      setMoreOpen(false);
+    };
+    window.addEventListener('popstate', restoreGuestView);
+    return () => window.removeEventListener('popstate', restoreGuestView);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -89,21 +157,9 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
       if (!alive) return;
       setPolicy(data);
       if (!data.enabled) return;
-      const savedToken = sessionStorage.getItem('fg-guest-session');
-      const savedExpiry = Number(sessionStorage.getItem('fg-guest-expires-at'));
-      if (savedToken && savedExpiry > Date.now() + 5000) {
-        setGuestToken(savedToken);
-        setGuestExpiresAt(savedExpiry);
-        return;
-      }
       try {
-        const session = await read(await fetch(`${API}/api/v1/public/session`, { method: 'POST' }));
+        await ensureGuestSession();
         if (!alive) return;
-        const expiry = new Date(session.expires_at).getTime();
-        sessionStorage.setItem('fg-guest-session', session.session_token);
-        sessionStorage.setItem('fg-guest-expires-at', String(expiry));
-        setGuestToken(session.session_token);
-        setGuestExpiresAt(expiry);
       } catch (error) {
         if (alive) setMessage(error.message);
       }
@@ -115,7 +171,7 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
     if (!policy?.enabled || !policy.public_modules?.includes('alerts')) { setAlertState('disabled'); return; }
     if (!guestToken) return;
     let alive = true;
-    fetch(`${API}/api/v1/alerts/public`, { headers: { 'X-FG-Guest-Session': guestToken } }).then(read).then((data) => {
+    publicRequest('/api/v1/alerts/public').then((data) => {
       if (alive) { setAlerts(data.alerts || []); setAlertState('ready'); }
     }).catch((error) => { if (alive) { setMessage(error.message); setAlertState('error'); } });
     return () => { alive = false; };
@@ -124,7 +180,7 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
   useEffect(() => {
     if (!policy?.enabled || !policy.public_modules?.includes('predictions') || !guestToken) return;
     let alive = true;
-    fetch(`${API}/api/v1/public/predictions/status`, { headers: { 'X-FG-Guest-Session': guestToken } }).then(read).then((data) => { if (alive) setPrediction(data); })
+    publicRequest('/api/v1/public/predictions/status').then((data) => { if (alive) setPrediction(data); })
       .catch((error) => { if (alive) setPrediction({ available: false, message: error.message }); });
     return () => { alive = false; };
   }, [guestToken, policy]);
@@ -134,7 +190,7 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
     let alive = true;
     setWeatherState('loading');
     const [latitude, longitude] = coords;
-    fetch(`${API}/api/v1/public/weather?latitude=${latitude}&longitude=${longitude}`, { headers: { 'X-FG-Guest-Session': guestToken } }).then(read).then((data) => {
+    publicRequest(`/api/v1/public/weather?latitude=${latitude}&longitude=${longitude}`).then((data) => {
       if (alive) { setWeather(data); setWeatherState('ready'); }
     }).catch((error) => { if (alive) { setWeather(null); setWeatherState('error'); setMessage(error.message); } });
     return () => { alive = false; };
@@ -147,12 +203,15 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
       setClockNow(now);
       if (now >= guestExpiresAt) {
         window.clearInterval(timer);
-        sessionStorage.removeItem('fg-guest-expires-at');
-        sessionStorage.removeItem('fg-guest-session');
-        setGuestToken(null);
-        setGuestExpiresAt(null);
-        setScreen('landing');
-        setMessage('Your guest Explore session expired. Start another session to continue browsing.');
+        ensureGuestSession(true).catch((error) => {
+          guestTokenRef.current = null;
+          guestExpiryRef.current = null;
+          sessionStorage.removeItem('fg-guest-expires-at');
+          sessionStorage.removeItem('fg-guest-session');
+          setGuestToken(null);
+          setGuestExpiresAt(null);
+          setMessage(`Your public session could not renew: ${error.message}`);
+        });
       }
     }, 1000);
     return () => window.clearInterval(timer);
@@ -162,18 +221,7 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
     if (!policy?.enabled) return;
     requestLocation();
     try {
-      let token = guestToken;
-      let expires = guestExpiresAt;
-      if (!token || !expires || expires <= Date.now() + 5000) {
-        const session = await read(await fetch(`${API}/api/v1/public/session`, { method: 'POST' }));
-        token = session.session_token;
-        expires = new Date(session.expires_at).getTime();
-        sessionStorage.setItem('fg-guest-session', token);
-        sessionStorage.setItem('fg-guest-expires-at', String(expires));
-        setGuestToken(token);
-        setGuestExpiresAt(expires);
-      }
-      setClockNow(Date.now());
+      await ensureGuestSession();
       setScreen('explore');
     } catch (error) { setMessage(error.message); }
   }
@@ -183,7 +231,7 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
     if (query.trim().length < 3) return;
     setMatches([]); setMessage('Searching public place names…');
     try {
-      const data = await read(await fetch(`${API}/api/v1/locations/search?q=${encodeURIComponent(query.trim())}&limit=5`, { headers: guestToken ? { 'X-FG-Guest-Session': guestToken } : {} }));
+      const data = await publicRequest(`/api/v1/locations/search?q=${encodeURIComponent(query.trim())}&limit=5`);
       setMatches(data.results || []);
       if (data.results?.length) setSection('map');
       setMessage(data.results?.length ? '' : 'No result returned. Select a point directly on the map.');

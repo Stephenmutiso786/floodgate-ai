@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { Activity, Download, Globe2, Leaf, Plus, RefreshCw, ShieldAlert, Trash2, TrendingUp, Waves, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Activity, Camera, CameraOff, Download, Globe2, Leaf, LocateFixed, MapPin, Plus, RefreshCw, ShieldAlert, Trash2, TrendingUp, Waves, X } from 'lucide-react';
+import { MapContainer, Marker, Polygon, Polyline, TileLayer, WMSTileLayer, useMapEvents } from 'react-leaflet';
+import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
 
 const dateText = (value) => {
   if (!value) return 'Unavailable';
@@ -64,6 +66,48 @@ export function CropScanner({ api, farms, busy, flash, showError }) {
   const [notes, setNotes] = useState('');
   const [photo, setPhoto] = useState(null);
   const [consent, setConsent] = useState(false);
+  const [cameraStream, setCameraStream] = useState(null);
+  const [cameraError, setCameraError] = useState('');
+  const videoRef = useRef(null);
+  const [photoPreview, setPhotoPreview] = useState('');
+  useEffect(() => {
+    if (!cameraStream || !videoRef.current) return undefined;
+    videoRef.current.srcObject = cameraStream;
+    videoRef.current.play().catch(() => {});
+    return undefined;
+  }, [cameraStream]);
+  useEffect(() => () => cameraStream?.getTracks().forEach((track) => track.stop()), [cameraStream]);
+  useEffect(() => {
+    if (!photo) { setPhotoPreview(''); return undefined; }
+    const url = URL.createObjectURL(photo); setPhotoPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [photo]);
+  async function startCamera() {
+    setCameraError('');
+    if (!navigator.mediaDevices?.getUserMedia) { setCameraError('Live camera needs a secure HTTPS connection and a supported browser. Use photo upload instead.'); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      setCameraStream(stream);
+    } catch (error) {
+      setCameraError(error.name === 'NotAllowedError' ? 'Camera permission was declined. Allow camera access in browser settings, or upload a photo.' : 'The camera could not start. Upload a crop photo instead.');
+    }
+  }
+  function stopCamera() {
+    cameraStream?.getTracks().forEach((track) => track.stop());
+    setCameraStream(null);
+  }
+  function capturePhoto() {
+    const video = videoRef.current;
+    if (!video?.videoWidth || !video?.videoHeight) { setCameraError('The camera is still starting. Try capture again in a moment.'); return; }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob((blob) => {
+      if (!blob) { setCameraError('The browser could not capture this frame.'); return; }
+      setPhoto(new File([blob], `crop-capture-${Date.now()}.jpg`, { type: 'image/jpeg' }));
+      setCameraError(''); stopCamera();
+    }, 'image/jpeg', 0.9);
+  }
   async function load() { try { setScans(await api('/api/v1/agriculture/crop-scans')); } catch (error) { showError(error.message); } }
   useEffect(() => { load(); }, []);
   async function submit(event) {
@@ -81,14 +125,17 @@ export function CropScanner({ api, farms, busy, flash, showError }) {
   }
   return <div className="agri-page">
     <PageHeading eyebrow="AGRICULTURE INTELLIGENCE" title="Crop disease scanner" detail="Upload a clear crop photo and keep a private record. Disease screening starts only after a validated model is approved in the Super Admin API centre." />
-    <div className="two-col"><section className="panel"><h3>Submit a crop photo</h3><p className="muted">JPEG, PNG or WebP, up to 5 MB. Photograph an affected leaf, stem or fruit in good light.</p>
+    <div className="two-col"><section className="panel"><h3>Capture or upload a crop photo</h3><p className="muted">Take a clear leaf, stem or fruit image in good light. The same private crop scan and configured AI review flow handles live captures and uploads.</p>
       <form className="form-grid" onSubmit={submit}>
         <label className="field">Crop<select value={cropType} onChange={(event) => setCropType(event.target.value)} required><option value="">Select crop</option>{['Maize', 'Beans', 'Tomato', 'Potato', 'Wheat', 'Rice', 'Cassava', 'Sorghum', 'Coffee', 'Tea', 'Other'].map((crop) => <option key={crop}>{crop}</option>)}</select></label>
         <label className="field">Farm<select value={farmId} onChange={(event) => setFarmId(event.target.value)}><option value="">No farm selected</option>{farms.map((farm) => <option key={farm.id} value={farm.id}>{farm.name} · {farm.county}</option>)}</select></label>
-        <label className="field full-span">Crop photo<input type="file" accept="image/jpeg,image/png,image/webp" required onChange={(event) => setPhoto(event.target.files?.[0] || null)} /></label>
+        <div className="crop-camera-box full-span">{cameraStream ? <><video ref={videoRef} className="crop-camera-preview" autoPlay muted playsInline aria-label="Live crop camera preview" /><div className="button-row"><button className="primary" type="button" onClick={capturePhoto}><Camera size={15} /> Capture leaf photo</button><button className="secondary" type="button" onClick={stopCamera}><CameraOff size={15} /> Stop camera</button></div></> : <button className="secondary" type="button" onClick={startCamera}><Camera size={16} /> Open live camera</button>}</div>
+        {cameraError && <p className="form-error full-span" role="alert">{cameraError}</p>}
+        <label className="field full-span">Or upload from your device<input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => setPhoto(event.target.files?.[0] || null)} /></label>
+        {photoPreview && <div className="crop-capture-result full-span"><img src={photoPreview} alt="Selected crop image for disease screening" /><span><b>{photo?.name}</b><small>{photo ? `${Math.round(photo.size / 1024)} KB · private until submitted` : ''}</small></span><button type="button" className="icon-button" onClick={() => setPhoto(null)} aria-label="Remove crop photo"><X size={15} /></button></div>}
         <label className="field full-span">What have you observed?<textarea rows="3" maxLength="2000" placeholder="Describe visible symptoms, affected plant parts and when they started." value={notes} onChange={(event) => setNotes(event.target.value)} /></label>
         <label className="consent-row full-span"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /> If an approved model is active, I agree to send this photo and description to that configured model service.</label>
-        <button className="primary form-submit" disabled={busy || !cropType}>{busy ? 'Submitting…' : 'Save crop scan'}</button>
+        <button className="primary form-submit" disabled={busy || !cropType || !photo}>{busy ? 'Submitting…' : 'Analyse and save crop scan'}</button>
       </form>
     </section><aside className="panel agri-guidance"><h3>What you’ll receive</h3><ul className="plain-list"><li>Possible conditions and model confidence when an approved service is connected.</li><li>A clear status when a model is unavailable or uncertain.</li><li>Referral guidance for severe or spreading crop symptoms.</li></ul><div className="safety-note"><ShieldAlert size={17} /><span>AI screening is not a confirmed diagnosis. Do not apply a pesticide or dose from an unreviewed result.</span></div></aside></div>
     <section className="panel"><div className="section-heading compact"><div><h3>Your scan history</h3><p>Photos and results are private to your account. Delete records you no longer need.</p></div><button className="secondary" onClick={load}><RefreshCw size={14} /> Refresh</button></div>
@@ -96,6 +143,154 @@ export function CropScanner({ api, farms, busy, flash, showError }) {
         {scan.result?.possible_conditions?.length ? <div className="condition-list">{scan.result.possible_conditions.map((item, index) => <div key={`${scan.id}-${index}`}><b>{item.name}</b><span>{item.confidence == null ? 'Confidence unavailable' : `${(item.confidence * 100).toFixed(0)}% model confidence`} · {item.severity} severity</span>{item.evidence && <small>{item.evidence}</small>}</div>)}</div> : <p className="muted">{scan.result?.message || 'No disease result yet. This record is waiting for a validated model.'}</p>}
         {scan.result?.guidance?.map((item) => <small className="guidance-line" key={item}>{item}</small>)}<LearningFeedback api={api} flash={flash} showError={showError} sourceKind="crop_scan" sourceId={scan.id} existingCase={scan.learning_feedback} /></div><button className="icon-button danger" title="Delete saved photo and scan" onClick={async () => { try { await api(`/api/v1/agriculture/crop-scans/${scan.id}`, { method: 'DELETE' }); setScans((rows) => rows.filter((row) => row.id !== scan.id)); flash('Crop photo and scan record deleted.'); } catch (error) { showError(error.message); } }}><Trash2 size={15} /></button></article>)}</div> : <EmptyState title="No crop scans yet" detail="Your uploaded photos and their review status will appear here." />}
     </section>
+  </div>;
+}
+
+function FarmBoundaryClick({ onPoint }) {
+  useMapEvents({ click(event) { onPoint({ latitude: Number(event.latlng.lat.toFixed(6)), longitude: Number(event.latlng.lng.toFixed(6)) }); } });
+  return null;
+}
+
+function farmAreaHectares(points) {
+  if (points.length < 3) return null;
+  const radius = 6378137;
+  const meanLatitude = points.reduce((total, point) => total + point.latitude, 0) / points.length * Math.PI / 180;
+  const xy = points.map((point) => [radius * point.longitude * Math.PI / 180 * Math.cos(meanLatitude), radius * point.latitude * Math.PI / 180]);
+  let doubleArea = 0;
+  xy.forEach(([x, y], index) => { const [nextX, nextY] = xy[(index + 1) % xy.length]; doubleArea += x * nextY - nextX * y; });
+  const hectares = Math.abs(doubleArea) / 2 / 10000;
+  return Number.isFinite(hectares) && hectares > 0 ? hectares : null;
+}
+
+function PrivateFarmMedia({ item, api, onDelete, busy, showError }) {
+  const [url, setUrl] = useState('');
+  const [loading, setLoading] = useState(true);
+  const satelliteDate = item.media_type === 'satellite' ? item.file_name.match(/\d{4}-\d{2}-\d{2}/)?.[0] : '';
+  useEffect(() => {
+    let alive = true;
+    let objectUrl = '';
+    api(`/api/v1/farms/${item.farm_id}/media/${item.id}/content`, { responseType: 'blob' })
+      .then((blob) => { if (!alive) return; objectUrl = URL.createObjectURL(blob); setUrl(objectUrl); })
+      .catch((error) => { if (alive) showError(error.message); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [item.id]);
+  return <article className="farm-media-card">
+    <div className="farm-media-preview">{loading ? <span>Loading private file…</span> : url && item.media_type === 'video' ? <video src={url} controls playsInline preload="metadata" /> : url ? <img src={url} alt={`${item.media_type} saved for this farm`} loading="lazy" /> : <span>File unavailable</span>}</div>
+    <div className="farm-media-caption"><div><b>{item.media_type === 'satellite' ? `NASA satellite snapshot${satelliteDate ? ` · ${satelliteDate}` : ''}` : item.file_name}</b><small>{dateText(item.created_at)}{item.source_name ? ` · ${item.source_name}` : ''}</small></div><button type="button" className="icon-button danger" onClick={() => onDelete(item)} disabled={busy} aria-label={`Delete ${item.file_name}`}><Trash2 size={14} /></button></div>
+  </article>;
+}
+
+export function FarmWorkspace({ api, farms, onFarmCreated, onFarmUpdated, onFarmDeleted, busy, flash, showError }) {
+  const [farmForm, setFarmForm] = useState({ name: '', county: '', crop_type: '', latitude: '', longitude: '', area_hectares: '' });
+  const [selectedFarmId, setSelectedFarmId] = useState(farms[0]?.id || null);
+  const [boundary, setBoundary] = useState([]);
+  const [media, setMedia] = useState([]);
+  const [mediaReload, setMediaReload] = useState(0);
+  const [satelliteVisible, setSatelliteVisible] = useState(false);
+  const [satelliteBusy, setSatelliteBusy] = useState(false);
+  const [satelliteDate, setSatelliteDate] = useState(() => new Date(Date.now() - 86400000).toISOString().slice(0, 10));
+  const selectedFarm = farms.find((farm) => farm.id === selectedFarmId) || farms[0] || null;
+  useEffect(() => { if (selectedFarm) { setSelectedFarmId(selectedFarm.id); setBoundary(selectedFarm.boundary_points || []); } }, [selectedFarm?.id, selectedFarm?.boundary_points]);
+  useEffect(() => {
+    if (!selectedFarm) { setMedia([]); return; }
+    let active = true;
+    api(`/api/v1/farms/${selectedFarm.id}/media`).then((items) => { if (active) setMedia(items); }).catch((error) => { if (active) showError(error.message); });
+    return () => { active = false; };
+  }, [selectedFarm?.id, mediaReload]);
+
+  async function locateFarm() {
+    if (!navigator.geolocation) { showError('Browser location is unavailable. Enter the coordinates or choose farm corners on the map.'); return; }
+    navigator.geolocation.getCurrentPosition(async (position) => {
+      const latitude = Number(position.coords.latitude.toFixed(6));
+      const longitude = Number(position.coords.longitude.toFixed(6));
+      let county = '';
+      try { county = countyForCoordinates(await loadKenyaCounties(), latitude, longitude) || ''; } catch { /* retain coordinates if the county map is unavailable */ }
+      setFarmForm((current) => ({ ...current, latitude: String(latitude), longitude: String(longitude), county: county || current.county, name: current.name || (county ? `Farm · ${county}` : '') }));
+      flash(county ? `Farm location filled from GPS · ${county} County.` : 'GPS coordinates filled. Enter the county if this point is outside the Kenya county map.');
+    }, () => showError('Location permission was declined or unavailable. You can still select farm corners on the map.'), { enableHighAccuracy: true, timeout: 15000, maximumAge: 300000 });
+  }
+  async function createFarm(event) {
+    event.preventDefault();
+    try {
+      const created = await api('/api/v1/farms', { method: 'POST', body: {
+        ...farmForm, latitude: Number(farmForm.latitude), longitude: Number(farmForm.longitude),
+        area_hectares: farmForm.area_hectares ? Number(farmForm.area_hectares) : null,
+      } });
+      onFarmCreated(created); setSelectedFarmId(created.id); setBoundary([]);
+      setFarmForm({ name: '', county: '', crop_type: '', latitude: '', longitude: '', area_hectares: '' });
+      flash('Farm profile saved. Mark the farm corners on the map to record its perimeter.');
+    } catch (error) { showError(error.message); }
+  }
+  function addBoundaryPoint(point) {
+    setBoundary((points) => {
+      const last = points.at(-1);
+      if (last && Math.abs(last.latitude - point.latitude) < 0.000001 && Math.abs(last.longitude - point.longitude) < 0.000001) return points;
+      return [...points, point];
+    });
+  }
+  function addGpsCorner() {
+    if (!navigator.geolocation) { showError('Browser location is unavailable. Tap the map to place a corner.'); return; }
+    navigator.geolocation.getCurrentPosition((position) => addBoundaryPoint({
+      latitude: Number(position.coords.latitude.toFixed(6)), longitude: Number(position.coords.longitude.toFixed(6)),
+    }), () => showError('Location permission was declined. Tap the map to place this boundary corner.'), { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  }
+  async function saveBoundary() {
+    if (!selectedFarm || boundary.length < 3) { showError('Record at least three farm corners before saving a perimeter.'); return; }
+    try {
+      const area = farmAreaHectares(boundary);
+      const updated = await api(`/api/v1/farms/${selectedFarm.id}/boundary`, { method: 'PUT', body: { boundary_points: boundary, area_hectares: selectedFarm.area_hectares || area } });
+      onFarmUpdated(updated);
+      flash(`Farm perimeter saved from ${boundary.length} corners${area ? ` · approximate area ${area.toFixed(2)} ha` : ''}.`);
+    } catch (error) { showError(error.message); }
+  }
+  async function uploadMedia(file) {
+    if (!selectedFarm || !file) return;
+    const body = new FormData(); body.append('file', file);
+    try {
+      await api(`/api/v1/farms/${selectedFarm.id}/media`, { method: 'POST', body });
+      setMediaReload((value) => value + 1); flash('Private farm media saved to this account.');
+    } catch (error) { showError(error.message); }
+  }
+  async function removeMedia(item) {
+    if (!selectedFarm) return;
+    try { await api(`/api/v1/farms/${selectedFarm.id}/media/${item.id}`, { method: 'DELETE' }); setMedia((items) => items.filter((row) => row.id !== item.id)); flash('Farm media deleted.'); }
+    catch (error) { showError(error.message); }
+  }
+  async function captureSatellite() {
+    if (!selectedFarm) return;
+    setSatelliteBusy(true);
+    try {
+      const item = await api(`/api/v1/farms/${selectedFarm.id}/satellite-snapshot?observation_date=${encodeURIComponent(satelliteDate)}`, { method: 'POST' });
+      setMedia((items) => [item, ...items]); setSatelliteVisible(true);
+      flash(`NASA imagery captured and saved privately · ${item.source_name || item.file_name}. It may be older than the requested date; check cloud cover and resolution before using it.`);
+    } catch (error) { showError(error.message); }
+    finally { setSatelliteBusy(false); }
+  }
+  async function removeFarm(farm) {
+    if (!window.confirm(`Delete ${farm.name}, its perimeter and all saved photos/videos?`)) return;
+    try { await api(`/api/v1/farms/${farm.id}`, { method: 'DELETE' }); onFarmDeleted(farm); if (selectedFarmId === farm.id) setSelectedFarmId(farms.find((row) => row.id !== farm.id)?.id || null); flash('Farm and its private media were deleted.'); }
+    catch (error) { showError(error.message); }
+  }
+  const areaEstimate = farmAreaHectares(boundary);
+
+  return <div className="farm-workspace">
+    <PageHeading eyebrow="FARM SURVEY & AGRICULTURE" title="My farms" detail="Save a farm point, walk its corners with GPS or draw its perimeter on the map, then keep private farm photos and videos with the record." />
+    <div className="two-col"><section className="panel"><h3>Register a farm</h3><div className="button-row"><button type="button" className="secondary" onClick={locateFarm}><LocateFixed size={15} /> Fill location from GPS</button></div>
+      <form className="form-grid" onSubmit={createFarm}><InputField label="Farm name" value={farmForm.name} onChange={(name) => setFarmForm({ ...farmForm, name })} required /><InputField label="County" value={farmForm.county} onChange={(county) => setFarmForm({ ...farmForm, county })} required /><InputField label="Main crop" value={farmForm.crop_type} onChange={(crop_type) => setFarmForm({ ...farmForm, crop_type })} /><InputField label="Area in hectares (optional)" type="number" min="0.01" step="any" value={farmForm.area_hectares} onChange={(area_hectares) => setFarmForm({ ...farmForm, area_hectares })} /><InputField label="Latitude" type="number" step="any" value={farmForm.latitude} onChange={(latitude) => setFarmForm({ ...farmForm, latitude })} required /><InputField label="Longitude" type="number" step="any" value={farmForm.longitude} onChange={(longitude) => setFarmForm({ ...farmForm, longitude })} required /><button className="primary form-submit" disabled={busy}>{busy ? 'Saving…' : 'Save farm point'}</button></form>
+    </section><section className="panel"><div className="section-heading compact"><div><h3>Farm records</h3><p>{farms.length} saved · private to your account</p></div></div>{farms.length ? <div className="farm-list">{farms.map((farm) => <article className={`location-card ${selectedFarm?.id === farm.id ? 'selected' : ''}`} key={farm.id}><button className="location-main" onClick={() => setSelectedFarmId(farm.id)}><div className="location-pin green"><Leaf size={18} /></div><div><b>{farm.name}</b><small>{farm.county} · {farm.crop_type || 'Crop not specified'}{farm.area_hectares ? ` · ${farm.area_hectares.toFixed(2)} ha` : ''}<br />{farm.latitude.toFixed(5)}, {farm.longitude.toFixed(5)} · {farm.boundary_points?.length || 0} recorded corners</small></div></button><button className="icon-button danger" onClick={() => removeFarm(farm)} title={`Delete ${farm.name}`}><Trash2 size={15} /></button></article>)}</div> : <EmptyState title="No farm profiles yet" detail="Use GPS once to fill the coordinates and Kenya county automatically, then save this farm." />}</section></div>
+    {selectedFarm && <>
+      <section className="panel farm-survey-panel"><div className="section-heading"><div><small>PERIMETER AND SATELLITE VIEW</small><h2>{selectedFarm.name} · {selectedFarm.county}</h2><p>Tap the map in order around each farm corner, or walk the perimeter and record each beacon with GPS.</p></div><span className="source-chip">{boundary.length} corners</span></div>
+        <div className="farm-survey-actions"><button className="secondary" type="button" onClick={addGpsCorner}><LocateFixed size={15} /> Record current corner</button><button className="secondary" type="button" onClick={() => setBoundary((points) => points.slice(0, -1))} disabled={!boundary.length}>Undo corner</button><button className="secondary" type="button" onClick={() => setBoundary([])} disabled={!boundary.length}>Clear outline</button><button className="primary" type="button" onClick={saveBoundary} disabled={busy || boundary.length < 3}>Save farm perimeter</button><button className="secondary" type="button" onClick={() => setSatelliteVisible((value) => !value)}>{satelliteVisible ? 'Hide NASA map layer' : 'Show NASA imagery'}</button></div>
+        <div className="farm-map-wrap"><MapContainer key={selectedFarm.id} center={[selectedFarm.latitude, selectedFarm.longitude]} zoom={15} scrollWheelZoom className="farm-map"><TileLayer attribution="Tiles &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community" url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" />{satelliteVisible && <WMSTileLayer url="https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi" layers="VIIRS_SNPP_CorrectedReflectance_TrueColor" format="image/jpeg" transparent={false} version="1.1.1" attribution="NASA GIBS / NASA Worldview, latest published layer date" />}
+          <FarmBoundaryClick onPoint={addBoundaryPoint} /><Marker position={[selectedFarm.latitude, selectedFarm.longitude]} />
+          {boundary.length >= 3 ? <Polygon positions={boundary.map((point) => [point.latitude, point.longitude])} pathOptions={{ color: '#42b675', weight: 3, fillColor: '#42b675', fillOpacity: 0.18 }} /> : boundary.length >= 2 ? <Polyline positions={boundary.map((point) => [point.latitude, point.longitude])} pathOptions={{ color: '#42b675', weight: 3, dashArray: '6 5' }} /> : null}
+          {boundary.map((point, index) => <Marker key={`${point.latitude}-${point.longitude}-${index}`} position={[point.latitude, point.longitude]} />)}
+        </MapContainer></div>
+        <div className="satellite-capture-bar"><div><b>NASA satellite browse imagery</b><small>FLOOD GATE checks the NASA layer calendar and saves the newest available image on or before your selected date. Data can lag; cloud, revisit timing and resolution can hide farm details. It is not a boundary survey or crop diagnosis.</small>{areaEstimate && <small>Estimated perimeter area: {areaEstimate.toFixed(2)} ha · local map projection estimate</small>}</div><label className="field">Requested imagery date<input type="date" value={satelliteDate} onChange={(event) => setSatelliteDate(event.target.value)} max={new Date().toISOString().slice(0, 10)} /></label><button className="primary" type="button" onClick={captureSatellite} disabled={satelliteBusy}>{satelliteBusy ? 'Requesting NASA image…' : 'Search & save NASA view'}</button></div>
+      </section>
+        <section className="panel"><div className="section-heading compact"><div><h3>Farm photos and videos</h3><p>Capture on mobile or upload existing files. These remain private and are not sent to an AI provider.</p></div><span className="count-badge">{media.length} files</span></div><div className="farm-media-upload"><label className="field">Take or upload a farm photo<input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) uploadMedia(file); event.target.value = ''; }} /></label><label className="field">Record or upload a farm video<input type="file" accept="video/mp4,video/webm,video/quicktime" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (file) uploadMedia(file); event.target.value = ''; }} /></label></div><p className="muted">Photos up to 8 MB and videos up to 50 MB. Per-file upload is capped on the server. Each upload is kept in the current farm record.</p>{media.length ? <div className="farm-media-grid">{media.map((item) => <PrivateFarmMedia key={item.id} item={item} api={api} onDelete={removeMedia} busy={busy} showError={showError} />)}</div> : <EmptyState title="No farm media saved" detail="Take a wide photo of the field or upload a short video to document the farm condition." />}</section>
+    </>}
   </div>;
 }
 
@@ -301,9 +496,9 @@ export function ApiManagement({ api, busy, flash, showError }) {
         <label className="switch-label"><input type="checkbox" checked={form.enabled} disabled={!current.adapter_supported} onChange={(event) => setForm({ ...form, enabled: event.target.checked })} /> Enable integration</label>
         {current.integration_kind === 'model' && <><label className="switch-label"><input type="checkbox" checked={form.validated_for_farmers} onChange={(event) => setForm({ ...form, validated_for_farmers: event.target.checked })} /> Approve model for farmer-facing output</label><InputField label="Validation report / review reference" value={form.validation_reference} onChange={(value) => setForm({ ...form, validation_reference: value })} /></>}
         {current.integration_kind === 'model' ? <p className="muted full-span">OpenAI-compatible mode works with providers that implement the chat completions API, bearer keys and JSON object responses. Other native provider APIs need a dedicated adapter. The credential is encrypted and never returned to this page.</p> : <label className="field full-span">Additional non-secret configuration (JSON)<textarea rows="4" value={extraText} onChange={(event) => setExtraText(event.target.value)} /></label>}<div className="api-actions form-submit"><button className="primary" disabled={busy}>Save configuration</button>{current.test_supported && <button className="secondary" type="button" onClick={() => test(current)} disabled={busy}><RefreshCw size={14} /> Test provider connection</button>}</div>
-      </form>{!current.adapter_supported && <p className="notice-line"><ShieldAlert size={15} /> This provider is registered for discovery and configuration. Its platform module adapter is not connected yet, so FLOOD GATE will not enable it as an active service.</p>}{current.integration_kind === 'model' && modelConfig.provider_mode === 'flood_gate' && <p className="notice-line"><ShieldAlert size={15} /> This mode sends the documented FLOOD GATE task/input JSON contract. A normal chat API key and endpoint will work only when you select OpenAI-compatible chat completions.</p>}<p className="muted">Last checked {dateText(current.last_checked_at)} · Last success {dateText(current.last_success_at)}{current.last_error ? ` · Latest error: ${current.last_error}` : ''}</p>
+      </form>{current.integration_kind === 'pending_delivery' ? <p className="notice-line"><ShieldAlert size={15} /> The supplied Olympus excerpt documents contact management only. This form can securely save the bearer token and test the read-only Contacts endpoint; SMS sending and phone verification remain unavailable until Olympus provides its message-send endpoint, fields and response example.</p> : !current.adapter_supported && <p className="notice-line"><ShieldAlert size={15} /> This provider is registered for discovery and configuration. Its platform module adapter is not connected yet, so FLOOD GATE will not enable it as an active service.</p>}{current.integration_kind === 'model' && modelConfig.provider_mode === 'flood_gate' && <p className="notice-line"><ShieldAlert size={15} /> This mode sends the documented FLOOD GATE task/input JSON contract. A normal chat API key and endpoint will work only when you select OpenAI-compatible chat completions.</p>}<p className="muted">Last checked {dateText(current.last_checked_at)} · Last success {dateText(current.last_success_at)}{current.last_error ? ` · Latest error: ${current.last_error}` : ''}</p>
     </section>}
-    {['marketplace', 'configured', 'active', 'inactive'].includes(tab) && <div className="api-card-grid">{filtered.map((item) => <article className="api-card" key={item.key}><div className="api-card-top"><div><small>{item.category}</small><h3>{item.name}</h3></div><span className={`state-tag ${item.enabled ? 'healthy' : item.credentials_saved ? 'configured' : 'inactive'}`}>{item.enabled ? item.health_status.replaceAll('_', ' ') : item.integration_kind === 'pending_adapter' ? 'adapter pending' : item.credentials_saved ? 'configured · disabled' : item.integration_kind === 'reference_only' ? 'reference only' : 'setup required'}</span></div><p>{item.description}</p><div className="api-module-list">{item.modules?.slice(0, 3).map((module) => <span key={module}>{module}</span>)}<span>{item.adapter_supported ? 'Module adapter ready' : item.integration_kind === 'pending_adapter' ? 'Waiting for provider API sample' : 'Catalogue entry · adapter pending'}</span></div><div className="api-card-foot"><small>{item.credentials_saved ? 'Credentials saved securely' : item.integration_kind === 'reference_only' ? 'Source listed; no public API assumed' : item.integration_kind === 'pending_adapter' ? 'Waiting for Olympus API documentation' : 'Credentials not saved'}</small><div>{item.integration_kind === 'pending_adapter' ? <button className="text-button" disabled title="API documentation is required before setup">Waiting for docs</button> : <button className="text-button" onClick={() => select(item)}>Configure</button>}{item.test_supported && <button className="text-button" onClick={() => test(item)} disabled={busy}>Test</button>}</div></div></article>)}</div>}
+    {['marketplace', 'configured', 'active', 'inactive'].includes(tab) && <div className="api-card-grid">{filtered.map((item) => <article className="api-card" key={item.key}><div className="api-card-top"><div><small>{item.category}</small><h3>{item.name}</h3></div><span className={`state-tag ${item.enabled ? 'healthy' : item.credentials_saved ? 'configured' : 'inactive'}`}>{item.enabled ? item.health_status.replaceAll('_', ' ') : item.integration_kind === 'pending_adapter' ? 'adapter pending' : item.integration_kind === 'pending_delivery' ? 'SMS adapter pending' : item.credentials_saved ? 'configured · disabled' : item.integration_kind === 'reference_only' ? 'reference only' : 'setup required'}</span></div><p>{item.description}</p><div className="api-module-list">{item.modules?.slice(0, 3).map((module) => <span key={module}>{module}</span>)}<span>{item.adapter_supported ? 'Module adapter ready' : item.integration_kind === 'pending_delivery' ? 'Contacts check ready · message adapter pending' : item.integration_kind === 'pending_adapter' ? 'Waiting for provider API sample' : 'Catalogue entry · adapter pending'}</span></div><div className="api-card-foot"><small>{item.credentials_saved ? 'Credentials saved securely' : item.integration_kind === 'reference_only' ? 'Source listed; no public API assumed' : item.integration_kind === 'pending_adapter' ? 'Waiting for provider API details' : 'Credentials not saved'}</small><div>{item.integration_kind === 'pending_adapter' ? <button className="text-button" disabled title="API documentation is required before setup">Waiting for docs</button> : <button className="text-button" onClick={() => select(item)}>Configure</button>}{item.test_supported && <button className="text-button" onClick={() => test(item)} disabled={busy}>Test</button>}</div></div></article>)}</div>}
     {tab === 'usage' && <section className="panel"><div className="section-heading compact"><div><h3>Usage and limits</h3><p>Counts include logged read-only checks and model calls made through FLOOD GATE.</p></div><button className="secondary" onClick={load}><RefreshCw size={14} /> Refresh</button></div><div className="table-wrap"><table><thead><tr><th>Integration</th><th>State</th><th>Requests this month</th><th>Limit</th><th>Last success</th></tr></thead><tbody>{usage.map((item) => <tr key={item.key}><td>{item.name}</td><td>{item.health_status}</td><td>{item.requests_this_month}</td><td>{item.monthly_limit ?? 'Not set'}</td><td>{dateText(item.last_success_at)}</td></tr>)}</tbody></table></div></section>}
     {tab === 'logs' && <section className="panel"><div className="section-heading compact"><div><h3>API activity log</h3><p>Credential values and response bodies are not stored in this log.</p></div><button className="secondary" onClick={load}><RefreshCw size={14} /> Refresh</button></div>{logs.length ? <div className="table-wrap"><table><thead><tr><th>Time</th><th>Integration</th><th>Event</th><th>Outcome</th><th>HTTP</th><th>Duration</th><th>Detail</th></tr></thead><tbody>{logs.map((row) => <tr key={row.id}><td>{dateText(row.created_at)}</td><td>{integrations.find((item) => item.key === row.integration_key)?.name || row.integration_key}</td><td>{row.event}</td><td><span className={`state-tag ${row.outcome}`}>{row.outcome}</span></td><td>{row.status_code ?? '—'}</td><td>{row.duration_ms != null ? `${row.duration_ms} ms` : '—'}</td><td>{row.detail?.message || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No API activity has been recorded.</p>}</section>}
   </div>;
