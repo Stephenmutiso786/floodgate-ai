@@ -223,7 +223,7 @@ class ApiIntegration(Base):
     monthly_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     requests_this_month: Mapped[int] = mapped_column(Integer, default=0)
     usage_month: Mapped[str | None] = mapped_column(String(7), nullable=True)
-    health_status: Mapped[str] = mapped_column(String(24), default="not_configured", index=True)
+    health_status: Mapped[str] = mapped_column(String(40), default="not_configured", index=True)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
