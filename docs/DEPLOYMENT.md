@@ -8,20 +8,35 @@
 4. Register and verify an operator account, then run the first-super-admin CLI command inside a backend environment that uses the same `DATABASE_URL`.
 5. Configure SMTP if verification, reset or email warnings are to be used.
 
-## Render Blueprint
+## Railway deployment
 
-`render.yaml` declares a Docker API, Celery worker, Celery Beat worker, Vite static site, internal Key Value, and PostgreSQL. The Dockerfile and commands are relative to each service's `rootDir`. The API image runs `alembic upgrade head` before Uvicorn on service start.
+Deploy the monorepo as separate Railway services. Railway supports a root directory per service; use empty services first, then set each service's root directory and variables before its first deploy.
 
-When creating the Blueprint, provide:
+Create these services in one Railway project/environment:
 
-- `CORS_ORIGINS`: exact HTTPS static-site origin, no wildcard.
-- `FRONTEND_BASE_URL`: exact public frontend URL used in email links.
-- `VITE_API_BASE_URL`: public API origin.
-- `SMTP_HOST`, `SMTP_USERNAME` when needed, `SMTP_PASSWORD`, `SMTP_FROM`; email verification is enabled and fails startup if required SMTP host/from are missing.
-- `OPEN_METEO_USER_AGENT`: deployed product name plus an operator contact.
-- Optional `GEOCODER_USER_AGENT` if the operator separately changes `GEOCODER_PROVIDER` from `none` to `nominatim`.
+| Service | Source root | Build | Start |
+| --- | --- | --- | --- |
+| `flood-gate-api` | `/backend` | Dockerfile | The image runs `alembic upgrade head` and then Uvicorn. Set the Railway `PORT` variable as usual. |
+| `flood-gate-worker` | `/backend` | Same backend Dockerfile | `celery -A app.celery_app:celery_app worker --loglevel=INFO --concurrency=2` |
+| `flood-gate-scheduler` | `/backend` | Same backend Dockerfile | `celery -A app.celery_app:celery_app beat --loglevel=INFO` |
+| `flood-gate-web` | `/frontend` | `frontend/Dockerfile` | Nginx serves the built SPA on port `8080`; set `PORT=8080`. |
+| PostgreSQL | Railway database service | Managed database | Must allow the `postgis` extension used by the initial migration. Verify extension support before the first API deploy. |
+| Redis | Railway Redis-compatible service | Managed or approved service | Provide its private connection URL to the API, worker and scheduler. |
 
-The Blueprint sets access-limited Redis and generated JWT secret values. Worker references supply SMTP and forecast User-Agent configuration required for jobs. Confirm the database plan/region and retention/backup options in the Render dashboard before accepting user data.
+The web image needs `VITE_API_BASE_URL` at build time. Set the public HTTPS API origin in the web service variables; the frontend Dockerfile declares it as a build argument. Set `CORS_ORIGINS` to the exact HTTPS web origin and `FRONTEND_BASE_URL` to that same public URL. Do not use a wildcard for credentialed browser requests.
+
+Set these production values through Railway's service variables and shared/reference variables:
+
+- API: `APP_ENV=production`, `DATABASE_URL`, a long random `JWT_SECRET`, a separate random `INTEGRATION_ENCRYPTION_KEY` (at least 32 characters), `CORS_ORIGINS`, `FRONTEND_BASE_URL`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=none`, `REDIS_URL`, and `CELERY_BROKER_URL`.
+- Worker: the same `DATABASE_URL`, `INTEGRATION_ENCRYPTION_KEY`, `REDIS_URL` and `CELERY_BROKER_URL`. Add SMTP, SMS, WhatsApp and forecast settings needed by its tasks.
+- Scheduler: `REDIS_URL` and `CELERY_BROKER_URL`.
+- Email: `SMTP_HOST`, `SMTP_FROM`, and provider credentials/settings. Email verification is enabled in production and needs valid mail configuration.
+- Forecast: `OPEN_METEO_USER_AGENT` should identify the deployed service and provide an operator contact. Configure `FLOOD_API_KEY` only if required by the selected provider plan.
+- Geocoding: keep `GEOCODER_PROVIDER=none` unless an operator configures a provider and its contact User-Agent.
+
+Use `/api/v1/health/ready` as the API healthcheck path. Set `CORS_ORIGINS`, `FRONTEND_BASE_URL`, and `VITE_API_BASE_URL` only after Railway assigns the public service domains. Keep the integration encryption key stable and shared with the worker; replacing it without re-encrypting stored credentials makes them unreadable. Set up PostgreSQL backups and retention in Railway before accepting user data.
+
+Only the API service should run Alembic at startup. The worker and scheduler use the same backend image but override its start command, so they do not race migrations.
 
 ## Post-deploy acceptance checks
 
@@ -35,4 +50,4 @@ The Blueprint sets access-limited Redis and generated JWT secret values. Worker 
 - Register a real sourced dataset, run a worker training job, review candidate metrics and ensure no operational prediction is returned.
 - Test worker restart, job failure, Redis outage handling, Postgres backups and restore.
 
-This workspace has not been deployed to Render. A Blueprint declaration is not evidence of live service health, delivery, backup recovery, or flood prediction performance.
+This repository has not been verified against a live Railway deployment. Local Docker/build checks do not prove service health, provider delivery, backup recovery, or flood prediction performance.

@@ -169,14 +169,14 @@ function WeatherChart({ rows }) {
   const data = rows.map((row) => ({ ...row, label: new Date(row.valid_at).toLocaleString([], { weekday: 'short', hour: '2-digit' }) }));
   return <div className="chart-wrap"><ResponsiveContainer width="100%" height={260}><LineChart data={data} margin={{ top: 8, right: 18, left: -20, bottom: 0 }}>
     <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="label" minTickGap={28} tick={{ fill: 'var(--chart-label)', fontSize: 10 }} /><YAxis tick={{ fill: 'var(--chart-label)', fontSize: 10 }} /><Tooltip contentStyle={{ background: 'var(--chart-tooltip)', border: '1px solid var(--border)', borderRadius: 9, color: 'var(--text)' }} />
-    <Line type="monotone" dataKey="precipitation_mm" name="Precipitation (mm)" stroke="#42c8da" strokeWidth={2.5} dot={false} connectNulls={false} /><Line type="monotone" dataKey="precipitation_probability" name="Precipitation probability (%)" stroke="#c2e777" strokeWidth={2} dot={false} connectNulls={false} />
+    <Line type="monotone" dataKey="precipitation_mm" name="Precipitation (mm)" stroke="#168b4e" strokeWidth={2.5} dot={false} connectNulls={false} /><Line type="monotone" dataKey="precipitation_probability" name="Precipitation probability (%)" stroke="#80bf68" strokeWidth={2} dot={false} connectNulls={false} />
   </LineChart></ResponsiveContainer></div>;
 }
 function RiverDischargeChart({ rows }) {
   const data = rows.map((row) => ({ ...row, label: row.valid_date }));
   return <div className="chart-wrap"><ResponsiveContainer width="100%" height={240}><LineChart data={data} margin={{ top: 8, right: 18, left: -20, bottom: 0 }}>
     <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="label" minTickGap={26} tick={{ fill: 'var(--chart-label)', fontSize: 10 }} /><YAxis tick={{ fill: 'var(--chart-label)', fontSize: 10 }} /><Tooltip contentStyle={{ background: 'var(--chart-tooltip)', border: '1px solid var(--border)', borderRadius: 9, color: 'var(--text)' }} />
-    <Line type="monotone" dataKey="discharge_m3s" name="Modelled discharge (m³/s)" stroke="#64d4bd" strokeWidth={2.5} dot={false} connectNulls={false} />
+    <Line type="monotone" dataKey="discharge_m3s" name="Modelled discharge (m³/s)" stroke="#278d5c" strokeWidth={2.5} dot={false} connectNulls={false} />
   </LineChart></ResponsiveContainer></div>;
 }
 
@@ -650,7 +650,7 @@ export default function App() {
   else if (page === 'Livestock Health') content = <LivestockHealth api={api} farms={farms} busy={busy} flash={flash} showError={showError} />;
   else if (page === 'Farm Predictions') content = <FarmPredictions api={api} farms={farms} busy={busy} flash={flash} showError={showError} />;
   else if (page === 'Agriculture & livestock') content = user.role === 'SUPER_ADMIN'
-    ? <AgricultureGovernance api={api} setPage={setPage} showError={showError} />
+    ? <AgricultureGovernance api={api} setPage={setPage} flash={flash} showError={showError} />
     : <section className="panel"><Empty title="Super Admin access required" body="Agriculture model controls and platform-wide usage totals are restricted to the Super Admin." /></section>;
   else if (page === 'API Management') content = user.role === 'SUPER_ADMIN'
     ? <ApiManagement api={api} busy={busy} flash={flash} showError={showError} />

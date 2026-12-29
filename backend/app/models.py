@@ -270,6 +270,29 @@ class AgriculturePrediction(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class AgricultureLearningCase(Base):
+    """Farmer-consented correction reviewed before it can enter a learning export."""
+    __tablename__ = "agriculture_learning_cases"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "source_kind", "source_id", name="uq_agri_learning_owner_source"),
+        Index("ix_agri_learning_status_created", "review_status", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), index=True)
+    source_id: Mapped[int] = mapped_column(Integer)
+    corrected_label: Mapped[str] = mapped_column(String(300))
+    label_source: Mapped[str] = mapped_column(String(240))
+    observed_outcome: Mapped[str | None] = mapped_column(Text, nullable=True)
+    farmer_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    training_consent: Mapped[bool] = mapped_column(Boolean, default=False)
+    review_status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    reviewer_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
 class LivestockCareRecord(Base):
     __tablename__ = "livestock_care_records"
     __table_args__ = (Index("ix_livestock_care_owner_date", "owner_id", "event_date"),)

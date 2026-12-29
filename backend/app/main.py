@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import csv
+import base64
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import hmac
 import io
 import json
 import math
+import re
 from secrets import randbelow, token_urlsafe
 from typing import Any
 
@@ -25,7 +27,7 @@ from app.integrations import (AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADA
                               decrypt_secret, encrypt_secret, ensure_catalog,
                               integration_public, run_model, test_connection,
                               use_integration, validate_endpoint_url)
-from app.models import (AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
+from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
                         AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction,
                         InAppNotification, ModelTrainingJob, ModelVersion,
                         LivestockAnimal, LivestockCareRecord, LivestockHealthAssessment,
@@ -42,7 +44,8 @@ from app.providers.glofas import (ATTRIBUTION as RIVER_ATTRIBUTION,
                                   RiverProviderUnavailable, fetch_river_discharge)
 from app.providers.notifications import (NotificationProviderError, send_sms,
                                          sms_configured, whatsapp_configured)
-from app.schemas import (AgriculturePredictionCreate, AgriculturePredictionPublic,
+from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
+                         AgriculturePredictionCreate, AgriculturePredictionPublic,
                          AlertCreate, ApiIntegrationUpdate, ApiMessage, AuthResponse,
                          CropScanPublic, CustomApiCreate, EmailTokenRequest,
                          FarmCreate, FarmPublic,
@@ -997,8 +1000,9 @@ async def list_api_integrations(actor: User = Depends(require_roles("SUPER_ADMIN
 async def agriculture_admin_overview(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
     ensure_catalog(db)
 
-    def status_counts(model):
-        rows = db.execute(select(model.status, func.count(model.id)).group_by(model.status)).all()
+    def status_counts(model, field_name: str = "status"):
+        state_field = getattr(model, field_name)
+        rows = db.execute(select(state_field, func.count(model.id)).group_by(state_field)).all()
         return {str(name): count for name, count in rows}
 
     models = [db.get(ApiIntegration, key) for key in
@@ -1010,9 +1014,282 @@ async def agriculture_admin_overview(actor: User = Depends(require_roles("SUPER_
                                    "statuses": status_counts(LivestockHealthAssessment)},
         "farm_predictions": {"total": db.scalar(select(func.count(AgriculturePrediction.id))) or 0,
                              "statuses": status_counts(AgriculturePrediction)},
+        "learning_cases": {"total": db.scalar(select(func.count(AgricultureLearningCase.id))) or 0,
+                           "statuses": status_counts(AgricultureLearningCase, "review_status")},
         "models": [integration_public(record) for record in models if record],
         "privacy_note": "Counts are platform-wide. This overview does not expose farmer names, photos, symptoms or farm coordinates.",
     }
+
+
+def _learning_case_public(case: AgricultureLearningCase, source: Any | None,
+                         db: Session) -> dict[str, Any]:
+    return {
+        "id": case.id,
+        "source_kind": case.source_kind,
+        "source_id": case.source_id,
+        "corrected_label": case.corrected_label,
+        "label_source": case.label_source,
+        "observed_outcome": case.observed_outcome,
+        "farmer_notes": case.farmer_notes,
+        "review_status": case.review_status,
+        "reviewer_notes": case.reviewer_notes,
+        "created_at": case.created_at,
+        "reviewed_at": case.reviewed_at,
+        "model_provider": getattr(source, "model_provider", None),
+        "model_version": getattr(source, "model_version", None),
+        "original_result": getattr(source, "result", None),
+        "input_summary": _learning_input_summary(case.source_kind, source, db),
+    }
+
+
+def _learning_input_summary(source_kind: str, source: Any | None,
+                            db: Session) -> dict[str, Any]:
+    if source is None:
+        return {"record_available": False}
+    if source_kind == "crop_scan":
+        return {"crop_type": source.crop_type, "notes": source.notes,
+                "image_available": bool(source.image_data)}
+    if source_kind == "livestock_assessment":
+        return {"species": source.species, "symptoms": source.symptoms,
+                "duration": source.duration, "image_available": bool(source.image_data)}
+    farm = db.get(Farm, source.farm_id) if source_kind == "farm_prediction" else None
+    return {"crop_type": source.crop_type,
+            "planting_date": source.planting_date.isoformat() if source.planting_date else None,
+            "soil_type": source.soil_type, "irrigation_method": source.irrigation_method,
+            "county": getattr(farm, "county", None), "farm_area_hectares": getattr(farm, "area_hectares", None)}
+
+
+def _learning_source(db: Session, source_kind: str, source_id: int) -> Any | None:
+    model = {"crop_scan": CropScan, "livestock_assessment": LivestockHealthAssessment,
+             "farm_prediction": AgriculturePrediction}.get(source_kind)
+    return db.get(model, source_id) if model else None
+
+
+def _approved_learning_examples(db: Session, source_kind: str, limit: int = 8) -> list[dict[str, Any]]:
+    cases = db.scalars(select(AgricultureLearningCase).where(
+        AgricultureLearningCase.source_kind == source_kind,
+        AgricultureLearningCase.review_status == "approved",
+        AgricultureLearningCase.training_consent.is_(True),
+    ).order_by(AgricultureLearningCase.reviewed_at.desc(), AgricultureLearningCase.id.desc()).limit(limit)).all()
+    examples: list[dict[str, Any]] = []
+    for case in cases:
+        source = _learning_source(db, source_kind, case.source_id)
+        if not source:
+            continue
+        owner = db.get(User, case.owner_id)
+        if source_kind == "crop_scan":
+            inputs = {"crop_type": source.crop_type, "observations": _learning_redact(source.notes, owner)}
+        elif source_kind == "livestock_assessment":
+            inputs = {"species": source.species, "symptoms": _learning_redact(source.symptoms, owner),
+                      "duration": source.duration}
+        else:
+            farm = db.get(Farm, source.farm_id)
+            inputs = {"crop_type": source.crop_type,
+                      "planting_date": source.planting_date.isoformat() if source.planting_date else None,
+                      "soil_type": source.soil_type, "irrigation_method": source.irrigation_method,
+                      "county": farm.county if farm else None,
+                      "farm_area_hectares": farm.area_hectares if farm else None}
+        examples.append({"inputs": inputs, "prior_model_output": _learning_redact_value(source.result, owner),
+                         "reviewed_label": _learning_redact(case.corrected_label, owner),
+                         "observed_outcome": _learning_redact(case.observed_outcome, owner),
+                         "label_source": _learning_redact(case.label_source, owner)})
+    return examples
+
+
+def _learning_redact(value: str | None, owner: User | None) -> str | None:
+    if not value:
+        return value
+    cleaned = value
+    if owner:
+        for private in (owner.full_name, owner.email, owner.phone_number):
+            if private:
+                cleaned = re.sub(re.escape(private), "[redacted]", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[redacted email]", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<!\w)\+?\d[\d\s().-]{7,}\d(?!\w)", "[redacted phone]", cleaned)
+    return cleaned[:2000]
+
+
+def _learning_redact_value(value: Any, owner: User | None, depth: int = 0) -> Any:
+    """Apply the same account/contact redaction to nested provider result JSON."""
+    if depth > 5:
+        return "[nested data omitted]"
+    if isinstance(value, str):
+        return _learning_redact(value, owner)
+    if isinstance(value, dict):
+        return {str(_learning_redact(str(key), owner) or "")[:120]:
+                _learning_redact_value(item, owner, depth + 1)
+                for key, item in list(value.items())[:40]}
+    if isinstance(value, list):
+        return [_learning_redact_value(item, owner, depth + 1) for item in value[:20]]
+    return value
+
+
+@app.post("/api/v1/agriculture/learning-feedback", status_code=status.HTTP_201_CREATED)
+async def submit_agriculture_learning_feedback(payload: AgricultureLearningFeedback,
+                                               user: User = Depends(get_current_user),
+                                               db: Session = Depends(get_db)):
+    source = _learning_source(db, payload.source_kind, payload.source_id)
+    if not source or source.owner_id != user.id:
+        raise HTTPException(status_code=404, detail="That agriculture record was not found in this account.")
+    existing = db.scalar(select(AgricultureLearningCase).where(
+        AgricultureLearningCase.owner_id == user.id,
+        AgricultureLearningCase.source_kind == payload.source_kind,
+        AgricultureLearningCase.source_id == payload.source_id,
+    ))
+    if existing:
+        if existing.review_status != "pending":
+            raise HTTPException(status_code=409, detail="This case has already been reviewed and cannot be resubmitted.")
+        existing.corrected_label = payload.corrected_label.strip()
+        existing.label_source = payload.label_source.strip()
+        existing.observed_outcome = payload.observed_outcome.strip() if payload.observed_outcome else None
+        existing.farmer_notes = payload.farmer_notes.strip() if payload.farmer_notes else None
+        case = existing
+    else:
+        case = AgricultureLearningCase(
+            owner_id=user.id, source_kind=payload.source_kind, source_id=payload.source_id,
+            corrected_label=payload.corrected_label.strip(), label_source=payload.label_source.strip(),
+            observed_outcome=payload.observed_outcome.strip() if payload.observed_outcome else None,
+            farmer_notes=payload.farmer_notes.strip() if payload.farmer_notes else None,
+            training_consent=True, review_status="pending",
+        )
+        db.add(case)
+        db.flush()
+    _audit(db, user.id, "agriculture.learning_feedback_submitted", "agriculture_learning_case",
+           case.id, {"source_kind": payload.source_kind, "source_id": payload.source_id,
+                                            "training_consent": True})
+    db.commit()
+    db.refresh(case)
+    return {"id": case.id, "review_status": case.review_status, "created_at": case.created_at,
+            "message": "Thank you. This correction is queued for administrator review before it can enter a learning export."}
+
+
+@app.delete("/api/v1/agriculture/learning-feedback/{case_id}")
+async def withdraw_agriculture_learning_feedback(case_id: int,
+                                                 user: User = Depends(get_current_user),
+                                                 db: Session = Depends(get_db)):
+    case = db.scalar(select(AgricultureLearningCase).where(
+        AgricultureLearningCase.id == case_id,
+        AgricultureLearningCase.owner_id == user.id,
+    ))
+    if not case:
+        raise HTTPException(status_code=404, detail="Learning feedback not found in this account.")
+    _audit(db, user.id, "agriculture.learning_feedback_withdrawn", "agriculture_learning_case",
+           case.id, {"source_kind": case.source_kind, "source_id": case.source_id,
+                     "was_approved": case.review_status == "approved"})
+    db.delete(case)
+    db.commit()
+    return {"message": "Learning feedback withdrawn. It will no longer be used in future examples or exports."}
+
+
+@app.get("/api/v1/admin/agriculture/learning-cases")
+async def list_agriculture_learning_cases(review_status: str = Query(default="pending", pattern="^(pending|approved|rejected|all)$"),
+                                          actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                          db: Session = Depends(get_db)):
+    query = select(AgricultureLearningCase).order_by(AgricultureLearningCase.created_at.desc()).limit(200)
+    if review_status != "all":
+        query = query.where(AgricultureLearningCase.review_status == review_status)
+    cases = db.scalars(query).all()
+    return [_learning_case_public(case, _learning_source(db, case.source_kind, case.source_id), db)
+            for case in cases]
+
+
+@app.get("/api/v1/admin/agriculture/learning-cases/{case_id}/source-image")
+async def get_agriculture_learning_source_image(case_id: int,
+                                                response: Response,
+                                                actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                                db: Session = Depends(get_db)):
+    case = db.get(AgricultureLearningCase, case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Learning case not found.")
+    source = _learning_source(db, case.source_kind, case.source_id)
+    if not source or not getattr(source, "image_data", None):
+        raise HTTPException(status_code=404, detail="This case has no source image.")
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    _audit(db, actor.id, "agriculture.learning_source_image_viewed", "agriculture_learning_case",
+           case.id, {"source_kind": case.source_kind})
+    db.commit()
+    return {"image_base64": base64.b64encode(source.image_data).decode("ascii"),
+            "image_mime_type": source.image_mime_type}
+
+
+@app.post("/api/v1/admin/agriculture/learning-cases/{case_id}/review")
+async def review_agriculture_learning_case(case_id: int, payload: AgricultureLearningReview,
+                                           actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                           db: Session = Depends(get_db)):
+    case = db.get(AgricultureLearningCase, case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Learning case not found.")
+    if case.review_status != "pending":
+        raise HTTPException(status_code=409, detail="Only pending learning cases can be reviewed.")
+    if payload.decision == "approved" and not _learning_source(db, case.source_kind, case.source_id):
+        raise HTTPException(status_code=409, detail="The source agriculture record is no longer available.")
+    case.review_status = payload.decision
+    case.reviewer_notes = payload.reviewer_notes.strip()
+    case.reviewed_by_id = actor.id
+    case.reviewed_at = utcnow()
+    _audit(db, actor.id, f"agriculture.learning_case.{payload.decision}",
+           "agriculture_learning_case", case.id,
+           {"source_kind": case.source_kind, "source_id": case.source_id,
+            "training_consent": case.training_consent})
+    db.commit()
+    return {"id": case.id, "review_status": case.review_status, "reviewed_at": case.reviewed_at}
+
+
+@app.get("/api/v1/admin/agriculture/learning-export")
+async def export_agriculture_learning_data(actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                           db: Session = Depends(get_db)):
+    cases = db.scalars(select(AgricultureLearningCase).where(
+        AgricultureLearningCase.review_status == "approved",
+        AgricultureLearningCase.training_consent.is_(True),
+    ).order_by(AgricultureLearningCase.reviewed_at, AgricultureLearningCase.id).limit(100)).all()
+    examples: list[dict[str, Any]] = []
+    encoded_bytes = 0
+    for case in cases:
+        source = _learning_source(db, case.source_kind, case.source_id)
+        if not source:
+            continue
+        owner = db.get(User, case.owner_id)
+        task = {"crop_scan": "crop_disease_scan", "livestock_assessment": "livestock_health_triage",
+                "farm_prediction": "farm_prediction"}[case.source_kind]
+        if case.source_kind == "crop_scan":
+            fields = {"crop_type": source.crop_type, "notes": _learning_redact(source.notes, owner), "country_code": "KE"}
+            image, mime_type = source.image_data, source.image_mime_type
+            target = {"corrected_label": _learning_redact(case.corrected_label, owner),
+                      "observed_outcome": _learning_redact(case.observed_outcome, owner)}
+        elif case.source_kind == "livestock_assessment":
+            fields = {"species": source.species, "symptoms": _learning_redact(source.symptoms, owner),
+                      "duration": source.duration, "country_code": "KE"}
+            image, mime_type = source.image_data, source.image_mime_type
+            target = {"corrected_label": _learning_redact(case.corrected_label, owner),
+                      "observed_outcome": _learning_redact(case.observed_outcome, owner)}
+        else:
+            farm = db.get(Farm, source.farm_id)
+            fields = {"crop_type": source.crop_type, "planting_date": source.planting_date.isoformat() if source.planting_date else None,
+                      "soil_type": source.soil_type, "irrigation_method": source.irrigation_method,
+                      "county": farm.county if farm else None,
+                      "farm_area_hectares": farm.area_hectares if farm else None}
+            image = mime_type = None
+            target = {"corrected_label": _learning_redact(case.corrected_label, owner),
+                      "observed_outcome": _learning_redact(case.observed_outcome, owner)}
+        if image:
+            encoded_bytes += len(image)
+            if encoded_bytes > 25 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="The reviewed image dataset is too large for one export. Export fewer approved cases first.")
+            fields["image_base64"] = base64.b64encode(image).decode("ascii")
+            fields["image_mime_type"] = mime_type
+        examples.append({"task": task, "input": fields,
+                         "prior_model_output": _learning_redact_value(source.result, owner),
+                         "target": target,
+                         "label_source": _learning_redact(case.label_source, owner),
+                         "reviewer_notes": _learning_redact(case.reviewer_notes, owner)})
+    _audit(db, actor.id, "agriculture.learning_data_exported", "agriculture_learning_dataset", None,
+           {"example_count": len(examples), "image_bytes": encoded_bytes})
+    db.commit()
+    return {"format": "FLOOD GATE agriculture supervised examples v1",
+            "example_count": len(examples),
+            "training_note": "Use only with a provider/model training process that accepts these examples. This export does not train or update a model.",
+            "examples": examples}
 
 
 @app.put("/api/v1/admin/api-integrations/{integration_key}")
@@ -1036,6 +1313,24 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
         validate_endpoint_url(payload.endpoint_url)
     if payload.enabled and not payload.endpoint_url:
         raise HTTPException(status_code=422, detail="Configure a provider endpoint before enabling this integration.")
+    if integration_key in {"crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai"}:
+        provider_mode = str(payload.extra_config.get("provider_mode", "flood_gate")).strip().lower()
+        if provider_mode not in {"flood_gate", "openai_compatible"}:
+            raise HTTPException(status_code=422, detail="Choose FLOOD GATE inference contract or OpenAI-compatible chat completions.")
+        if provider_mode == "openai_compatible":
+            if payload.auth_type != "bearer":
+                raise HTTPException(status_code=422, detail="OpenAI-compatible providers use a bearer API key.")
+            if payload.enabled and len(str(payload.extra_config.get("model_id", "")).strip()) < 2:
+                raise HTTPException(status_code=422, detail="Enter the model ID supplied by your AI provider.")
+        model_identity_changed = (
+            payload.endpoint_url != record.endpoint_url or
+            payload.extra_config.get("provider_mode", "flood_gate") != record.extra_config.get("provider_mode", "flood_gate") or
+            payload.extra_config.get("provider_name", "") != record.extra_config.get("provider_name", "") or
+            payload.extra_config.get("model_id", "") != record.extra_config.get("model_id", "")
+        )
+        if (model_identity_changed and record.validated_for_farmers and payload.validated_for_farmers and
+                payload.validation_reference == record.validation_reference):
+            raise HTTPException(status_code=409, detail="Changing the model endpoint, provider or model ID requires a new review reference before farmer-facing approval can continue.")
     has_secret_after_save = (False if payload.clear_credentials or payload.auth_type == "none"
                              else bool(payload.credentials and payload.credentials.strip()) or bool(record.secret_ciphertext))
     if payload.enabled and payload.auth_type != "none" and not has_secret_after_save:
@@ -1308,14 +1603,16 @@ async def submit_crop_scan(
         try:
             response, duration = await run_model(model, "crop_disease_scan",
                                                  {"crop_type": scan.crop_type, "notes": scan.notes,
-                                                  "country_code": "KE"}, content, image_type)
+                                                  "country_code": "KE",
+                                                  "reviewed_learning_examples": _approved_learning_examples(db, "crop_scan")},
+                                                 content, image_type)
             conditions, version = _safe_model_conditions(response)
             scan.status = "preliminary_model_screen" if conditions else "model_uncertain"
             scan.result = {"possible_conditions": conditions, "review_required": True,
                            "guidance": ["This is an AI-assisted screening result, not a diagnosis.",
                                         "Ask an agricultural extension officer to review uncertain or worsening symptoms.",
                                         "Do not apply an unverified chemical or dosage based on this screen."]}
-            scan.model_provider = model.display_name
+            scan.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             scan.model_version = version
             _integration_event(db, model, "crop_disease_scan", "success",
                                {"scan_id": scan.id}, duration_ms=duration, status_code=200)
@@ -1334,11 +1631,21 @@ async def submit_crop_scan(
     return scan
 
 
-@app.get("/api/v1/agriculture/crop-scans", response_model=list[CropScanPublic])
+@app.get("/api/v1/agriculture/crop-scans")
 async def list_crop_scans(limit: int = Query(default=50, ge=1, le=100),
                           user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return list(db.scalars(select(CropScan).where(CropScan.owner_id == user.id)
-                           .order_by(CropScan.created_at.desc()).limit(limit)).all())
+    records = list(db.scalars(select(CropScan).where(CropScan.owner_id == user.id)
+                              .order_by(CropScan.created_at.desc()).limit(limit)).all())
+    cases = db.scalars(select(AgricultureLearningCase).where(
+        AgricultureLearningCase.owner_id == user.id,
+        AgricultureLearningCase.source_kind == "crop_scan",
+        AgricultureLearningCase.source_id.in_([row.id for row in records] or [-1]),
+    )).all()
+    by_source = {case.source_id: case for case in cases}
+    return [{**CropScanPublic.model_validate(row).model_dump(),
+             "learning_feedback": ({"id": by_source[row.id].id,
+                                    "review_status": by_source[row.id].review_status}
+                                   if row.id in by_source else None)} for row in records]
 
 
 @app.delete("/api/v1/agriculture/crop-scans/{scan_id}", response_model=ApiMessage)
@@ -1437,7 +1744,8 @@ async def submit_livestock_assessment(
             response, duration_ms = await run_model(
                 model, "livestock_health_triage",
                 {"species": assessment.species, "symptoms": assessment.symptoms,
-                 "duration": assessment.duration, "country_code": "KE"},
+                 "duration": assessment.duration, "country_code": "KE",
+                 "reviewed_learning_examples": _approved_learning_examples(db, "livestock_assessment")},
                 image_data, image_type,
             )
             conditions, version = _safe_model_conditions(response)
@@ -1449,7 +1757,7 @@ async def submit_livestock_assessment(
             assessment.result = {"possible_conditions": conditions, "red_flag_detected": red_flag,
                                  "guidance": assessment.result["guidance"],
                                  "review_required": True}
-            assessment.model_provider = model.display_name
+            assessment.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             assessment.model_version = version
             _integration_event(db, model, "livestock_health_triage", "success",
                                {"assessment_id": assessment.id}, duration_ms=duration_ms, status_code=200)
@@ -1467,11 +1775,21 @@ async def submit_livestock_assessment(
     return assessment
 
 
-@app.get("/api/v1/livestock/assessments", response_model=list[LivestockAssessmentPublic])
+@app.get("/api/v1/livestock/assessments")
 async def list_livestock_assessments(limit: int = Query(default=50, ge=1, le=100),
                                      user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return list(db.scalars(select(LivestockHealthAssessment).where(LivestockHealthAssessment.owner_id == user.id)
-                           .order_by(LivestockHealthAssessment.created_at.desc()).limit(limit)).all())
+    records = list(db.scalars(select(LivestockHealthAssessment).where(LivestockHealthAssessment.owner_id == user.id)
+                              .order_by(LivestockHealthAssessment.created_at.desc()).limit(limit)).all())
+    cases = db.scalars(select(AgricultureLearningCase).where(
+        AgricultureLearningCase.owner_id == user.id,
+        AgricultureLearningCase.source_kind == "livestock_assessment",
+        AgricultureLearningCase.source_id.in_([row.id for row in records] or [-1]),
+    )).all()
+    by_source = {case.source_id: case for case in cases}
+    return [{**LivestockAssessmentPublic.model_validate(row).model_dump(),
+             "learning_feedback": ({"id": by_source[row.id].id,
+                                    "review_status": by_source[row.id].review_status}
+                                   if row.id in by_source else None)} for row in records]
 
 
 @app.get("/api/v1/livestock/animals/{animal_id}/care-records", response_model=list[LivestockCareRecordPublic])
@@ -1554,6 +1872,7 @@ async def create_agriculture_prediction(payload: AgriculturePredictionCreate,
                            "rainfall_mm": row.precipitation_mm, "temperature_c": row.temperature_c,
                            "humidity_pct": row.relative_humidity_pct} for row in weather_rows],
                        "weather_source": "stored provider forecast" if weather_rows else "unavailable"}
+        model_input["reviewed_learning_examples"] = _approved_learning_examples(db, "farm_prediction")
         try:
             response, duration_ms = await run_model(model, "farm_prediction", model_input, None, None)
             raw = response["prediction"]
@@ -1561,7 +1880,7 @@ async def create_agriculture_prediction(payload: AgriculturePredictionCreate,
             prediction.status = "preliminary_model_prediction" if prediction.result else "model_uncertain"
             if not prediction.result:
                 prediction.result = {"message": "The model response did not include a supported estimate or advisory. No prediction was produced."}
-            prediction.model_provider = model.display_name
+            prediction.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             prediction.model_version = str(response.get("model_version", ""))[:120] or None
             _integration_event(db, model, "farm_prediction", "success",
                                {"prediction_id": prediction.id}, duration_ms=duration_ms, status_code=200)
@@ -1578,11 +1897,21 @@ async def create_agriculture_prediction(payload: AgriculturePredictionCreate,
     return prediction
 
 
-@app.get("/api/v1/agriculture/predictions", response_model=list[AgriculturePredictionPublic])
+@app.get("/api/v1/agriculture/predictions")
 async def list_agriculture_predictions(limit: int = Query(default=30, ge=1, le=100),
                                        user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return list(db.scalars(select(AgriculturePrediction).where(AgriculturePrediction.owner_id == user.id)
-                           .order_by(AgriculturePrediction.created_at.desc()).limit(limit)).all())
+    records = list(db.scalars(select(AgriculturePrediction).where(AgriculturePrediction.owner_id == user.id)
+                              .order_by(AgriculturePrediction.created_at.desc()).limit(limit)).all())
+    cases = db.scalars(select(AgricultureLearningCase).where(
+        AgricultureLearningCase.owner_id == user.id,
+        AgricultureLearningCase.source_kind == "farm_prediction",
+        AgricultureLearningCase.source_id.in_([row.id for row in records] or [-1]),
+    )).all()
+    by_source = {case.source_id: case for case in cases}
+    return [{**AgriculturePredictionPublic.model_validate(row).model_dump(),
+             "learning_feedback": ({"id": by_source[row.id].id,
+                                    "review_status": by_source[row.id].review_status}
+                                   if row.id in by_source else None)} for row in records]
 
 
 @app.get("/api/v1/research/observations.csv")

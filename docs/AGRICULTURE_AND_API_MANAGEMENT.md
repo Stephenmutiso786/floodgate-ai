@@ -6,7 +6,9 @@ The public portal has Crop Disease Scanner, Livestock Health and Farm Prediction
 
 - Crop scans accept JPEG, PNG or WebP images up to 5 MB and are limited to 10 submissions per account per day. Photos are stored privately in the database and can be deleted by their owner. The model receives a photo only after the farmer checks the consent box and an approved model is available.
 - Livestock records cover common farm species, symptom reports, optional photos, conservative red-flag triage, and vaccination or care history. Screening is limited to 10 reports per account per day. Medicines in care history are user-entered records, not FLOOD GATE prescriptions.
-- Farm predictions use the farmer's farm details and up to 72 stored nearby weather forecast points when available. Requests are limited to 20 per account per day. The platform stores no estimate when a reviewed model is unavailable.
+- Farm predictions use the farmer's farm details and up to 72 stored nearby weather forecast points when available. Up to eight consented, administrator-reviewed cases for the same task are supplied as contextual examples. Requests are limited to 20 per account per day. The platform stores no estimate when a reviewed model is unavailable.
+
+Farmers can submit a correction or observed outcome for their crop, livestock or farm prediction record. This is a separate, optional training-data consent. A Super Admin must approve the case and add review notes before it is used. Approved cases are supplied as examples to future matching inference requests, and can be exported from **Super Admin Portal → Agriculture & livestock** for a provider-specific training process. This is retrieval of reviewed examples at inference time; it does not update a model's learned weights by itself. The export omits account IDs and exact coordinates, and applies basic redaction to matching account names, email addresses and phone numbers in text. This is not guaranteed anonymisation: free-text fields may still identify someone, and image exports contain the farmer's original photo, which may include identifying details or metadata. Super Admins must inspect text and photos before approval and export. The source photo can be opened in the audited admin review screen. Once downloaded, an export copy cannot be recalled by FLOOD GATE; withdrawing consent removes the case from future prompts and exports only.
 
 All animal and crop model outputs are preliminary possible conditions. They do not establish a diagnosis. FLOOD GATE does not prescribe medicines or doses, calculate withdrawal periods, or replace an agricultural extension officer or veterinarian. Urgent animal red flags are handled as precautionary triage. A qualified veterinarian must make treatment decisions.
 
@@ -22,6 +24,8 @@ The current connected adapters are:
 - Africa's Talking SMS, after configuring its API key, username, optional sender ID and activation.
 - Meta WhatsApp Cloud API, after configuring its access token, phone number ID, approved template name and activation.
 - Administrator-configured crop screening, livestock triage and farm prediction model endpoints. These require HTTPS, a credential where applicable, farmer-data consent before sending, and a non-empty review reference before farmer-facing model output is enabled.
+
+AI model integrations support the documented FLOOD GATE task/input contract or an OpenAI-compatible chat-completions protocol. In OpenAI-compatible mode, enter the provider name, model ID, HTTPS base/chat-completions URL and bearer API key in the model's API Management form. The key is encrypted on the backend and never returned to the browser. This path requires chat completions, bearer auth, image URL data for image tasks, and JSON-object response formatting. Native provider APIs that do not implement that contract need their own adapter; a key alone does not create compatibility or train a model. Test uses the provider's read-only `/models` endpoint where available.
 
 Connection tests only use safe GET requests; FLOOD GATE does not send a billable test SMS, WhatsApp message, or model inference request. Some providers do not expose a safe read-only test endpoint, so their configuration remains unverified until the connected module performs an authorized request.
 
@@ -50,6 +54,10 @@ For `crop_disease_scan` and `livestock_health_triage`, return `possible_conditio
 
 For `farm_prediction`, return a `prediction` object with any of these supported fields: `yield_estimate`, `yield_unit`, `yield_range`, `drought_risk`, `rainfall_outlook`, `planting_window`, `irrigation_guidance`, `disease_pressure`, `limitations`, and `data_sources`. Include `model_version` at the response root when available. These fields are displayed as model output and should include evidence and limitations from the configured model.
 
+When approved reviewed examples exist for the same task, FLOOD GATE adds up to eight cases in `input.reviewed_learning_examples`. They contain coarse task inputs, a prior output, a reviewed label, observed outcome and label source. They do not contain account IDs, farm names or exact coordinates. Treat them as context only; the current photo/observation and missing-input rules still apply.
+
+The OpenAI-compatible mode sends the current task and JSON input as a user message (including `image_url` data for photos), asks for the same response shape as above, and requests a JSON object response. The selected provider/model handles inference. Provider-specific fine-tuning is not started by this request path. The Super Admin learning export is a reviewed dataset artifact that can be given to a compatible provider process after checking its data format, terms and costs.
+
 Example livestock response:
 
 ```json
@@ -74,6 +82,9 @@ Example livestock response:
 - `POST /api/v1/livestock/assessments`, `GET /api/v1/livestock/assessments`
 - `GET/POST /api/v1/livestock/animals/{id}/care-records`
 - `GET /api/v1/agriculture/predictions/status`, `POST /api/v1/agriculture/predictions`, `GET /api/v1/agriculture/predictions`
+- `POST /api/v1/agriculture/learning-feedback`, `DELETE /api/v1/agriculture/learning-feedback/{case_id}` (farmer-owned source record, explicit training consent and withdrawal)
+- Super Admin only: `GET /api/v1/admin/agriculture/learning-cases`, `POST /api/v1/admin/agriculture/learning-cases/{id}/review`, `GET /api/v1/admin/agriculture/learning-export`
+- Super Admin only: `GET /api/v1/admin/agriculture/learning-cases/{id}/source-image` (audited, consented case review)
 - Super Admin only: `/api/v1/admin/api-integrations`, `/api/v1/admin/api-integrations/{key}`, `/test`, `/usage`, `/logs`, and `/custom`.
 
 Apply the Alembic migration before deploying these routes. Configure the model and provider endpoints in the Super Admin Centre; no crop, livestock, market or yield service is assumed to be present in a fresh installation.

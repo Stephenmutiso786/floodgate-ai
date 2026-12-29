@@ -8,7 +8,7 @@
 - [x] Human-drafted, approval-gated alerts, in-app delivery records, verified-account email opt-in and SMS/WhatsApp provider adapters with phone verification.
 - [x] Research provenance registration, asynchronous candidate training/evaluation and model review records.
 - [x] Responsive React dashboard with account, weather, locations, farms, report, warning, research and admin views.
-- [x] Docker Compose and Render Blueprint definitions.
+- [x] Docker Compose and Railway multi-service deployment runbook.
 
 ## Required before production flood operations
 

@@ -248,6 +248,44 @@ class AgriculturePredictionPublic(BaseModel):
     created_at: datetime
 
 
+class AgricultureLearningFeedback(BaseModel):
+    source_kind: str = Field(min_length=3, max_length=32)
+    source_id: int = Field(gt=0)
+    corrected_label: str = Field(min_length=2, max_length=300)
+    label_source: str = Field(min_length=3, max_length=240)
+    observed_outcome: str | None = Field(default=None, max_length=3000)
+    farmer_notes: str | None = Field(default=None, max_length=2000)
+    training_consent: bool
+
+    @field_validator("source_kind")
+    @classmethod
+    def valid_source_kind(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"crop_scan", "livestock_assessment", "farm_prediction"}:
+            raise ValueError("Choose a supported crop, livestock or farm prediction record.")
+        return value
+
+    @field_validator("training_consent")
+    @classmethod
+    def require_learning_consent(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("Consent is required before this case can be submitted for learning review.")
+        return value
+
+
+class AgricultureLearningReview(BaseModel):
+    decision: str
+    reviewer_notes: str = Field(min_length=10, max_length=2000)
+
+    @field_validator("decision")
+    @classmethod
+    def valid_decision(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"approved", "rejected"}:
+            raise ValueError("Decision must be approved or rejected.")
+        return value
+
+
 class NotificationPreferences(BaseModel):
     email_alerts_enabled: bool
     sms_alerts_enabled: bool

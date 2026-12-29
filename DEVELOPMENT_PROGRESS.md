@@ -17,7 +17,7 @@ The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/
 - [x] Role-routed Public, Operations and System Administration portal experiences with separate navigation, responsive mobile drawer, dark navigation and light data workspace. Operations and administration screens use API-backed counts and provider/model states; community submissions remain labeled unverified.
 - [x] Farmer crop photo scan, livestock animal/health/care records and farm prediction pages with private owner-scoped endpoints, image validation, usage caps, model consent and conservative clinical safety language.
 - [x] Super Admin API Management Centre with automatically seeded providers, encrypted credentials, enablement and monthly limits, read-only health tests, usage, logs and audited configuration changes. Open-Meteo, its Flood API, Africa's Talking, WhatsApp Cloud and configurable farmer-facing model endpoints have backend adapters; other catalogue entries remain clearly marked as pending adapter work.
-- [x] Docker Compose and Render Blueprint; setup, data, database, API, security, deployment and testing documentation.
+- [x] Docker Compose and Railway multi-service deployment runbook; setup, data, database, API, security, deployment and testing documentation.
 
 ## Validation completed locally
 
@@ -26,7 +26,7 @@ The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/
 - [x] Backend compilation and test suite: 25 tests passed, including mocked weather/GloFAS persistence, notification-provider request contracts, phone verification/attempt limits, opt-in and alert job queuing.
 - [ ] The agriculture and API Management Centre changes in this update have not had the full backend test suite or browser acceptance run.
 - [x] Alembic upgrade and downgrade through the GloFAS migration completed against a fresh SQLite database; PostGIS was not available for this check.
-- [x] `render.yaml` and Docker Compose configuration parsed locally. The Render CLI/schema validator was not run.
+- [ ] Railway service configuration and live deployment have not been verified. Docker Compose remains the local development configuration.
 - [x] One live read-only provider-adapter request returned a 44-day series for `-1.5, 40.0`; the model grid was near `-1.475, 40.025` and returned 0.00 m³/s throughout the sample. This is a single model-cell response, not evidence that a nearby river has no flow or that coverage is broadly accurate.
 - [ ] Browser acceptance, real PostGIS, Redis/Celery/SMTP, live provider verification, deployment, backup/restore and emergency-performance testing remain outstanding.
 
@@ -38,7 +38,7 @@ The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/
 - Public risk-map layers and public warning geometry are not implemented because there is no non-private spatial warning dataset.
 - SMS and WhatsApp adapters now read credentials from the Super Admin API centre; provider registration, approved WhatsApp template setup, real provider acceptance, handset delivery receipts and escalation rules remain unverified or unimplemented.
 - Crop disease, livestock and farm prediction model services require administrator-supplied endpoints and independent local evaluation. No such model, Kenyan disease dataset, verified veterinary knowledge base, expert network or specialist portal is shipped.
-- There is no privacy deletion/retention UI, managed backup/restore procedure, MFA, external monitoring, CSP policy, load test, penetration test or live Render deployment.
+- There is no privacy deletion/retention UI, managed backup/restore procedure, MFA, external monitoring, CSP policy, load test, penetration test or live Railway deployment.
 - The API currently calls synchronous SQLAlchemy from async handlers, and scheduled weather refresh is sequential. Address these before high-volume use.
 
 ## Known constraints
