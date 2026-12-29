@@ -214,9 +214,10 @@ html[data-theme="light"] .auth-shell .public-alert-items article{border-color:#e
 html[data-theme="light"] .auth-shell .public-alert-items small{color:#657b69}
 
 /* Verified account mark and farm survey media controls. */
-.profile-name{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
-.identity-verified-badge{display:inline-block;width:25px;height:25px;object-fit:contain;vertical-align:middle;padding:2px;border-radius:50%;background:#fff;border:1px solid #d8e6dc}
-.identity-verified-badge-small{width:18px;height:18px;margin-left:6px;padding:1px;vertical-align:middle}
+.profile-name{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.identity-verified-badge{display:block;flex:0 0 auto;width:21px;height:20px;object-fit:contain;margin:0;filter:drop-shadow(0 1px 1px #2788bd33)}
+.identity-verified-badge-small{display:inline-block;width:16px;height:15px;margin-left:4px;vertical-align:-3px}
+.workspace .state-tag.verified{border-color:color-mix(in srgb,var(--fg-blue) 34%,var(--border));background:color-mix(in srgb,var(--fg-blue) 9%,var(--surface));color:var(--fg-blue)}
 .crop-camera-box{display:grid;gap:10px;justify-items:start;padding:12px;border:1px solid var(--border);background:var(--surface3);border-radius:8px}
 .crop-camera-preview{display:block;width:min(100%,600px);max-height:430px;aspect-ratio:4/3;object-fit:cover;border:1px solid var(--border);border-radius:7px;background:#06150d}
 .crop-capture-result{display:flex;align-items:center;gap:12px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface3)}
