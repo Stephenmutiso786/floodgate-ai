@@ -50,11 +50,11 @@ CATALOG: tuple[dict[str, Any], ...] = (
      "docs_url": "https://documentation.dataspace.copernicus.eu/APIs.html", "endpoint_url": None,
      "test_url": None, "auth_type": "bearer", "secret_label": "OAuth access token", "default_enabled": False,
      "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
-    {"key": "africas_talking", "name": "Africa's Talking", "category": "SMS notifications",
-     "description": "SMS provider catalogue entry. Sending a test message can incur charges, so connection testing never sends a message.",
-     "docs_url": "https://developers.africastalking.com/docs/sms/overview", "endpoint_url": "https://api.africastalking.com/version1/messaging",
-     "test_url": None, "auth_type": "api_key_header", "auth_field": "apiKey", "secret_label": "API key", "default_enabled": False,
-     "modules": ["Flood alerts", "Farmer alerts"], "integration_kind": "api"},
+    {"key": "olympus_sms", "name": "Olympus SMS", "category": "SMS notifications",
+     "description": "Selected SMS provider. Connection setup is waiting for the official Olympus API documentation and sample request so the adapter can be implemented safely.",
+     "docs_url": "https://olympus-networks.com/bulk-sms/", "endpoint_url": None,
+     "test_url": None, "auth_type": "none", "secret_label": "Olympus API key", "default_enabled": False,
+     "modules": ["Flood alerts", "Phone verification", "Farmer alerts"], "integration_kind": "pending_adapter"},
     {"key": "whatsapp_cloud", "name": "WhatsApp Cloud API", "category": "WhatsApp notifications",
      "description": "Meta WhatsApp Business Cloud API. Requires business approval and approved templates for production messaging.",
      "docs_url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/overview", "endpoint_url": "https://graph.facebook.com/v27.0/",
@@ -101,7 +101,18 @@ CATALOG: tuple[dict[str, Any], ...] = (
 )
 CATALOG_BY_KEY = {entry["key"]: entry for entry in CATALOG}
 AUTH_TYPES = {"none", "bearer", "api_key_header", "api_key_query", "basic"}
-SUPPORTED_ADAPTERS = {"open_meteo", "open_meteo_flood", "africas_talking",
+AI_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+    "openai": {"name": "OpenAI", "endpoint_url": "https://api.openai.com/v1",
+               "docs_url": "https://platform.openai.com/docs/api-reference/models/list"},
+    "openrouter": {"name": "OpenRouter", "endpoint_url": "https://openrouter.ai/api/v1",
+                   "docs_url": "https://openrouter.ai/docs/quickstart"},
+    "groq": {"name": "Groq", "endpoint_url": "https://api.groq.com/openai/v1",
+             "docs_url": "https://console.groq.com/docs/api-reference"},
+    "deepseek": {"name": "DeepSeek", "endpoint_url": "https://api.deepseek.com",
+                 "docs_url": "https://api-docs.deepseek.com/api/list-models"},
+}
+
+SUPPORTED_ADAPTERS = {"open_meteo", "open_meteo_flood",
                       "whatsapp_cloud", "crop_disease_ai", "livestock_triage_ai",
                       "farm_prediction_ai"}
 
@@ -139,6 +150,15 @@ def ensure_catalog(db: Session) -> None:
                 health_status="available" if item["default_enabled"] else "not_configured",
             ))
             changed = True
+    # Retire the old catalogue integration without deleting its encrypted history.
+    legacy_sms = db.get(ApiIntegration, "africas_talking")
+    if legacy_sms:
+        if legacy_sms.enabled or legacy_sms.health_status != "retired":
+            legacy_sms.enabled = False
+            legacy_sms.health_status = "retired"
+            legacy_sms.last_error = "Retired. FLOOD GATE uses Olympus SMS after its provider adapter is configured."
+            legacy_sms.updated_at = utcnow()
+            changed = True
     if changed:
         db.commit()
 
@@ -159,7 +179,7 @@ def integration_public(record: ApiIntegration) -> dict[str, Any]:
         "adapter_supported": record.key in SUPPORTED_ADAPTERS,
         "extra_config": record.extra_config,
         "enabled": record.enabled,
-        "configured": False if item.get("integration_kind") == "reference_only" else bool(record.secret_ciphertext) or record.auth_type == "none",
+        "configured": False if item.get("integration_kind") in {"reference_only", "pending_adapter"} else bool(record.secret_ciphertext) or record.auth_type == "none",
         "credentials_saved": bool(record.secret_ciphertext),
         "validated_for_farmers": record.validated_for_farmers,
         "validation_reference": record.validation_reference,

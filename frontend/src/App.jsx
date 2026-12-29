@@ -4,7 +4,7 @@ import {
   Activity, Bell, CloudRain, Compass, Download, Droplets, Gauge, Globe2, Leaf,
   LocateFixed, LogOut, MapPin, Menu, Moon, Plus, RefreshCw, ShieldAlert, Sun,
   LockKeyhole, PanelLeftClose, PanelLeftOpen, Search, UserRound, MoreHorizontal,
-  Trash2, Users, Waves, X
+  Trash2, Users, Waves, X, Eye, EyeOff, Layers3
 } from 'lucide-react';
 import {
   CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis
@@ -13,6 +13,7 @@ import 'leaflet/dist/leaflet.css';
 import { AgricultureGovernance, ApiManagement, CropScanner, FarmPredictions, LivestockHealth } from './modules.jsx';
 import GuestExperience from './GuestExperience.jsx';
 import AccountSetup from './AccountSetup.jsx';
+import KenyaCountyLayer from './KenyaCountyLayer.jsx';
 
 const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
@@ -87,12 +88,16 @@ function MapFocus({ locations, center }) {
   return null;
 }
 
-function MapView({ locations, selected, onSelect, onPick, center, markerKind = 'location' }) {
+function MapView({ locations, selected, onSelect, onPick, center, markerKind = 'location', alerts = [] }) {
+  const [baseMap, setBaseMap] = useState('satellite');
+  const [selectedCounty, setSelectedCounty] = useState('');
   const markerColor = markerKind === 'report' ? '#e79a4e' : '#248ebd';
   return <MapContainer center={center || [-0.5, 37.8]} zoom={center ? 9 : 6} scrollWheelZoom className="map">
-    <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+    {baseMap === 'satellite' ? <TileLayer attribution="Tiles &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community" url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" /> : <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />}
     <MapFocus locations={locations} center={center} />
     {onPick && <MapPick onPick={onPick} />}
+    <KenyaCountyLayer alerts={alerts} selectedCounty={selectedCounty} onSelectCounty={(name) => setSelectedCounty(name)} />
+    <div className="leaflet-top leaflet-right map-style-control"><button type="button" onClick={() => setBaseMap((value) => value === 'satellite' ? 'streets' : 'satellite')}><Layers3 size={14} /> {baseMap === 'satellite' ? 'Satellite' : 'Street map'}</button></div>
     {locations.map((location) => <CircleMarker
       key={location.id}
       center={[location.latitude, location.longitude]}
@@ -108,6 +113,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClos
   const [form, setForm] = useState({ email: '', full_name: '', password: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [passwordVisible, setPasswordVisible] = useState(false);
   async function submit(event) {
     event.preventDefault(); setBusy(true); setError('');
     try {
@@ -142,7 +148,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClos
         <form className="stack-form" onSubmit={submit}>
           {mode === 'register' && <Field label="Full name" value={form.full_name} onChange={(value) => setForm({ ...form, full_name: value })} required />}
           {mode !== 'reset' && <Field label="Email address" type="email" value={form.email} onChange={(value) => setForm({ ...form, email: value })} required />}
-          {!['forgot'].includes(mode) && <Field label={mode === 'reset' ? 'New password' : 'Password'} type="password" value={form.password} onChange={(value) => setForm({ ...form, password: value })} required minLength={mode === 'register' || mode === 'reset' ? 12 : 1} />}
+          {!['forgot'].includes(mode) && <label className="field password-field">{mode === 'reset' ? 'New password' : 'Password'}<span className="password-input-wrap"><input type={passwordVisible ? 'text' : 'password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} required minLength={mode === 'register' || mode === 'reset' ? 12 : 1} /><button type="button" className="password-toggle" onClick={() => setPasswordVisible((value) => !value)} aria-label={passwordVisible ? 'Hide password' : 'Show password'} aria-pressed={passwordVisible}>{passwordVisible ? <EyeOff size={17} /> : <Eye size={17} />}</button></span></label>}
           {error && <p className="form-error">{error}</p>}{notice && <p className="form-note">{notice}</p>}
           <button className="primary full" disabled={busy}>{busy ? 'Please wait…' : mode === 'login' ? 'Sign in' : mode === 'register' ? 'Create account' : mode === 'forgot' ? 'Send reset link' : 'Update password'}</button>
         </form>
@@ -627,7 +633,7 @@ export default function App() {
       <div className="command-grid">
         <section className="panel command-map-panel">
           <div className="command-panel-head"><div><small>GEOGRAPHICAL MONITORING</small><h2>Monitoring map</h2><p>Markers are saved locations from your account.</p></div><span className="site-count"><span /> {locations.length} {locations.length === 1 ? 'site' : 'sites'}</span></div>
-          {locations.length ? <MapView locations={locations} selected={selectedLocation?.id} onSelect={setSelectedId} /> : <Empty title="No monitoring locations yet" body="Add a location to start viewing forecasts and available modelled discharge." action={<button className="primary" onClick={() => setPage('Locations')}>Set up a location</button>} />}
+          {locations.length ? <MapView locations={locations} selected={selectedLocation?.id} onSelect={setSelectedId} alerts={alerts} /> : <Empty title="No monitoring locations yet" body="Add a location to start viewing forecasts and available modelled discharge." action={<button className="primary" onClick={() => setPage('Locations')}>Set up a location</button>} />}
           <div className="map-caption"><span><i className="legend-location" /> Saved monitoring location</span><span><i className="legend-warning" /> Approved warning areas are listed separately</span><small>Flood-risk polygons and station measurements are unavailable until sourced datasets are connected.</small></div>
         </section>
         <aside className="command-rail">
@@ -664,7 +670,7 @@ export default function App() {
       </div>
       <div className="command-grid">
         <section className="panel command-map-panel"><div className="command-panel-head"><div><small>GEOGRAPHIC REPORTS</small><h2>Recent community reports</h2><p>Markers show user submissions and are not verified incidents.</p></div><button className="text-button" onClick={() => setPage('Community reports')}>Review feed</button></div>
-          {observations.length ? <MapView locations={observations} markerKind="report" /> : <Empty title="No recent reports with coordinates" body="Incoming field submissions will appear here after users report flooding." action={<button className="secondary" onClick={() => setPage('Community reports')}>Open report feed</button>} />}
+          {observations.length ? <MapView locations={observations} markerKind="report" alerts={alerts} /> : <Empty title="No recent reports with coordinates" body="Incoming field submissions will appear here after users report flooding." action={<button className="secondary" onClick={() => setPage('Community reports')}>Open report feed</button>} />}
           <div className="map-caption"><span><i className="legend-report" /> Unverified community report</span><small>Locations are submitted by users. This map does not show a flood-risk classification.</small></div>
         </section>
         <aside className="command-rail">
@@ -707,7 +713,7 @@ export default function App() {
     <div className="two-col locations-layout"><section className="panel"><h3>Add a monitoring location</h3><p className="muted">Select a point on the map, use GPS after granting permission, or enter coordinates. Text search is available only when a geocoder has been configured by the operator.</p>
       <form className="search-row" onSubmit={searchLocations}><input value={searchText} onChange={(event) => setSearchText(event.target.value)} placeholder="Search a town or locality" minLength="3" /><button className="secondary" disabled={busy}>Search</button></form>
       {searchResults.map((result, index) => <button className="search-result" key={`${result.latitude}-${index}`} onClick={() => setLocationForm((old) => ({ ...old, name: result.locality || result.display_name.split(',')[0], county: result.county || '', sub_county: result.sub_county || '', locality: result.locality || '', country_code: result.country_code || 'KE', latitude: result.latitude, longitude: result.longitude }))}><MapPin size={16} /><span>{result.display_name}<small>{result.latitude.toFixed(5)}, {result.longitude.toFixed(5)} · {result.attribution}</small></span></button>)}
-      <div className="map-picker"><MapView locations={locations} selected={selectedId} onSelect={setSelectedId} onPick={(lat, lon) => pickCoordinates(lat, lon)} center={locationForm.latitude ? [Number(locationForm.latitude), Number(locationForm.longitude)] : undefined} /><span className="map-hint">Click the map to set coordinates</span></div>
+      <div className="map-picker"><MapView locations={locations} selected={selectedId} onSelect={setSelectedId} onPick={(lat, lon) => pickCoordinates(lat, lon)} center={locationForm.latitude ? [Number(locationForm.latitude), Number(locationForm.longitude)] : undefined} alerts={alerts} /><span className="map-hint">Click the map to set coordinates · county boundaries and satellite imagery available</span></div>
       <div className="button-row"><button className="secondary" onClick={() => useGps('location')}><LocateFixed size={15} /> Use my location</button></div>
       <form className="form-grid" onSubmit={saveLocation}>
         <Field label="Location name" value={locationForm.name} onChange={(value) => setLocationForm({ ...locationForm, name: value })} required />

@@ -15,6 +15,7 @@ from secrets import randbelow, token_urlsafe
 from typing import Any
 
 import jwt
+import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,7 +27,7 @@ from sqlalchemy import delete
 from app.core import Base, engine, get_db, settings
 from app.email_service import send_account_link, smtp_configured
 from app.limiter import enforce_rate_limit
-from app.integrations import (AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADAPTERS, append_log,
+from app.integrations import (AI_PROVIDER_PRESETS, AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADAPTERS, append_log,
                               decrypt_secret, encrypt_secret, ensure_catalog,
                               integration_public, run_model, test_connection,
                               use_integration, validate_endpoint_url)
@@ -51,7 +52,7 @@ from app.providers.notifications import (NotificationProviderError, send_sms,
                                          sms_configured, whatsapp_configured)
 from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
                          AgriculturePredictionCreate, AgriculturePredictionPublic,
-                         AlertCreate, ApiIntegrationUpdate, ApiMessage, AuthResponse,
+                         AlertCreate, AiProviderConnectionRequest, ApiIntegrationUpdate, ApiMessage, AuthResponse,
                          CropScanPublic, CustomApiCreate, EmailTokenRequest,
                          FarmCreate, FarmPublic,
                          LivestockAnimalCreate, LivestockAnimalPublic,
@@ -502,7 +503,7 @@ async def search_location_names(request: Request, q: str = Query(min_length=3, m
 
 
 def _notification_preferences(user: User, db: Session) -> NotificationPreferences:
-    sms_integration = _api_record(db, "africas_talking")
+    sms_integration = _api_record(db, "olympus_sms")
     whatsapp_integration = _api_record(db, "whatsapp_cloud")
     return NotificationPreferences(
         email_alerts_enabled=user.email_alerts_enabled,
@@ -524,7 +525,7 @@ async def request_phone_verification(payload: PhoneVerificationRequest, request:
                                      db: Session = Depends(get_db)):
     await enforce_rate_limit(request, f"phone-verification:{user.id}", limit=3, window_seconds=600)
     await enforce_rate_limit(request, "phone-verification-ip", limit=10, window_seconds=3600)
-    sms_integration = _api_record(db, "africas_talking")
+    sms_integration = _api_record(db, "olympus_sms")
     if not sms_configured(sms_integration):
         raise HTTPException(status_code=503, detail="Phone verification is unavailable because SMS delivery is not configured.")
     code = f"{randbelow(1_000_000):06d}"
@@ -618,7 +619,7 @@ async def get_notification_preferences(user: User = Depends(get_current_user), d
 
 @app.patch("/api/v1/auth/notification-preferences", response_model=NotificationPreferences)
 async def update_notification_preferences(payload: NotificationPreferencesUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    sms_integration = _api_record(db, "africas_talking")
+    sms_integration = _api_record(db, "olympus_sms")
     whatsapp_integration = _api_record(db, "whatsapp_cloud")
     if payload.email_alerts_enabled is True and not user.is_verified:
         raise HTTPException(status_code=409, detail="Verify the account email before enabling email warnings.")
@@ -1049,7 +1050,7 @@ async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN
     db.refresh(alert)
     from app.tasks import deliver_alert_email, deliver_alert_sms, deliver_alert_whatsapp
     providers = {"email": smtp_configured(),
-                 "sms": sms_configured(_api_record(db, "africas_talking")),
+                 "sms": sms_configured(_api_record(db, "olympus_sms")),
                  "whatsapp": whatsapp_configured(_api_record(db, "whatsapp_cloud"))}
     tasks = {"email": deliver_alert_email, "sms": deliver_alert_sms,
              "whatsapp": deliver_alert_whatsapp}
@@ -1307,7 +1308,119 @@ async def public_prediction_status(request: Request, db: Session = Depends(get_d
 async def list_api_integrations(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
     ensure_catalog(db)
     records = list(db.scalars(select(ApiIntegration).order_by(ApiIntegration.category, ApiIntegration.display_name)).all())
-    return [integration_public(record) for record in records]
+    return [integration_public(record) for record in records if record.key != "africas_talking"]
+
+
+def _ai_provider_endpoint(payload: AiProviderConnectionRequest) -> tuple[str, str]:
+    preset = AI_PROVIDER_PRESETS.get(payload.provider)
+    if payload.provider == "custom":
+        provider_name = (payload.provider_name or "").strip()
+        endpoint_url = payload.endpoint_url
+        if not provider_name or not endpoint_url:
+            raise HTTPException(status_code=422, detail="Enter a provider name and HTTPS OpenAI-compatible base URL.")
+    elif preset:
+        provider_name = preset["name"]
+        endpoint_url = payload.endpoint_url or preset["endpoint_url"]
+    else:
+        raise HTTPException(status_code=422, detail="Choose OpenAI, OpenRouter, Groq, DeepSeek or a custom OpenAI-compatible provider.")
+    if not endpoint_url:
+        raise HTTPException(status_code=422, detail="An HTTPS model API endpoint is required.")
+    validate_endpoint_url(endpoint_url)
+    return provider_name[:100], endpoint_url.rstrip("/")
+
+
+async def _fetch_ai_provider_models(endpoint_url: str, api_key: str) -> list[str]:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=False) as client:
+            response = await client.get(f"{endpoint_url}/models", headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+                "User-Agent": "FLOOD-GATE/1.0",
+            })
+    except httpx.TimeoutException as error:
+        raise HTTPException(status_code=504, detail="The AI provider model-list request timed out.") from error
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail="Could not reach the AI provider. Check the endpoint and try again.") from error
+    if response.status_code in {401, 403}:
+        raise HTTPException(status_code=422, detail="The AI provider rejected this key. Check the key and account access.")
+    if response.status_code == 429:
+        raise HTTPException(status_code=429, detail="The AI provider rate-limited model discovery. Try again shortly.")
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"The AI provider model-list endpoint returned HTTP {response.status_code}.")
+    try:
+        body = response.json()
+        models = sorted({str(item.get("id", "")).strip()[:200]
+                         for item in body.get("data", [])
+                         if isinstance(item, dict) and str(item.get("id", "")).strip()})
+    except (ValueError, TypeError, AttributeError) as error:
+        raise HTTPException(status_code=502, detail="The AI provider returned an unsupported model-list response.") from error
+    if not models:
+        raise HTTPException(status_code=502, detail="The provider did not return any available models for this key.")
+    return models[:250]
+
+
+@app.post("/api/v1/admin/api-integrations/ai-provider/models")
+async def discover_ai_provider_models(payload: AiProviderConnectionRequest, request: Request,
+                                      actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                      db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, f"ai-model-discovery:{actor.id}", limit=10, window_seconds=60)
+    provider_name, endpoint_url = _ai_provider_endpoint(payload)
+    models = await _fetch_ai_provider_models(endpoint_url, payload.api_key)
+    _audit(db, actor.id, "api_integration.ai_models_discovered", "api_integration", payload.provider,
+           {"provider": provider_name, "model_count": len(models)})
+    db.commit()
+    return {"provider": provider_name, "models": models, "endpoint_url": endpoint_url}
+
+
+@app.post("/api/v1/admin/api-integrations/ai-provider")
+async def save_ai_provider(payload: AiProviderConnectionRequest, request: Request,
+                           actor: User = Depends(require_roles("SUPER_ADMIN")),
+                           db: Session = Depends(get_db)):
+    if not payload.model_id:
+        raise HTTPException(status_code=422, detail="Choose a model returned by your provider before saving.")
+    await enforce_rate_limit(request, f"ai-provider-save:{actor.id}", limit=5, window_seconds=60)
+    provider_name, endpoint_url = _ai_provider_endpoint(payload)
+    models = await _fetch_ai_provider_models(endpoint_url, payload.api_key)
+    if payload.model_id not in models:
+        raise HTTPException(status_code=422, detail="The selected model was not returned by this provider key. Load models again and choose an available model.")
+    ensure_catalog(db)
+    model_keys = ("crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai")
+    configured = []
+    now = utcnow()
+    for key in model_keys:
+        record = db.get(ApiIntegration, key)
+        if not record:
+            raise HTTPException(status_code=500, detail="The built-in AI module catalogue is incomplete.")
+        record.endpoint_url = endpoint_url
+        record.auth_type = "bearer"
+        record.auth_field = "Authorization"
+        record.secret_ciphertext = encrypt_secret(payload.api_key)
+        record.extra_config = {"provider_mode": "openai_compatible", "provider_name": provider_name,
+                              "model_id": payload.model_id}
+        record.enabled = True
+        # Connecting a provider is not clinical/agricultural validation. Farmer output stays gated.
+        record.validated_for_farmers = False
+        record.validation_reference = None
+        record.health_status = "awaiting_model_validation"
+        record.last_error = None
+        record.last_checked_at = None
+        record.last_success_at = None
+        record.updated_by_id = actor.id
+        record.updated_at = now
+        db.add(ApiIntegrationLog(integration_key=record.key, event="ai_provider.quick_setup",
+                                 outcome="success", detail={"provider": provider_name,
+                                 "model_id": payload.model_id, "credentials_changed": True,
+                                 "enabled": True, "validated_for_farmers": False}))
+        configured.append({"key": key, "name": record.display_name,
+                           "status": "awaiting_model_validation"})
+    _audit(db, actor.id, "api_integration.ai_provider_configured", "api_provider", payload.provider,
+           {"provider": provider_name, "model_id": payload.model_id,
+            "modules_configured": list(model_keys), "credential_changed": True,
+            "validated_for_farmers": False})
+    db.commit()
+    return {"provider": provider_name, "model_id": payload.model_id,
+            "modules_configured": configured,
+            "message": "Provider credentials were encrypted and saved across the three AI modules. Farmer-facing outputs remain blocked until each model passes review."}
 
 
 @app.get("/api/v1/admin/access-settings")
@@ -1636,6 +1749,8 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
                                  db: Session = Depends(get_db)):
     record = _api_record(db, integration_key)
     item = CATALOG_BY_KEY.get(integration_key, {})
+    if item.get("integration_kind") == "pending_adapter" and payload.enabled:
+        raise HTTPException(status_code=409, detail="Olympus SMS is selected, but its provider adapter cannot be enabled until the official API documentation and sample request are added.")
     if item.get("integration_kind") == "reference_only" and payload.enabled:
         raise HTTPException(status_code=409, detail="This catalogue entry is an information source, not a public API integration. Register a specific licensed endpoint as a custom API.")
     if payload.enabled and integration_key not in SUPPORTED_ADAPTERS:
@@ -1680,11 +1795,6 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
         raise HTTPException(status_code=422, detail="The Flood API supports no authentication or an API key in the configured query field.")
     if integration_key == "open_meteo" and payload.auth_type != "none":
         raise HTTPException(status_code=422, detail="The Open-Meteo forecast adapter uses its public endpoint and does not accept API credentials.")
-    if integration_key == "africas_talking":
-        if payload.auth_type != "api_key_header":
-            raise HTTPException(status_code=422, detail="Africa's Talking requires API key header authentication.")
-        if payload.enabled and not str(payload.extra_config.get("username", "")).strip():
-            raise HTTPException(status_code=422, detail="Add the Africa's Talking username in Additional non-secret configuration.")
     if integration_key == "whatsapp_cloud":
         if payload.auth_type != "bearer":
             raise HTTPException(status_code=422, detail="WhatsApp Cloud API requires bearer token authentication.")
@@ -1810,7 +1920,7 @@ async def api_integration_usage(actor: User = Depends(require_roles("SUPER_ADMIN
              "health_status": record.health_status, "requests_this_month": record.requests_this_month,
              "monthly_limit": record.monthly_limit, "usage_month": record.usage_month,
              "last_success_at": record.last_success_at, "last_error": record.last_error}
-            for record in records]
+            for record in records if record.key != "africas_talking"]
 
 
 @app.get("/api/v1/admin/api-integrations/logs")

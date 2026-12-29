@@ -133,6 +133,41 @@ class ApiIntegrationUpdate(BaseModel):
         return self
 
 
+class AiProviderConnectionRequest(BaseModel):
+    provider: str = Field(min_length=2, max_length=32, pattern=r"^[a-z][a-z0-9_-]*$")
+    provider_name: str | None = Field(default=None, max_length=100)
+    endpoint_url: str | None = Field(default=None, max_length=1000)
+    api_key: str = Field(min_length=8, max_length=4096)
+    model_id: str | None = Field(default=None, max_length=200)
+
+    @field_validator("provider")
+    @classmethod
+    def normalize_provider(cls, value: str) -> str:
+        return value.strip().lower()
+
+    @field_validator("endpoint_url")
+    @classmethod
+    def secure_endpoint(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if value and not value.lower().startswith("https://"):
+                raise ValueError("AI provider endpoint must use HTTPS.")
+        return value or None
+
+    @field_validator("api_key")
+    @classmethod
+    def normalize_api_key(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 8:
+            raise ValueError("Enter a valid provider API key.")
+        return value
+
+    @field_validator("model_id")
+    @classmethod
+    def normalize_model_id(cls, value: str | None) -> str | None:
+        return value.strip() if value else None
+
+
 class CustomApiCreate(ApiIntegrationUpdate):
     key: str = Field(min_length=3, max_length=60, pattern=r"^[a-z][a-z0-9_-]*$")
     name: str = Field(min_length=2, max_length=160)
