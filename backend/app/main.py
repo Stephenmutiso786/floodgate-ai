@@ -2113,7 +2113,7 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
         record.health_status = "awaiting_model_validation"
     elif not record.enabled:
         record.health_status = "disabled"
-    elif connection_settings_changed:
+    elif connection_settings_changed or record.health_status == "awaiting_model_validation":
         record.health_status = "configured"
         record.last_checked_at = None
         record.last_success_at = None
