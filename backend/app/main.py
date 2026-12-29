@@ -1,0 +1,1750 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import csv
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
+import hmac
+import io
+import json
+import math
+from secrets import randbelow, token_urlsafe
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, load_only
+from sqlalchemy import delete
+
+from app.core import Base, engine, get_db, settings
+from app.email_service import send_account_link, smtp_configured
+from app.limiter import enforce_rate_limit
+from app.integrations import (AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADAPTERS, append_log,
+                              decrypt_secret, encrypt_secret, ensure_catalog,
+                              integration_public, run_model, test_connection,
+                              use_integration, validate_endpoint_url)
+from app.models import (AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
+                        AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction,
+                        InAppNotification, ModelTrainingJob, ModelVersion,
+                        LivestockAnimal, LivestockCareRecord, LivestockHealthAssessment,
+                        ModelEvaluation, MonitoredLocation, NotificationDelivery, Observation,
+                        PhoneVerification,
+                        RiverDischargeForecast,
+                        ResearchDataset,
+                        ProviderState, RefreshSession, User, WeatherForecast,
+                        WeatherSnapshot, utcnow)
+from app.providers.open_meteo import ATTRIBUTION, PROVIDER_NAME, ProviderUnavailable, fetch_forecast
+from app.providers.geocoding import search_locations
+from app.providers.glofas import (ATTRIBUTION as RIVER_ATTRIBUTION,
+                                  PROVIDER_NAME as RIVER_PROVIDER_NAME,
+                                  RiverProviderUnavailable, fetch_river_discharge)
+from app.providers.notifications import (NotificationProviderError, send_sms,
+                                         sms_configured, whatsapp_configured)
+from app.schemas import (AgriculturePredictionCreate, AgriculturePredictionPublic,
+                         AlertCreate, ApiIntegrationUpdate, ApiMessage, AuthResponse,
+                         CropScanPublic, CustomApiCreate, EmailTokenRequest,
+                         FarmCreate, FarmPublic,
+                         LivestockAnimalCreate, LivestockAnimalPublic,
+                         LivestockAssessmentCreate, LivestockAssessmentPublic,
+                         LivestockCareRecordCreate, LivestockCareRecordPublic,
+                         LocationCreate, LocationPublic, LoginRequest,
+                         ModelReview, NotificationPreferences,
+                         NotificationPreferencesUpdate, ObservationCreate, PasswordResetComplete,
+                         PhoneVerificationConfirm, PhoneVerificationRequest,
+                         PasswordResetRequest, RefreshResponse, RoleUpdate,
+                         ResearchDatasetPublic, TrainingJobCreate, UserCreate, UserPublic, WeatherBundle)
+from app.security import (create_access_token, create_refresh_session,
+                          get_current_user, hash_password, opaque_hash,
+                          require_roles, revoke_refresh_session,
+                          rotate_refresh_session, verify_password,
+                          DUMMY_PASSWORD_HASH)
+
+ADMIN_ROLES = ("SUPER_ADMIN", "ADMIN")
+ALERT_AUTHOR_ROLES = ("SUPER_ADMIN", "ADMIN", "MONITORING_OFFICER")
+RESEARCH_ROLES = ADMIN_ROLES + ("RESEARCHER",)
+RESEARCH_PROVENANCE_FIELDS = {"source_name", "source_url", "license", "geography", "period",
+                              "label_definition", "sampling_method", "known_limitations"}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    settings.validate_runtime()
+    yield
+
+
+app = FastAPI(
+    title=settings.app_name,
+    version="1.0.0",
+    description="Location-aware environmental monitoring. Provider data and research output carry provenance and scientific limitations.",
+    lifespan=lifespan,
+)
+
+
+class SecurityHeadersMiddleware:
+    def __init__(self, application):
+        self.application = application
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.application(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.extend([
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                    (b"permissions-policy", b"geolocation=(self), camera=(), microphone=()"),
+                ])
+                if settings.app_env.lower() == "production":
+                    headers.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
+                message["headers"] = headers
+            await send(message)
+
+        await self.application(scope, receive, send_with_security_headers)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-FG-Request"],
+)
+app.add_middleware(SecurityHeadersMiddleware)
+
+
+def _audit(db: Session, actor_id: int | None, action: str, resource: str, resource_id: str | int | None = None, detail: dict[str, Any] | None = None) -> None:
+    db.add(AuditLog(actor_id=actor_id, action=action, resource_type=resource,
+                    resource_id=str(resource_id) if resource_id is not None else None, detail=detail or {}))
+
+
+def _set_refresh_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key="fg_refresh", value=token, httponly=True, secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite, max_age=settings.refresh_token_days * 86400,
+        path="/api/v1/auth",
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie("fg_refresh", path="/api/v1/auth", httponly=True,
+                           secure=settings.cookie_secure, samesite=settings.cookie_samesite)
+
+
+def _require_cookie_request_protection(request: Request) -> None:
+    if request.headers.get("x-fg-request") != "web":
+        raise HTTPException(status_code=403, detail="A valid browser request header is required for this session action.")
+    origin = request.headers.get("origin")
+    if origin and origin not in settings.cors_origin_list:
+        raise HTTPException(status_code=403, detail="Request origin is not allowed.")
+
+
+def _action_token(db: Session, user: User, purpose: str, lifetime: timedelta) -> str:
+    raw = token_urlsafe(36)
+    db.add(EmailActionToken(user_id=user.id, purpose=purpose, token_hash=opaque_hash(raw),
+                            expires_at=utcnow() + lifetime))
+    return raw
+
+
+def _active_action_token(db: Session, raw: str, purpose: str) -> EmailActionToken | None:
+    record = db.scalar(select(EmailActionToken).where(
+        EmailActionToken.token_hash == opaque_hash(raw),
+        EmailActionToken.purpose == purpose,
+        EmailActionToken.consumed_at.is_(None),
+    ))
+    if not record:
+        return None
+    expiry = record.expires_at
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    return record if expiry > utcnow() else None
+
+
+@app.get("/api/v1/health/live")
+async def liveness():
+    return {"status": "alive", "service": "FLOOD GATE API", "version": app.version}
+
+
+@app.get("/api/v1/health/ready")
+async def readiness(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Database readiness check failed.")
+    provider = db.get(ProviderState, PROVIDER_NAME)
+    return {
+        "status": "ready",
+        "database": "connected",
+        "weather_provider": provider.state if provider else "not_checked",
+        "prediction_model": "not_configured",
+        "warning": "Readiness does not mean operational flood forecasts are available.",
+    }
+
+
+@app.post("/api/v1/auth/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+async def register(payload: UserCreate, request: Request, response: Response, db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "register", limit=5)
+    if settings.require_email_verification and not smtp_configured():
+        raise HTTPException(status_code=503, detail="Email verification is required but SMTP delivery is not configured.")
+    password_hash = hash_password(payload.password)
+    user = User(email=payload.email.lower(), full_name=payload.full_name.strip(),
+                password_hash=password_hash, role="RESIDENT",
+                is_active=True, is_verified=not settings.require_email_verification)
+    db.add(user)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="An account with that email already exists.")
+    token = None
+    if settings.require_email_verification:
+        token = _action_token(db, user, "verify_email", timedelta(hours=24))
+    _audit(db, user.id, "account.registered", "user", user.id)
+    access_token = None
+    if not settings.require_email_verification:
+        access_token = create_access_token(user)
+        refresh_token = create_refresh_session(db, user, request)
+        _set_refresh_cookie(response, refresh_token)
+    db.commit()
+    db.refresh(user)
+    if token:
+        try:
+            await send_account_link(user.email, user.full_name, "verify_email", token)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Account created, but verification email delivery failed. Use the resend verification endpoint after SMTP is restored.")
+    return AuthResponse(access_token=access_token, user=user, verification_required=settings.require_email_verification)
+
+
+@app.post("/api/v1/auth/login", response_model=AuthResponse)
+async def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "login", limit=10)
+    user = db.scalar(select(User).where(User.email == payload.email.lower()))
+    # Run the password verifier for unknown emails too, reducing timing-based account discovery.
+    valid = verify_password(payload.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
+    if not user or not valid or not user.is_active:
+        raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    if settings.require_email_verification and not user.is_verified:
+        raise HTTPException(status_code=403, detail="Verify your email before signing in.")
+    access_token = create_access_token(user)
+    refresh_token = create_refresh_session(db, user, request)
+    _audit(db, user.id, "account.login", "user", user.id)
+    db.commit()
+    _set_refresh_cookie(response, refresh_token)
+    return AuthResponse(access_token=access_token, user=user)
+
+
+@app.post("/api/v1/auth/refresh", response_model=RefreshResponse)
+async def refresh(request: Request, response: Response, db: Session = Depends(get_db)):
+    _require_cookie_request_protection(request)
+    raw = request.cookies.get("fg_refresh")
+    result = rotate_refresh_session(db, raw) if raw else None
+    if not result:
+        _clear_refresh_cookie(response)
+        raise HTTPException(status_code=401, detail="Refresh session is invalid or expired.")
+    user, replacement = result
+    _set_refresh_cookie(response, replacement)
+    return RefreshResponse(access_token=create_access_token(user), user=user)
+
+
+@app.post("/api/v1/auth/logout", response_model=ApiMessage)
+async def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    _require_cookie_request_protection(request)
+    revoke_refresh_session(db, request.cookies.get("fg_refresh"))
+    _clear_refresh_cookie(response)
+    return ApiMessage(message="Session ended.")
+
+
+@app.get("/api/v1/auth/me", response_model=UserPublic)
+async def me(user: User = Depends(get_current_user)):
+    return user
+
+
+@app.post("/api/v1/auth/verify-email", response_model=ApiMessage)
+async def verify_email(payload: EmailTokenRequest, db: Session = Depends(get_db)):
+    record = _active_action_token(db, payload.token, "verify_email")
+    if not record:
+        raise HTTPException(status_code=400, detail="Verification link is invalid or expired.")
+    user = db.get(User, record.user_id)
+    if not user:
+        raise HTTPException(status_code=400, detail="Account no longer exists.")
+    user.is_verified = True
+    record.consumed_at = utcnow()
+    _audit(db, user.id, "account.email_verified", "user", user.id)
+    db.commit()
+    return ApiMessage(message="Email verified. You can now sign in.")
+
+
+@app.post("/api/v1/auth/verification/resend", response_model=ApiMessage)
+async def resend_verification(payload: PasswordResetRequest, request: Request, db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "resend-verification", limit=3)
+    if not smtp_configured():
+        raise HTTPException(status_code=503, detail="Email delivery is not configured.")
+    user = db.scalar(select(User).where(User.email == payload.email.lower()))
+    if user and user.is_active and not user.is_verified:
+        raw = _action_token(db, user, "verify_email", timedelta(hours=24))
+        db.commit()
+        try:
+            await send_account_link(user.email, user.full_name, "verify_email", raw)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Verification email delivery failed.")
+    return ApiMessage(message="If the account needs verification, a message has been sent.")
+
+
+@app.post("/api/v1/auth/password-reset/request", response_model=ApiMessage)
+async def request_password_reset(payload: PasswordResetRequest, request: Request, db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "password-reset", limit=3)
+    if not smtp_configured():
+        raise HTTPException(status_code=503, detail="Password reset email delivery is not configured.")
+    user = db.scalar(select(User).where(User.email == payload.email.lower(), User.is_active.is_(True)))
+    if user:
+        raw = _action_token(db, user, "password_reset", timedelta(hours=1))
+        db.commit()
+        try:
+            await send_account_link(user.email, user.full_name, "password_reset", raw)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Password reset email delivery failed.")
+    return ApiMessage(message="If an active account exists for that email, reset instructions have been sent.")
+
+
+@app.post("/api/v1/auth/password-reset/complete", response_model=ApiMessage)
+async def complete_password_reset(payload: PasswordResetComplete, db: Session = Depends(get_db)):
+    record = _active_action_token(db, payload.token, "password_reset")
+    if not record:
+        raise HTTPException(status_code=400, detail="Password reset link is invalid or expired.")
+    user = db.get(User, record.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=400, detail="Account is unavailable.")
+    user.password_hash = hash_password(payload.new_password)
+    record.consumed_at = utcnow()
+    db.query(RefreshSession).filter(RefreshSession.user_id == user.id, RefreshSession.revoked_at.is_(None)).update({"revoked_at": utcnow()})
+    _audit(db, user.id, "account.password_reset", "user", user.id)
+    db.commit()
+    return ApiMessage(message="Password updated. Sign in again on your devices.")
+
+
+@app.get("/api/v1/locations", response_model=list[LocationPublic])
+async def list_locations(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(MonitoredLocation).where(
+        MonitoredLocation.owner_id == user.id, MonitoredLocation.is_active.is_(True)
+    ).order_by(MonitoredLocation.created_at.desc())).all())
+
+
+@app.get("/api/v1/locations/search")
+async def search_location_names(request: Request, q: str = Query(min_length=3, max_length=160), limit: int = Query(default=5, ge=1, le=5)):
+    # This is an explicit submit action, not client-side autocomplete. Nominatim's public
+    # service is optional and globally throttled; coordinates can always be entered manually.
+    if request:
+        await enforce_rate_limit(request, "location-search", limit=10, window_seconds=60)
+    results = await search_locations(q.strip(), limit)
+    return {"results": results, "provider": settings.geocoder_provider, "query_mode": "user_submitted_search"}
+
+
+def _notification_preferences(user: User, db: Session) -> NotificationPreferences:
+    sms_integration = _api_record(db, "africas_talking")
+    whatsapp_integration = _api_record(db, "whatsapp_cloud")
+    return NotificationPreferences(
+        email_alerts_enabled=user.email_alerts_enabled,
+        sms_alerts_enabled=user.sms_alerts_enabled,
+        whatsapp_alerts_enabled=user.whatsapp_alerts_enabled,
+        phone_verified=user.phone_verified,
+        phone_number=user.phone_number,
+        channels_available={
+            "email": smtp_configured(),
+            "sms": sms_configured(sms_integration),
+            "whatsapp": whatsapp_configured(whatsapp_integration),
+        },
+    )
+
+
+@app.post("/api/v1/auth/phone-verification/request", status_code=status.HTTP_202_ACCEPTED)
+async def request_phone_verification(payload: PhoneVerificationRequest, request: Request,
+                                     user: User = Depends(get_current_user),
+                                     db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, f"phone-verification:{user.id}", limit=3, window_seconds=600)
+    await enforce_rate_limit(request, "phone-verification-ip", limit=10, window_seconds=3600)
+    sms_integration = _api_record(db, "africas_talking")
+    if not sms_configured(sms_integration):
+        raise HTTPException(status_code=503, detail="Phone verification is unavailable because SMS delivery is not configured.")
+    code = f"{randbelow(1_000_000):06d}"
+    secret = settings.jwt_secret.get_secret_value().encode("utf-8")
+    code_hash = hmac.new(secret, f"{user.id}:{payload.phone_number}:{code}".encode("utf-8"), "sha256").hexdigest()
+    db.query(PhoneVerification).filter(
+        PhoneVerification.user_id == user.id,
+        PhoneVerification.consumed_at.is_(None),
+    ).update({"consumed_at": utcnow()})
+    challenge = PhoneVerification(
+        user_id=user.id, phone_number=payload.phone_number, code_hash=code_hash,
+        expires_at=utcnow() + timedelta(minutes=10), attempts=0,
+    )
+    db.add(challenge)
+    db.commit()
+    try:
+        use_integration(sms_integration, "phone_verification_sms")
+        await send_sms(payload.phone_number,
+                       f"Your FLOOD GATE verification code is {code}. It expires in 10 minutes.",
+                       integration=sms_integration)
+        append_log(db, sms_integration, "phone_verification_sms", "success", status_code=200)
+        db.commit()
+    except NotificationProviderError as error:
+        append_log(db, sms_integration, "phone_verification_sms", "failure",
+                   detail={"message": "SMS provider could not accept the verification message."})
+        challenge.consumed_at = utcnow()
+        db.commit()
+        raise HTTPException(status_code=502, detail="SMS provider could not accept the verification message.") from error
+    except HTTPException as error:
+        append_log(db, sms_integration, "phone_verification_sms", "failure",
+                   detail={"message": f"SMS send blocked by integration settings ({error.status_code})."})
+        challenge.consumed_at = utcnow()
+        db.commit()
+        raise
+    return {"message": "Verification code accepted by the SMS provider. Delivery may take a short time."}
+
+
+@app.post("/api/v1/auth/phone-verification/confirm", response_model=NotificationPreferences)
+async def confirm_phone_verification(payload: PhoneVerificationConfirm,
+                                     user: User = Depends(get_current_user),
+                                     db: Session = Depends(get_db)):
+    challenge = db.scalar(select(PhoneVerification).where(
+        PhoneVerification.user_id == user.id,
+        PhoneVerification.consumed_at.is_(None),
+    ).order_by(PhoneVerification.created_at.desc()).with_for_update())
+    now = utcnow()
+    expires_at = (challenge.expires_at if challenge and challenge.expires_at.tzinfo
+                  else challenge.expires_at.replace(tzinfo=timezone.utc) if challenge else now)
+    if not challenge or expires_at <= now or challenge.attempts >= 5:
+        if challenge and challenge.consumed_at is None:
+            challenge.consumed_at = now
+            db.commit()
+        raise HTTPException(status_code=400, detail="Verification code is invalid or expired. Request a new code.")
+    secret = settings.jwt_secret.get_secret_value().encode("utf-8")
+    candidate = hmac.new(secret, f"{user.id}:{challenge.phone_number}:{payload.code}".encode("utf-8"), "sha256").hexdigest()
+    challenge.attempts += 1
+    if not hmac.compare_digest(candidate, challenge.code_hash):
+        if challenge.attempts >= 5:
+            challenge.consumed_at = now
+        db.commit()
+        raise HTTPException(status_code=400, detail="Verification code is invalid or expired.")
+    if db.scalar(select(User.id).where(User.phone_number == challenge.phone_number, User.id != user.id)):
+        challenge.consumed_at = now
+        db.commit()
+        raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
+    changed = user.phone_number != challenge.phone_number
+    user.phone_number = challenge.phone_number
+    user.phone_verified = True
+    if changed:
+        user.sms_alerts_enabled = False
+        user.whatsapp_alerts_enabled = False
+    challenge.consumed_at = now
+    _audit(db, user.id, "account.phone_verified", "user", user.id)
+    try:
+        db.commit()
+    except IntegrityError as error:
+        challenge_id = challenge.id
+        db.rollback()
+        raced_challenge = db.get(PhoneVerification, challenge_id)
+        if raced_challenge:
+            raced_challenge.consumed_at = now
+            db.commit()
+        raise HTTPException(status_code=409, detail="That phone number is already associated with another account.") from error
+    return _notification_preferences(user, db)
+
+
+@app.get("/api/v1/auth/notification-preferences", response_model=NotificationPreferences)
+async def get_notification_preferences(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _notification_preferences(user, db)
+
+
+@app.patch("/api/v1/auth/notification-preferences", response_model=NotificationPreferences)
+async def update_notification_preferences(payload: NotificationPreferencesUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    sms_integration = _api_record(db, "africas_talking")
+    whatsapp_integration = _api_record(db, "whatsapp_cloud")
+    if payload.email_alerts_enabled is True and not user.is_verified:
+        raise HTTPException(status_code=409, detail="Verify the account email before enabling email warnings.")
+    if payload.email_alerts_enabled is True and not smtp_configured():
+        raise HTTPException(status_code=503, detail="Email warning delivery is not configured by the platform operator.")
+    if payload.sms_alerts_enabled is True and (not user.phone_verified or not user.phone_number):
+        raise HTTPException(status_code=409, detail="Verify a phone number before enabling SMS warnings.")
+    if payload.sms_alerts_enabled is True and not sms_configured(sms_integration):
+        raise HTTPException(status_code=503, detail="SMS warning delivery is not configured by the platform operator.")
+    if payload.whatsapp_alerts_enabled is True and (not user.phone_verified or not user.phone_number):
+        raise HTTPException(status_code=409, detail="Verify a phone number before enabling WhatsApp warnings.")
+    if payload.whatsapp_alerts_enabled is True and not whatsapp_configured(whatsapp_integration):
+        raise HTTPException(status_code=503, detail="WhatsApp warning delivery is not configured by the platform operator.")
+    changes = payload.model_dump(exclude_none=True)
+    for key, value in changes.items():
+        setattr(user, key, value)
+    _audit(db, user.id, "notification_preferences.updated", "user", user.id,
+           changes)
+    db.commit()
+    return _notification_preferences(user, db)
+
+
+@app.post("/api/v1/locations", response_model=LocationPublic, status_code=status.HTTP_201_CREATED)
+async def create_location(payload: LocationCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    existing_count = db.scalar(select(func.count(MonitoredLocation.id)).where(
+        MonitoredLocation.owner_id == user.id, MonitoredLocation.is_active.is_(True))) or 0
+    if existing_count >= 50:
+        raise HTTPException(status_code=409, detail="This account has reached the 50 active monitoring location limit.")
+    location = MonitoredLocation(owner_id=user.id, **payload.model_dump())
+    db.add(location)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="That location is already being monitored in this account.")
+    _audit(db, user.id, "location.created", "monitored_location", location.id)
+    db.commit()
+    db.refresh(location)
+    return location
+
+
+@app.get("/api/v1/farms", response_model=list[FarmPublic])
+async def list_farms(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(Farm).where(Farm.owner_id == user.id).order_by(Farm.created_at.desc())).all())
+
+
+@app.post("/api/v1/farms", response_model=FarmPublic, status_code=status.HTTP_201_CREATED)
+async def create_farm(payload: FarmCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    existing_count = db.scalar(select(func.count(Farm.id)).where(Farm.owner_id == user.id)) or 0
+    if existing_count >= 100:
+        raise HTTPException(status_code=409, detail="This account has reached the 100 farm profile limit.")
+    farm = Farm(owner_id=user.id, **payload.model_dump())
+    db.add(farm)
+    db.flush()
+    _audit(db, user.id, "farm.created", "farm", farm.id)
+    db.commit()
+    db.refresh(farm)
+    return farm
+
+
+@app.delete("/api/v1/farms/{farm_id}", response_model=ApiMessage)
+async def delete_farm(farm_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    farm = db.scalar(select(Farm).where(Farm.id == farm_id, Farm.owner_id == user.id))
+    if not farm:
+        raise HTTPException(status_code=404, detail="Farm not found.")
+    _audit(db, user.id, "farm.deleted", "farm", farm.id)
+    db.delete(farm)
+    db.commit()
+    return ApiMessage(message="Farm profile removed.")
+
+
+def _owned_location(db: Session, location_id: int, user: User) -> MonitoredLocation:
+    query = select(MonitoredLocation).where(MonitoredLocation.id == location_id)
+    if user.role not in ADMIN_ROLES + ("MONITORING_OFFICER", "RESEARCHER"):
+        query = query.where(MonitoredLocation.owner_id == user.id)
+    location = db.scalar(query)
+    if not location:
+        raise HTTPException(status_code=404, detail="Monitored location not found.")
+    return location
+
+
+@app.delete("/api/v1/locations/{location_id}", response_model=ApiMessage)
+async def delete_location(location_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    location = _owned_location(db, location_id, user)
+    _audit(db, user.id, "location.deleted", "monitored_location", location.id)
+    db.delete(location)
+    db.commit()
+    return ApiMessage(message="Monitoring location removed.")
+
+
+@app.post("/api/v1/locations/{location_id}/weather/refresh", response_model=WeatherBundle)
+async def refresh_weather(location_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    location = _owned_location(db, location_id, user)
+    integration = _api_record(db, "open_meteo")
+    use_integration(integration, "weather_forecast")
+    try:
+        data = await fetch_forecast(location.latitude, location.longitude,
+                                    endpoint_url=integration.endpoint_url)
+    except ProviderUnavailable:
+        append_log(db, integration, "weather_forecast", "failure",
+                   detail={"message": "Weather provider request failed after retries."})
+        state = db.get(ProviderState, PROVIDER_NAME) or ProviderState(name=PROVIDER_NAME)
+        state.state = "unavailable"
+        state.last_failure_at = utcnow()
+        state.last_error = "Request failed after retries; details withheld from API response."
+        db.add(state)
+        db.commit()
+        raise HTTPException(status_code=502, detail="Weather provider is unavailable. Previously stored data, if any, remains available with its original timestamp.")
+    append_log(db, integration, "weather_forecast", "success", status_code=200,
+               detail={"location_id": location.id})
+    snapshot = WeatherSnapshot(location_id=location.id, provider=PROVIDER_NAME,
+                               product_kind="forecast_model", valid_at=data["valid_at"],
+                               retrieved_at=data["retrieved_at"], attribution=ATTRIBUTION,
+                               payload={"current": data["current"], "metadata": data["model_metadata"]})
+    db.add(snapshot)
+    for row in data["hourly"]:
+        existing = db.scalar(select(WeatherForecast).where(
+            WeatherForecast.location_id == location.id,
+            WeatherForecast.provider == PROVIDER_NAME,
+            WeatherForecast.valid_at == row["valid_at"],
+        ))
+        if existing:
+            existing.retrieved_at = data["retrieved_at"]
+            existing.precipitation_mm = row["precipitation_mm"]
+            existing.precipitation_probability = row["precipitation_probability"]
+            existing.temperature_c = row["temperature_c"]
+            existing.relative_humidity_pct = row["relative_humidity_pct"]
+            existing.wind_speed_kmh = row["wind_speed_kmh"]
+            existing.payload = {"provider_product": "hourly_forecast_model"}
+        else:
+            db.add(WeatherForecast(location_id=location.id, provider=PROVIDER_NAME,
+                                   valid_at=row["valid_at"], retrieved_at=data["retrieved_at"],
+                                   precipitation_mm=row["precipitation_mm"],
+                                   precipitation_probability=row["precipitation_probability"],
+                                   temperature_c=row["temperature_c"],
+                                   relative_humidity_pct=row["relative_humidity_pct"],
+                                   wind_speed_kmh=row["wind_speed_kmh"],
+                                   payload={"provider_product": "hourly_forecast_model"}))
+    state = db.get(ProviderState, PROVIDER_NAME) or ProviderState(name=PROVIDER_NAME)
+    state.state = "healthy"
+    state.last_success_at = data["retrieved_at"]
+    state.last_error = None
+    db.add(state)
+    _audit(db, user.id, "weather.refreshed", "monitored_location", location.id, {"provider": PROVIDER_NAME})
+    db.commit()
+    return WeatherBundle(location_id=location.id, provider=PROVIDER_NAME,
+                         product_kind="forecast_model", retrieved_at=data["retrieved_at"],
+                         valid_at=data["valid_at"], attribution=ATTRIBUTION,
+                         current=data["current"], hourly=data["hourly"])
+
+
+@app.get("/api/v1/locations/{location_id}/weather")
+async def get_weather(location_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _owned_location(db, location_id, user)
+    snapshot = db.scalar(select(WeatherSnapshot).where(
+        WeatherSnapshot.location_id == location_id
+    ).order_by(WeatherSnapshot.retrieved_at.desc()).limit(1))
+    if not snapshot:
+        return {"status": "unavailable", "data": None, "message": "No provider response has been stored for this location."}
+    retrieved = snapshot.retrieved_at
+    if retrieved.tzinfo is None:
+        retrieved = retrieved.replace(tzinfo=timezone.utc)
+    stale = utcnow() - retrieved > timedelta(minutes=90)
+    forecasts = db.scalars(select(WeatherForecast).where(
+        WeatherForecast.location_id == location_id,
+        WeatherForecast.provider == snapshot.provider,
+        WeatherForecast.valid_at >= utcnow(),
+    ).order_by(WeatherForecast.valid_at).limit(120)).all()
+    return {
+        "status": "stale" if stale else "fresh",
+        "provider": snapshot.provider,
+        "product_kind": snapshot.product_kind,
+        "retrieved_at": snapshot.retrieved_at,
+        "valid_at": snapshot.valid_at,
+        "attribution": snapshot.attribution,
+        "current": snapshot.payload.get("current", {}),
+        "metadata": snapshot.payload.get("metadata", {}),
+        "hourly": [{"valid_at": f.valid_at, "precipitation_mm": f.precipitation_mm,
+                    "precipitation_probability": f.precipitation_probability,
+                    "temperature_c": f.temperature_c,
+                    "relative_humidity_pct": f.relative_humidity_pct,
+                    "wind_speed_kmh": f.wind_speed_kmh} for f in forecasts],
+        "warning": "Forecast model values are not local gauge observations and do not constitute flood warnings.",
+    }
+
+
+@app.post("/api/v1/locations/{location_id}/river-discharge/refresh")
+async def refresh_river_discharge(location_id: int, request: Request,
+                                  user: User = Depends(get_current_user),
+                                  db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "river-discharge-refresh", limit=6, window_seconds=60)
+    location = _owned_location(db, location_id, user)
+    integration = _api_record(db, "open_meteo_flood")
+    use_integration(integration, "river_discharge_forecast")
+    api_key = decrypt_secret(integration.secret_ciphertext)
+    try:
+        data = await fetch_river_discharge(location.latitude, location.longitude,
+                                           endpoint_url=integration.endpoint_url,
+                                           api_key=api_key if integration.auth_type == "api_key_query" else None,
+                                           auth_field=integration.auth_field)
+    except RiverProviderUnavailable as error:
+        append_log(db, integration, "river_discharge_forecast", "failure",
+                   detail={"message": "Flood API request failed after retries."})
+        state = db.get(ProviderState, RIVER_PROVIDER_NAME) or ProviderState(name=RIVER_PROVIDER_NAME)
+        state.state = "unavailable"
+        state.last_failure_at = utcnow()
+        state.last_error = "Request failed after retries; details withheld from API response."
+        db.add(state)
+        db.commit()
+        raise HTTPException(status_code=502, detail="Modelled river discharge provider is unavailable. Previously stored data, if any, remains available with its original timestamp.") from error
+    append_log(db, integration, "river_discharge_forecast", "success", status_code=200,
+               detail={"location_id": location.id})
+    for item in data["series"]:
+        row = db.scalar(select(RiverDischargeForecast).where(
+            RiverDischargeForecast.location_id == location.id,
+            RiverDischargeForecast.provider == RIVER_PROVIDER_NAME,
+            RiverDischargeForecast.valid_date == item["valid_date"],
+        ))
+        values = {
+            "product_kind": "modelled_river_discharge",
+            "retrieved_at": data["retrieved_at"],
+            "discharge_m3s": item["discharge_m3s"],
+            "model_latitude": data["model_coordinates"]["latitude"],
+            "model_longitude": data["model_coordinates"]["longitude"],
+            "payload": {"model": data["model"], "units": data["units"],
+                        "attribution": RIVER_ATTRIBUTION},
+        }
+        if row:
+            for key, value in values.items():
+                setattr(row, key, value)
+        else:
+            db.add(RiverDischargeForecast(
+                location_id=location.id, provider=RIVER_PROVIDER_NAME,
+                valid_date=item["valid_date"], **values))
+    state = db.get(ProviderState, RIVER_PROVIDER_NAME) or ProviderState(name=RIVER_PROVIDER_NAME)
+    state.state = "healthy"
+    state.last_success_at = data["retrieved_at"]
+    state.last_error = None
+    db.add(state)
+    _audit(db, user.id, "river_discharge.refreshed", "monitored_location", location.id,
+           {"provider": RIVER_PROVIDER_NAME, "product_kind": "modelled_river_discharge"})
+    db.commit()
+    return {**data, "status": "fresh", "warning": RIVER_ATTRIBUTION}
+
+
+@app.get("/api/v1/locations/{location_id}/river-discharge")
+async def get_river_discharge(location_id: int, limit: int = Query(default=60, ge=1, le=90),
+                              user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _owned_location(db, location_id, user)
+    rows = list(db.scalars(select(RiverDischargeForecast).where(
+        RiverDischargeForecast.location_id == location_id,
+        RiverDischargeForecast.provider == RIVER_PROVIDER_NAME,
+    ).order_by(RiverDischargeForecast.valid_date.desc()).limit(limit)).all())
+    rows.reverse()
+    if not rows:
+        return {"status": "unavailable", "provider": RIVER_PROVIDER_NAME,
+                "product_kind": "modelled_river_discharge", "series": [],
+                "message": "No modelled river-discharge series has been stored for this location.",
+                "warning": RIVER_ATTRIBUTION}
+    latest_retrieval = max(row.retrieved_at for row in rows)
+    if latest_retrieval.tzinfo is None:
+        latest_retrieval = latest_retrieval.replace(tzinfo=timezone.utc)
+    first = rows[-1]
+    return {
+        "status": "stale" if utcnow() - latest_retrieval > timedelta(hours=36) else "fresh",
+        "provider": RIVER_PROVIDER_NAME,
+        "product_kind": "modelled_river_discharge",
+        "model": first.payload.get("model", "GloFAS v4 seamless"),
+        "retrieved_at": latest_retrieval,
+        "model_coordinates": {"latitude": first.model_latitude, "longitude": first.model_longitude},
+        "units": first.payload.get("units", "m³/s"),
+        "series": [{"valid_date": row.valid_date, "discharge_m3s": row.discharge_m3s}
+                   for row in rows],
+        "warning": RIVER_ATTRIBUTION,
+    }
+
+
+@app.get("/api/v1/observations")
+async def list_observations(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = select(Observation).order_by(Observation.observed_at.desc()).limit(limit)
+    if user.role not in ADMIN_ROLES + ("MONITORING_OFFICER", "RESEARCHER"):
+        query = query.where(Observation.user_id == user.id)
+    return list(db.scalars(query).all())
+
+
+@app.post("/api/v1/observations", status_code=status.HTTP_201_CREATED)
+async def create_observation(payload: ObservationCreate, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "community-observation", limit=10, window_seconds=60)
+    item = Observation(user_id=user.id, **payload.model_dump(exclude={"observed_at"}),
+                       observed_at=payload.observed_at or utcnow(), source="community_report")
+    db.add(item)
+    db.flush()
+    _audit(db, user.id, "observation.submitted", "observation", item.id)
+    db.commit()
+    db.refresh(item)
+    return {"observation": item, "risk_assessment": None,
+            "message": "Community report stored. User-submitted values are not verified measurements or an official risk assessment."}
+
+
+@app.get("/api/v1/locations/{location_id}/predictions")
+async def list_predictions(location_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _owned_location(db, location_id, user)
+    rows = db.scalars(select(FloodPrediction).where(FloodPrediction.location_id == location_id)
+                      .order_by(FloodPrediction.created_at.desc()).limit(30)).all()
+    return {"predictions": rows, "model_status": "no_validated_model_deployed",
+            "message": "Research predictions are only returned after a model trained and evaluated on documented real-world labels is deployed.",
+            "operational_warning": False}
+
+
+@app.get("/api/v1/alerts/public")
+async def public_alerts(db: Session = Depends(get_db)):
+    now = utcnow()
+    rows = db.scalars(select(Alert).where(Alert.state == "active").order_by(Alert.created_at.desc()).limit(200)).all()
+    active = []
+    for alert in rows:
+        if alert.starts_at:
+            starts = alert.starts_at if alert.starts_at.tzinfo else alert.starts_at.replace(tzinfo=timezone.utc)
+            if starts > now:
+                continue
+        if alert.expires_at:
+            expires = alert.expires_at if alert.expires_at.tzinfo else alert.expires_at.replace(tzinfo=timezone.utc)
+            if expires <= now:
+                continue
+        active.append(alert)
+    return {"alerts": active, "source_policy": "Only alerts explicitly approved by an authorized administrator are public."}
+
+
+@app.get("/api/v1/notifications")
+async def list_notifications(limit: int = Query(default=100, ge=1, le=300), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.scalars(select(InAppNotification).where(InAppNotification.user_id == user.id)
+                      .order_by(InAppNotification.created_at.desc()).limit(limit)).all()
+    return rows
+
+
+@app.post("/api/v1/notifications/{notification_id}/read", response_model=ApiMessage)
+async def mark_notification_read(notification_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    notification = db.scalar(select(InAppNotification).where(
+        InAppNotification.id == notification_id, InAppNotification.user_id == user.id))
+    if not notification:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+    notification.read_at = utcnow()
+    db.commit()
+    return ApiMessage(message="Notification marked as read.")
+
+
+@app.post("/api/v1/admin/alerts", status_code=status.HTTP_201_CREATED)
+async def create_alert(payload: AlertCreate, user: User = Depends(require_roles(*ALERT_AUTHOR_ROLES)), db: Session = Depends(get_db)):
+    if payload.location_id and not db.get(MonitoredLocation, payload.location_id):
+        raise HTTPException(status_code=404, detail="Monitored location not found.")
+    dedupe_date = (payload.starts_at or utcnow()).date().isoformat()
+    dedupe_key = sha256("|".join([
+        str(payload.location_id or ""), payload.area_label.strip().casefold(),
+        payload.severity, payload.title.strip().casefold(), dedupe_date,
+    ]).encode("utf-8")).hexdigest()
+    if db.scalar(select(Alert.id).where(Alert.dedupe_key == dedupe_key)):
+        raise HTTPException(status_code=409, detail="A warning with the same area, severity, title, and date already exists.")
+    alert = Alert(**payload.model_dump(), dedupe_key=dedupe_key,
+                  created_by_id=user.id, state="draft")
+    db.add(alert)
+    db.flush()
+    _audit(db, user.id, "alert.drafted", "alert", alert.id, {"severity": alert.severity})
+    db.commit()
+    db.refresh(alert)
+    return alert
+
+
+@app.post("/api/v1/admin/alerts/{alert_id}/approve")
+async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
+    alert = db.scalar(select(Alert).where(Alert.id == alert_id).with_for_update())
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    if alert.state != "draft":
+        raise HTTPException(status_code=409, detail="Only a draft can be approved.")
+    now = utcnow()
+    if alert.starts_at:
+        starts = alert.starts_at if alert.starts_at.tzinfo else alert.starts_at.replace(tzinfo=timezone.utc)
+        if starts > now:
+            raise HTTPException(status_code=422, detail="Future-scheduled alert delivery is not enabled; set the warning start time to now or earlier.")
+    if alert.expires_at:
+        expires = alert.expires_at if alert.expires_at.tzinfo else alert.expires_at.replace(tzinfo=timezone.utc)
+        if expires <= now:
+            raise HTTPException(status_code=422, detail="An expired warning cannot be approved.")
+    alert.state = "active"
+    alert.approved_by_id = user.id
+    alert.starts_at = alert.starts_at or now
+    target_users: set[int] = set()
+    scheduled: dict[str, list[int]] = {"email": [], "sms": [], "whatsapp": []}
+    if alert.location_id:
+        loc = db.get(MonitoredLocation, alert.location_id)
+        if loc:
+            target_users.add(loc.owner_id)
+            if loc.county:
+                target_users.update(db.scalars(select(MonitoredLocation.owner_id).where(
+                    MonitoredLocation.is_active.is_(True),
+                    MonitoredLocation.country_code == loc.country_code,
+                    MonitoredLocation.county == loc.county,
+                )).all())
+    for user_id in target_users:
+        recipient = db.get(User, user_id)
+        notification = InAppNotification(user_id=user_id, alert_id=alert.id,
+                                         title=alert.title,
+                                         message=f"{alert.area_label}: {alert.message} Safety action: {alert.safety_action}")
+        db.add(notification)
+        db.flush()
+        db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
+                                    channel="in_app", status="delivered", attempts=1,
+                                    provider_reference=f"in-app:{notification.id}"))
+        if recipient and recipient.is_active and recipient.is_verified and recipient.email_alerts_enabled:
+            db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
+                                        channel="email", status="queued", attempts=0))
+            scheduled["email"].append(user_id)
+        if recipient and recipient.is_active and recipient.phone_verified and recipient.phone_number:
+            if recipient.sms_alerts_enabled:
+                db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
+                                            channel="sms", status="queued", attempts=0))
+                scheduled["sms"].append(user_id)
+            if recipient.whatsapp_alerts_enabled:
+                db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
+                                            channel="whatsapp", status="queued", attempts=0))
+                scheduled["whatsapp"].append(user_id)
+    _audit(db, user.id, "alert.approved", "alert", alert.id,
+           {"recipient_count": len(target_users), "severity": alert.severity})
+    db.commit()
+    db.refresh(alert)
+    from app.tasks import deliver_alert_email, deliver_alert_sms, deliver_alert_whatsapp
+    providers = {"email": smtp_configured(),
+                 "sms": sms_configured(_api_record(db, "africas_talking")),
+                 "whatsapp": whatsapp_configured(_api_record(db, "whatsapp_cloud"))}
+    tasks = {"email": deliver_alert_email, "sms": deliver_alert_sms,
+             "whatsapp": deliver_alert_whatsapp}
+    for channel, user_ids in scheduled.items():
+        if not providers[channel]:
+            continue
+        for user_id in user_ids:
+            try:
+                tasks[channel].delay(alert.id, user_id)
+            except Exception:
+                delivery = db.scalar(select(NotificationDelivery).where(
+                    NotificationDelivery.alert_id == alert.id,
+                    NotificationDelivery.user_id == user_id,
+                    NotificationDelivery.channel == channel))
+                if delivery:
+                    delivery.status = "failed"
+                    delivery.last_error = f"{channel.title()} delivery task could not be queued."
+                db.commit()
+    return {"alert": alert, "in_app_recipient_count": len(target_users),
+            "email_eligible_count": len(scheduled["email"]),
+            "sms_eligible_count": len(scheduled["sms"]),
+            "whatsapp_eligible_count": len(scheduled["whatsapp"]),
+            "providers": {channel: "configured" if configured else "not_configured"
+                          for channel, configured in providers.items()},
+            "model_generated": False}
+
+
+@app.get("/api/v1/admin/overview")
+async def admin_overview(user: User = Depends(require_roles(*ADMIN_ROLES + ("MONITORING_OFFICER",))), db: Session = Depends(get_db)):
+    return {
+        "users": db.scalar(select(func.count(User.id))) or 0,
+        "active_users": db.scalar(select(func.count(User.id)).where(User.is_active.is_(True))) or 0,
+        "monitored_locations": db.scalar(select(func.count(MonitoredLocation.id)).where(MonitoredLocation.is_active.is_(True))) or 0,
+        "active_warnings": db.scalar(select(func.count(Alert.id)).where(Alert.state == "active")) or 0,
+        "provider_states": list(db.scalars(select(ProviderState)).all()),
+        "models": [{"id": model.id, "version": model.version, "algorithm": model.algorithm,
+                    "validation_status": model.validation_status, "metrics": model.metrics,
+                    "dataset_fingerprint": model.dataset_fingerprint, "created_at": model.created_at}
+                   for model in db.scalars(select(ModelVersion).options(load_only(
+                       ModelVersion.id, ModelVersion.version, ModelVersion.algorithm,
+                       ModelVersion.validation_status, ModelVersion.metrics,
+                       ModelVersion.dataset_fingerprint, ModelVersion.created_at
+                   )).order_by(ModelVersion.created_at.desc()).limit(20)).all()],
+        "queued_training_jobs": db.scalar(select(func.count(ModelTrainingJob.id)).where(ModelTrainingJob.status == "queued")) or 0,
+        "prediction_engine": "no validated model deployed",
+    }
+
+
+@app.get("/api/v1/admin/users", response_model=list[UserPublic])
+async def admin_users(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
+    return list(db.scalars(select(User).order_by(User.created_at.desc()).limit(limit)).all())
+
+
+@app.patch("/api/v1/admin/users/{user_id}", response_model=UserPublic)
+async def update_user(user_id: int, payload: RoleUpdate, actor: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if payload.role == "SUPER_ADMIN" and actor.role != "SUPER_ADMIN":
+        raise HTTPException(status_code=403, detail="Only a super administrator can grant the super administrator role.")
+    if target.role == "SUPER_ADMIN" and actor.role != "SUPER_ADMIN":
+        raise HTTPException(status_code=403, detail="Only a super administrator can change a super administrator account.")
+    if actor.id == target.id and target.role == "SUPER_ADMIN" and payload.role != "SUPER_ADMIN":
+        raise HTTPException(status_code=409, detail="You cannot remove your own super administrator role.")
+    if actor.id == target.id and payload.is_active is False:
+        raise HTTPException(status_code=409, detail="You cannot suspend your own active session account.")
+    target.role = payload.role
+    if payload.is_active is not None:
+        target.is_active = payload.is_active
+        if not payload.is_active:
+            db.query(RefreshSession).filter(RefreshSession.user_id == target.id,
+                                            RefreshSession.revoked_at.is_(None)).update({"revoked_at": utcnow()})
+    _audit(db, actor.id, "user.updated", "user", target.id,
+           {"role": target.role, "is_active": target.is_active})
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+@app.get("/api/v1/admin/alerts")
+async def admin_alerts(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(require_roles(*ADMIN_ROLES + ("MONITORING_OFFICER",))), db: Session = Depends(get_db)):
+    return list(db.scalars(select(Alert).order_by(Alert.created_at.desc()).limit(limit)).all())
+
+
+@app.get("/api/v1/admin/audit-logs")
+async def audit_logs(limit: int = Query(default=200, ge=1, le=1000), user: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
+    return list(db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)).all())
+
+
+def _api_record(db: Session, key: str) -> ApiIntegration:
+    ensure_catalog(db)
+    record = db.get(ApiIntegration, key)
+    if not record:
+        raise HTTPException(status_code=404, detail="API integration was not found.")
+    return record
+
+
+@app.get("/api/v1/admin/api-integrations")
+async def list_api_integrations(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
+    ensure_catalog(db)
+    records = list(db.scalars(select(ApiIntegration).order_by(ApiIntegration.category, ApiIntegration.display_name)).all())
+    return [integration_public(record) for record in records]
+
+
+@app.get("/api/v1/admin/agriculture/overview")
+async def agriculture_admin_overview(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
+    ensure_catalog(db)
+
+    def status_counts(model):
+        rows = db.execute(select(model.status, func.count(model.id)).group_by(model.status)).all()
+        return {str(name): count for name, count in rows}
+
+    models = [db.get(ApiIntegration, key) for key in
+              ("crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai")]
+    return {
+        "crop_scans": {"total": db.scalar(select(func.count(CropScan.id))) or 0,
+                       "statuses": status_counts(CropScan)},
+        "livestock_assessments": {"total": db.scalar(select(func.count(LivestockHealthAssessment.id))) or 0,
+                                   "statuses": status_counts(LivestockHealthAssessment)},
+        "farm_predictions": {"total": db.scalar(select(func.count(AgriculturePrediction.id))) or 0,
+                             "statuses": status_counts(AgriculturePrediction)},
+        "models": [integration_public(record) for record in models if record],
+        "privacy_note": "Counts are platform-wide. This overview does not expose farmer names, photos, symptoms or farm coordinates.",
+    }
+
+
+@app.put("/api/v1/admin/api-integrations/{integration_key}")
+async def update_api_integration(integration_key: str, payload: ApiIntegrationUpdate,
+                                 actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                 db: Session = Depends(get_db)):
+    record = _api_record(db, integration_key)
+    item = CATALOG_BY_KEY.get(integration_key, {})
+    if item.get("integration_kind") == "reference_only" and payload.enabled:
+        raise HTTPException(status_code=409, detail="This catalogue entry is an information source, not a public API integration. Register a specific licensed endpoint as a custom API.")
+    if payload.enabled and integration_key not in SUPPORTED_ADAPTERS:
+        raise HTTPException(status_code=409, detail="This provider is registered in the catalogue, but FLOOD GATE does not yet have an active module adapter for it.")
+    if payload.auth_type not in AUTH_TYPES:
+        raise HTTPException(status_code=422, detail="Unsupported authentication method.")
+    secret_keys = {"secret", "token", "password", "api_key", "apikey", "access_token", "client_secret"}
+    if any(str(key).lower() in secret_keys for key in payload.extra_config):
+        raise HTTPException(status_code=422, detail="Secret values belong in the encrypted credentials field, not general configuration.")
+    if len(json.dumps(payload.extra_config, ensure_ascii=True)) > 10_000:
+        raise HTTPException(status_code=413, detail="Integration configuration is too large.")
+    if payload.endpoint_url:
+        validate_endpoint_url(payload.endpoint_url)
+    if payload.enabled and not payload.endpoint_url:
+        raise HTTPException(status_code=422, detail="Configure a provider endpoint before enabling this integration.")
+    has_secret_after_save = (False if payload.clear_credentials or payload.auth_type == "none"
+                             else bool(payload.credentials and payload.credentials.strip()) or bool(record.secret_ciphertext))
+    if payload.enabled and payload.auth_type != "none" and not has_secret_after_save:
+        raise HTTPException(status_code=409, detail="Save credentials before enabling this integration.")
+    if (integration_key in {"crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai"}
+            and payload.enabled and payload.validated_for_farmers and not payload.validation_reference):
+        raise HTTPException(status_code=422, detail="Add a review or validation reference before approving this model for farmer-facing use.")
+    if integration_key == "open_meteo_flood" and payload.auth_type not in {"none", "api_key_query"}:
+        raise HTTPException(status_code=422, detail="The Flood API supports no authentication or an API key in the configured query field.")
+    if integration_key == "open_meteo" and payload.auth_type != "none":
+        raise HTTPException(status_code=422, detail="The Open-Meteo forecast adapter uses its public endpoint and does not accept API credentials.")
+    if integration_key == "africas_talking":
+        if payload.auth_type != "api_key_header":
+            raise HTTPException(status_code=422, detail="Africa's Talking requires API key header authentication.")
+        if payload.enabled and not str(payload.extra_config.get("username", "")).strip():
+            raise HTTPException(status_code=422, detail="Add the Africa's Talking username in Additional non-secret configuration.")
+    if integration_key == "whatsapp_cloud":
+        if payload.auth_type != "bearer":
+            raise HTTPException(status_code=422, detail="WhatsApp Cloud API requires bearer token authentication.")
+        required_settings = ("phone_number_id", "template_name")
+        if payload.enabled and any(not str(payload.extra_config.get(key, "")).strip() for key in required_settings):
+            raise HTTPException(status_code=422, detail="Add the WhatsApp phone_number_id and approved template_name in Additional non-secret configuration.")
+    connection_settings_changed = (
+        payload.enabled != record.enabled or payload.endpoint_url != record.endpoint_url or payload.auth_type != record.auth_type
+        or payload.auth_field != record.auth_field or bool(payload.credentials and payload.credentials.strip())
+        or payload.clear_credentials or payload.extra_config != record.extra_config
+    )
+    if payload.clear_credentials:
+        record.secret_ciphertext = None
+    elif payload.credentials is not None and payload.credentials.strip():
+        record.secret_ciphertext = encrypt_secret(payload.credentials.strip())
+    elif payload.auth_type == "none":
+        record.secret_ciphertext = None
+    record.endpoint_url = payload.endpoint_url
+    record.auth_type = payload.auth_type
+    record.auth_field = payload.auth_field
+    record.extra_config = payload.extra_config
+    record.enabled = payload.enabled
+    record.monthly_limit = payload.monthly_limit
+    record.validated_for_farmers = payload.validated_for_farmers
+    record.validation_reference = payload.validation_reference.strip() if payload.validation_reference else None
+    record.updated_by_id = actor.id
+    if record.key in {"crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai"} and record.enabled and not record.validated_for_farmers:
+        record.health_status = "awaiting_model_validation"
+    elif not record.enabled:
+        record.health_status = "disabled"
+    elif connection_settings_changed:
+        record.health_status = "configured"
+        record.last_checked_at = None
+        record.last_success_at = None
+    record.last_error = None
+    record.updated_at = utcnow()
+    db.add(ApiIntegrationLog(integration_key=record.key, event="configuration.updated",
+                             outcome="success", detail={"enabled": record.enabled,
+                             "auth_type": record.auth_type,
+                             "credentials_changed": bool(payload.credentials or payload.clear_credentials),
+                             "validated_for_farmers": record.validated_for_farmers}))
+    _audit(db, actor.id, "api_integration.updated", "api_integration", record.key,
+           {"enabled": record.enabled, "auth_type": record.auth_type,
+            "credentials_changed": bool(payload.credentials or payload.clear_credentials),
+            "validated_for_farmers": record.validated_for_farmers})
+    db.commit()
+    db.refresh(record)
+    return integration_public(record)
+
+
+@app.post("/api/v1/admin/api-integrations/custom", status_code=status.HTTP_201_CREATED)
+async def create_custom_api(payload: CustomApiCreate,
+                            actor: User = Depends(require_roles("SUPER_ADMIN")),
+                            db: Session = Depends(get_db)):
+    ensure_catalog(db)
+    key = f"custom_{payload.key}"
+    if db.get(ApiIntegration, key):
+        raise HTTPException(status_code=409, detail="An integration with this key already exists.")
+    if not payload.endpoint_url:
+        raise HTTPException(status_code=422, detail="A public HTTPS endpoint is required for a custom API.")
+    validate_endpoint_url(payload.endpoint_url)
+    if payload.auth_type != "none" and not payload.credentials:
+        raise HTTPException(status_code=422, detail="Add credentials before creating an authenticated integration.")
+    record = ApiIntegration(
+        key=key, display_name=payload.name.strip(), category=payload.category.strip(),
+        endpoint_url=payload.endpoint_url, auth_type=payload.auth_type,
+        auth_field=payload.auth_field,
+        secret_ciphertext=encrypt_secret(payload.credentials.strip()) if payload.credentials else None,
+        enabled=payload.enabled, validated_for_farmers=payload.validated_for_farmers,
+        validation_reference=payload.validation_reference,
+        monthly_limit=payload.monthly_limit, updated_by_id=actor.id,
+        health_status="configured" if payload.enabled else "disabled",
+        extra_config={"description": payload.description.strip(), "docs_url": payload.docs_url,
+                      "modules": [name.strip()[:80] for name in payload.modules if name.strip()]},
+    )
+    db.add(record)
+    _audit(db, actor.id, "api_integration.created", "api_integration", key,
+           {"enabled": record.enabled, "auth_type": record.auth_type})
+    db.commit()
+    db.refresh(record)
+    return integration_public(record)
+
+
+@app.post("/api/v1/admin/api-integrations/{integration_key}/test")
+async def test_api_integration(integration_key: str,
+                               actor: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    record = _api_record(db, integration_key)
+    item = CATALOG_BY_KEY.get(integration_key, {"test_url": None, "endpoint_url": record.endpoint_url})
+    started = datetime.now(timezone.utc)
+    try:
+        status_code, duration_ms = await test_connection(record, item)
+        append_log(db, record, "connection.test", "success", status_code=status_code,
+                   duration_ms=duration_ms, detail={"message": "Read-only connection check succeeded."})
+        _audit(db, actor.id, "api_integration.tested", "api_integration", record.key,
+               {"outcome": "success", "status_code": status_code})
+        db.commit()
+        return {"key": record.key, "status": "healthy", "http_status": status_code,
+                "duration_ms": duration_ms, "tested_at": record.last_checked_at}
+    except HTTPException as error:
+        elapsed = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+        append_log(db, record, "connection.test", "failure", status_code=error.status_code,
+                   duration_ms=elapsed, detail={"message": error.detail})
+        _audit(db, actor.id, "api_integration.tested", "api_integration", record.key,
+               {"outcome": "failure", "status_code": error.status_code})
+        db.commit()
+        raise
+    except Exception as error:
+        elapsed = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+        append_log(db, record, "connection.test", "failure", duration_ms=elapsed,
+                   detail={"message": f"Connection failed ({type(error).__name__})."})
+        _audit(db, actor.id, "api_integration.tested", "api_integration", record.key,
+               {"outcome": "failure", "error_type": type(error).__name__})
+        db.commit()
+        raise HTTPException(status_code=502, detail="Connection test failed. Check the endpoint and credentials.") from error
+
+
+@app.get("/api/v1/admin/api-integrations/usage")
+async def api_integration_usage(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
+    ensure_catalog(db)
+    records = list(db.scalars(select(ApiIntegration).order_by(ApiIntegration.display_name)).all())
+    return [{"key": record.key, "name": record.display_name, "enabled": record.enabled,
+             "health_status": record.health_status, "requests_this_month": record.requests_this_month,
+             "monthly_limit": record.monthly_limit, "usage_month": record.usage_month,
+             "last_success_at": record.last_success_at, "last_error": record.last_error}
+            for record in records]
+
+
+@app.get("/api/v1/admin/api-integrations/logs")
+async def api_integration_logs(integration_key: str | None = None,
+                               limit: int = Query(default=100, ge=1, le=500),
+                               actor: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    query = select(ApiIntegrationLog).order_by(ApiIntegrationLog.created_at.desc()).limit(limit)
+    if integration_key:
+        query = query.where(ApiIntegrationLog.integration_key == integration_key)
+    rows = db.scalars(query).all()
+    return [{"id": row.id, "integration_key": row.integration_key, "event": row.event,
+             "outcome": row.outcome, "status_code": row.status_code,
+             "duration_ms": row.duration_ms, "detail": row.detail,
+             "created_at": row.created_at} for row in rows]
+
+
+def _model_is_ready(record: ApiIntegration | None) -> bool:
+    return bool(record and record.enabled and record.validated_for_farmers and
+                record.endpoint_url and (record.auth_type == "none" or record.secret_ciphertext))
+
+
+def _safe_model_conditions(response: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+    conditions = []
+    for item in response.get("possible_conditions", [])[:3]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()[:140]
+        if not name:
+            continue
+        confidence = item.get("confidence")
+        try:
+            confidence = max(0.0, min(1.0, float(confidence))) if confidence is not None else None
+            if confidence is not None and not math.isfinite(confidence):
+                confidence = None
+        except (TypeError, ValueError):
+            confidence = None
+        severity = str(item.get("severity", "unknown")).lower()
+        if severity not in {"low", "moderate", "high", "unknown"}:
+            severity = "unknown"
+        conditions.append({"name": name, "confidence": confidence, "severity": severity,
+                           "evidence": str(item.get("evidence", ""))[:600]})
+    version = str(response.get("model_version", ""))[:120] or None
+    return conditions, version
+
+
+def _safe_prediction_result(raw: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    estimate = raw.get("yield_estimate")
+    if isinstance(estimate, (int, float)) and not isinstance(estimate, bool) and math.isfinite(estimate) and 0 <= estimate <= 1_000_000_000:
+        result["yield_estimate"] = estimate
+    for key, limit in (("yield_unit", 40), ("yield_range", 160), ("drought_risk", 500),
+                       ("rainfall_outlook", 500), ("planting_window", 500),
+                       ("irrigation_guidance", 500), ("disease_pressure", 500)):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()[:limit]
+    for key in ("limitations", "data_sources"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()[:1000]
+        elif isinstance(value, list):
+            result[key] = [item.strip()[:240] for item in value[:10]
+                           if isinstance(item, str) and item.strip()]
+    return result
+
+
+def _image_format(content: bytes, declared: str | None) -> str:
+    detected = None
+    if content.startswith(b"\xff\xd8\xff"):
+        detected = "image/jpeg"
+    elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected = "image/png"
+    elif len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        detected = "image/webp"
+    if not detected or declared not in {detected, "image/jpg" if detected == "image/jpeg" else detected}:
+        raise HTTPException(status_code=415, detail="Upload a valid JPEG, PNG or WebP image.")
+    return detected
+
+
+def _urgent_livestock_symptoms(symptoms: str) -> bool:
+    text_value = symptoms.casefold()
+    red_flags = (
+        "difficulty breathing", "trouble breathing", "cannot breathe", "can't breathe",
+        "cannot stand", "can't stand", "unable to stand", "severe bleeding", "heavy bleeding",
+        "seizure", "convulsion", "bloated", "bloat", "prolapse", "poison", "poisoned",
+        "sudden death", "many animals sick", "unable to urinate", "not conscious",
+    )
+    return any(flag in text_value for flag in red_flags)
+
+
+def _integration_event(db: Session, record: ApiIntegration, event: str, outcome: str,
+                       detail: dict[str, Any], duration_ms: int | None = None,
+                       status_code: int | None = None) -> None:
+    append_log(db, record, event, outcome, status_code=status_code,
+               duration_ms=duration_ms, detail=detail)
+
+
+@app.post("/api/v1/agriculture/crop-scans", response_model=CropScanPublic,
+          status_code=status.HTTP_201_CREATED)
+async def submit_crop_scan(
+    crop_type: str = Form(..., min_length=2, max_length=80),
+    image: UploadFile = File(...),
+    farm_id: int | None = Form(default=None),
+    notes: str | None = Form(default=None, max_length=2000),
+    consent_to_model: bool = Form(default=False),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    content = await image.read(5 * 1024 * 1024 + 1)
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Crop photos are limited to 5 MB.")
+    image_type = _image_format(content, image.content_type)
+    if farm_id is not None and not db.scalar(select(Farm.id).where(Farm.id == farm_id, Farm.owner_id == user.id)):
+        raise HTTPException(status_code=404, detail="Farm not found in this account.")
+    day_ago = utcnow() - timedelta(days=1)
+    recent = db.scalar(select(func.count(CropScan.id)).where(CropScan.owner_id == user.id,
+                                                             CropScan.created_at >= day_ago)) or 0
+    if recent >= 10:
+        raise HTTPException(status_code=429, detail="The crop scanner allows up to 10 photos per account each day.")
+    scan = CropScan(owner_id=user.id, farm_id=farm_id, crop_type=crop_type.strip(),
+                    notes=(notes or "").strip() or None, image_mime_type=image_type,
+                    image_data=content, status="pending_model")
+    db.add(scan)
+    db.flush()
+    model = db.get(ApiIntegration, "crop_disease_ai")
+    if consent_to_model and _model_is_ready(model):
+        try:
+            response, duration = await run_model(model, "crop_disease_scan",
+                                                 {"crop_type": scan.crop_type, "notes": scan.notes,
+                                                  "country_code": "KE"}, content, image_type)
+            conditions, version = _safe_model_conditions(response)
+            scan.status = "preliminary_model_screen" if conditions else "model_uncertain"
+            scan.result = {"possible_conditions": conditions, "review_required": True,
+                           "guidance": ["This is an AI-assisted screening result, not a diagnosis.",
+                                        "Ask an agricultural extension officer to review uncertain or worsening symptoms.",
+                                        "Do not apply an unverified chemical or dosage based on this screen."]}
+            scan.model_provider = model.display_name
+            scan.model_version = version
+            _integration_event(db, model, "crop_disease_scan", "success",
+                               {"scan_id": scan.id}, duration_ms=duration, status_code=200)
+        except HTTPException as error:
+            scan.status = "model_unavailable"
+            scan.result = {"message": "The configured model could not complete this scan. No diagnosis was produced."}
+            _integration_event(db, model, "crop_disease_scan", "failure",
+                               {"scan_id": scan.id, "message": error.detail}, status_code=error.status_code)
+    elif model and model.enabled and not model.validated_for_farmers:
+        scan.status = "awaiting_model_validation"
+        scan.result = {"message": "The model has not passed the required review for farmer-facing results."}
+    _audit(db, user.id, "crop_scan.submitted", "crop_scan", scan.id,
+           {"crop_type": scan.crop_type, "model_status": scan.status})
+    db.commit()
+    db.refresh(scan)
+    return scan
+
+
+@app.get("/api/v1/agriculture/crop-scans", response_model=list[CropScanPublic])
+async def list_crop_scans(limit: int = Query(default=50, ge=1, le=100),
+                          user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(CropScan).where(CropScan.owner_id == user.id)
+                           .order_by(CropScan.created_at.desc()).limit(limit)).all())
+
+
+@app.delete("/api/v1/agriculture/crop-scans/{scan_id}", response_model=ApiMessage)
+async def delete_crop_scan(scan_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    scan = db.scalar(select(CropScan).where(CropScan.id == scan_id, CropScan.owner_id == user.id))
+    if not scan:
+        raise HTTPException(status_code=404, detail="Crop scan not found.")
+    db.delete(scan)
+    _audit(db, user.id, "crop_scan.deleted", "crop_scan", scan_id)
+    db.commit()
+    return ApiMessage(message="Crop scan and stored photo removed.")
+
+
+@app.get("/api/v1/livestock/animals", response_model=list[LivestockAnimalPublic])
+async def list_livestock(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(LivestockAnimal).where(LivestockAnimal.owner_id == user.id)
+                           .order_by(LivestockAnimal.created_at.desc())).all())
+
+
+@app.post("/api/v1/livestock/animals", response_model=LivestockAnimalPublic,
+          status_code=status.HTTP_201_CREATED)
+async def create_livestock(payload: LivestockAnimalCreate,
+                           user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if payload.farm_id is not None and not db.scalar(select(Farm.id).where(Farm.id == payload.farm_id, Farm.owner_id == user.id)):
+        raise HTTPException(status_code=404, detail="Farm not found in this account.")
+    animal = LivestockAnimal(owner_id=user.id, **payload.model_dump())
+    db.add(animal)
+    db.flush()
+    _audit(db, user.id, "livestock.created", "livestock_animal", animal.id, {"species": animal.species})
+    db.commit()
+    db.refresh(animal)
+    return animal
+
+
+@app.delete("/api/v1/livestock/animals/{animal_id}", response_model=ApiMessage)
+async def delete_livestock(animal_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    animal = db.scalar(select(LivestockAnimal).where(LivestockAnimal.id == animal_id,
+                                                      LivestockAnimal.owner_id == user.id))
+    if not animal:
+        raise HTTPException(status_code=404, detail="Livestock record not found.")
+    _audit(db, user.id, "livestock.deleted", "livestock_animal", animal.id)
+    db.delete(animal)
+    db.commit()
+    return ApiMessage(message="Livestock record removed.")
+
+
+@app.post("/api/v1/livestock/assessments", response_model=LivestockAssessmentPublic,
+          status_code=status.HTTP_201_CREATED)
+async def submit_livestock_assessment(
+    species: str = Form(..., min_length=2, max_length=40),
+    symptoms: str = Form(..., min_length=10, max_length=5000),
+    animal_id: int | None = Form(default=None),
+    duration: str | None = Form(default=None, max_length=120),
+    consent_to_model: bool = Form(default=False),
+    image: UploadFile | None = File(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    animal = None
+    if animal_id is not None:
+        animal = db.scalar(select(LivestockAnimal).where(LivestockAnimal.id == animal_id,
+                                                         LivestockAnimal.owner_id == user.id))
+        if not animal:
+            raise HTTPException(status_code=404, detail="Livestock record not found in this account.")
+    image_data = image_type = None
+    if image and image.filename:
+        image_data = await image.read(5 * 1024 * 1024 + 1)
+        if len(image_data) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Livestock photos are limited to 5 MB.")
+        image_type = _image_format(image_data, image.content_type)
+    day_ago = utcnow() - timedelta(days=1)
+    recent_assessments = db.scalar(select(func.count(LivestockHealthAssessment.id)).where(
+        LivestockHealthAssessment.owner_id == user.id,
+        LivestockHealthAssessment.created_at >= day_ago,
+    )) or 0
+    if recent_assessments >= 10:
+        raise HTTPException(status_code=429, detail="Livestock health screening is limited to 10 reports per account each day.")
+    red_flag = _urgent_livestock_symptoms(symptoms)
+    assessment = LivestockHealthAssessment(
+        owner_id=user.id, animal_id=animal_id, species=(animal.species if animal else species.strip()),
+        symptoms=symptoms.strip(), duration=(duration or "").strip() or None,
+        image_mime_type=image_type, image_data=image_data,
+        status="triage_only", urgency="urgent" if red_flag else "review",
+        result={"possible_conditions": [], "guidance": [
+            "This form cannot diagnose an animal or prescribe medicine.",
+            "Keep the animal calm and separate it from others if contagious illness is possible.",
+            "Do not give human medicine or guess a dose; contact a qualified veterinary professional.",
+            "Wash hands and avoid contact with blood, saliva, milk or other discharge until advised.",
+        ], "red_flag_detected": red_flag},
+    )
+    db.add(assessment)
+    db.flush()
+    model = db.get(ApiIntegration, "livestock_triage_ai")
+    if consent_to_model and _model_is_ready(model):
+        try:
+            response, duration_ms = await run_model(
+                model, "livestock_health_triage",
+                {"species": assessment.species, "symptoms": assessment.symptoms,
+                 "duration": assessment.duration, "country_code": "KE"},
+                image_data, image_type,
+            )
+            conditions, version = _safe_model_conditions(response)
+            urgency = str(response.get("urgency", "review")).lower()
+            if urgency not in {"urgent", "soon", "routine", "review"}:
+                urgency = "review"
+            assessment.urgency = "urgent" if red_flag or urgency == "urgent" else urgency
+            assessment.status = "preliminary_model_screen" if conditions else "model_uncertain"
+            assessment.result = {"possible_conditions": conditions, "red_flag_detected": red_flag,
+                                 "guidance": assessment.result["guidance"],
+                                 "review_required": True}
+            assessment.model_provider = model.display_name
+            assessment.model_version = version
+            _integration_event(db, model, "livestock_health_triage", "success",
+                               {"assessment_id": assessment.id}, duration_ms=duration_ms, status_code=200)
+        except HTTPException as error:
+            assessment.result = {**assessment.result,
+                                 "model_message": "The configured model could not complete this screening. No diagnosis was produced."}
+            _integration_event(db, model, "livestock_health_triage", "failure",
+                               {"assessment_id": assessment.id, "message": error.detail},
+                               status_code=error.status_code)
+    _audit(db, user.id, "livestock.assessment_submitted", "livestock_health_assessment",
+           assessment.id, {"species": assessment.species, "urgency": assessment.urgency,
+                           "model_status": assessment.status})
+    db.commit()
+    db.refresh(assessment)
+    return assessment
+
+
+@app.get("/api/v1/livestock/assessments", response_model=list[LivestockAssessmentPublic])
+async def list_livestock_assessments(limit: int = Query(default=50, ge=1, le=100),
+                                     user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(LivestockHealthAssessment).where(LivestockHealthAssessment.owner_id == user.id)
+                           .order_by(LivestockHealthAssessment.created_at.desc()).limit(limit)).all())
+
+
+@app.get("/api/v1/livestock/animals/{animal_id}/care-records", response_model=list[LivestockCareRecordPublic])
+async def list_livestock_care_records(animal_id: int, user: User = Depends(get_current_user),
+                                      db: Session = Depends(get_db)):
+    if not db.scalar(select(LivestockAnimal.id).where(LivestockAnimal.id == animal_id,
+                                                       LivestockAnimal.owner_id == user.id)):
+        raise HTTPException(status_code=404, detail="Livestock record not found.")
+    return list(db.scalars(select(LivestockCareRecord).where(
+        LivestockCareRecord.animal_id == animal_id, LivestockCareRecord.owner_id == user.id
+    ).order_by(LivestockCareRecord.event_date.desc())).all())
+
+
+@app.post("/api/v1/livestock/animals/{animal_id}/care-records", response_model=LivestockCareRecordPublic,
+          status_code=status.HTTP_201_CREATED)
+async def create_livestock_care_record(animal_id: int, payload: LivestockCareRecordCreate,
+                                       user: User = Depends(get_current_user),
+                                       db: Session = Depends(get_db)):
+    if not db.scalar(select(LivestockAnimal.id).where(LivestockAnimal.id == animal_id,
+                                                       LivestockAnimal.owner_id == user.id)):
+        raise HTTPException(status_code=404, detail="Livestock record not found.")
+    record = LivestockCareRecord(owner_id=user.id, animal_id=animal_id, **payload.model_dump())
+    db.add(record)
+    db.flush()
+    _audit(db, user.id, "livestock.care_record_created", "livestock_care_record", record.id,
+           {"record_type": record.record_type})
+    db.commit()
+    db.refresh(record)
+    return record
+
+
+@app.get("/api/v1/agriculture/predictions/status")
+async def agriculture_prediction_status(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    model = db.get(ApiIntegration, "farm_prediction_ai")
+    ready = _model_is_ready(model)
+    return {"available": ready, "model_name": model.display_name if model else "Agricultural Prediction Service",
+            "status": "ready" if ready else "not_configured_or_not_validated",
+            "message": "Farm predictions require an enabled model reviewed for farmer-facing use. FLOOD GATE will not estimate yield without one."}
+
+
+@app.post("/api/v1/agriculture/predictions", response_model=AgriculturePredictionPublic,
+          status_code=status.HTTP_201_CREATED)
+async def create_agriculture_prediction(payload: AgriculturePredictionCreate,
+                                        user: User = Depends(get_current_user),
+                                        db: Session = Depends(get_db)):
+    farm = db.scalar(select(Farm).where(Farm.id == payload.farm_id, Farm.owner_id == user.id))
+    if not farm:
+        raise HTTPException(status_code=404, detail="Farm not found in this account.")
+    crop_type = (payload.crop_type or farm.crop_type or "").strip()
+    if len(crop_type) < 2:
+        raise HTTPException(status_code=422, detail="Choose the crop being grown on this farm.")
+    day_ago = utcnow() - timedelta(days=1)
+    recent_predictions = db.scalar(select(func.count(AgriculturePrediction.id)).where(
+        AgriculturePrediction.owner_id == user.id,
+        AgriculturePrediction.created_at >= day_ago,
+    )) or 0
+    if recent_predictions >= 20:
+        raise HTTPException(status_code=429, detail="Farm prediction requests are limited to 20 per account each day.")
+    prediction = AgriculturePrediction(owner_id=user.id, farm_id=farm.id,
+                                       crop_type=crop_type, planting_date=payload.planting_date,
+                                       soil_type=payload.soil_type, irrigation_method=payload.irrigation_method,
+                                       status="model_unavailable", result=None)
+    db.add(prediction)
+    db.flush()
+    model = db.get(ApiIntegration, "farm_prediction_ai")
+    if _model_is_ready(model):
+        nearest = db.scalars(select(MonitoredLocation).where(MonitoredLocation.owner_id == user.id,
+                                                             MonitoredLocation.is_active.is_(True))).all()
+        site = min(nearest, key=lambda row: (row.latitude - farm.latitude) ** 2 + (row.longitude - farm.longitude) ** 2) if nearest else None
+        weather_rows = []
+        if site:
+            weather_rows = list(db.scalars(select(WeatherForecast).where(
+                WeatherForecast.location_id == site.id, WeatherForecast.valid_at >= utcnow()
+            ).order_by(WeatherForecast.valid_at).limit(72)).all())
+        model_input = {"farm": {"county": farm.county, "latitude": farm.latitude,
+                                "longitude": farm.longitude, "area_hectares": farm.area_hectares},
+                       "crop_type": crop_type, "planting_date": payload.planting_date.isoformat() if payload.planting_date else None,
+                       "soil_type": payload.soil_type, "irrigation_method": payload.irrigation_method,
+                       "weather_provider_forecast": [{"valid_at": row.valid_at.isoformat(),
+                           "rainfall_mm": row.precipitation_mm, "temperature_c": row.temperature_c,
+                           "humidity_pct": row.relative_humidity_pct} for row in weather_rows],
+                       "weather_source": "stored provider forecast" if weather_rows else "unavailable"}
+        try:
+            response, duration_ms = await run_model(model, "farm_prediction", model_input, None, None)
+            raw = response["prediction"]
+            prediction.result = _safe_prediction_result(raw)
+            prediction.status = "preliminary_model_prediction" if prediction.result else "model_uncertain"
+            if not prediction.result:
+                prediction.result = {"message": "The model response did not include a supported estimate or advisory. No prediction was produced."}
+            prediction.model_provider = model.display_name
+            prediction.model_version = str(response.get("model_version", ""))[:120] or None
+            _integration_event(db, model, "farm_prediction", "success",
+                               {"prediction_id": prediction.id}, duration_ms=duration_ms, status_code=200)
+        except HTTPException as error:
+            prediction.status = "model_unavailable"
+            prediction.result = {"message": "The configured model could not return a prediction. No estimate was produced."}
+            _integration_event(db, model, "farm_prediction", "failure",
+                               {"prediction_id": prediction.id, "message": error.detail},
+                               status_code=error.status_code)
+    _audit(db, user.id, "agriculture.prediction_requested", "agriculture_prediction", prediction.id,
+           {"farm_id": farm.id, "crop_type": crop_type, "status": prediction.status})
+    db.commit()
+    db.refresh(prediction)
+    return prediction
+
+
+@app.get("/api/v1/agriculture/predictions", response_model=list[AgriculturePredictionPublic])
+async def list_agriculture_predictions(limit: int = Query(default=30, ge=1, le=100),
+                                       user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return list(db.scalars(select(AgriculturePrediction).where(AgriculturePrediction.owner_id == user.id)
+                           .order_by(AgriculturePrediction.created_at.desc()).limit(limit)).all())
+
+
+@app.get("/api/v1/research/observations.csv")
+async def export_observations_csv(user: User = Depends(require_roles(*ADMIN_ROLES + ("RESEARCHER",))), db: Session = Depends(get_db)):
+    import csv
+    import io
+    rows = db.scalars(select(Observation).order_by(Observation.observed_at)).all()
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["id", "location_name", "county", "latitude", "longitude", "rainfall_mm", "river_level_m", "source", "observed_at"])
+    for item in rows:
+        writer.writerow([item.id, item.location_name, item.county, item.latitude, item.longitude,
+                         item.rainfall_mm, item.river_level_m, item.source, item.observed_at.isoformat()])
+    return Response(content=buffer.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=flood-gate-observations.csv"})
+
+
+@app.post("/api/v1/research/datasets", response_model=ResearchDatasetPublic, status_code=status.HTTP_201_CREATED)
+async def register_research_dataset(
+    file: UploadFile = File(...),
+    provenance: str = Form(...),
+    user: User = Depends(require_roles(*RESEARCH_ROLES)),
+    db: Session = Depends(get_db),
+):
+    safe_filename = (file.filename or "dataset.csv").replace("\\", "/").split("/")[-1][:180]
+    if not safe_filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=415, detail="Research datasets must be uploaded as CSV files.")
+    if file.content_type not in {"text/csv", "application/csv", "application/vnd.ms-excel", "application/octet-stream", None}:
+        raise HTTPException(status_code=415, detail="Unsupported research dataset content type.")
+    content = await file.read(settings.max_research_dataset_bytes + 1)
+    if not content:
+        raise HTTPException(status_code=422, detail="Dataset file is empty.")
+    if len(content) > settings.max_research_dataset_bytes:
+        raise HTTPException(status_code=413, detail=f"Dataset exceeds the {settings.max_research_dataset_bytes // (1024 * 1024)} MB upload limit.")
+    try:
+        decoded = content.decode("utf-8-sig")
+        header = next(csv.reader(io.StringIO(decoded)), None)
+        if not header or len(header) > 256:
+            raise ValueError("header")
+    except (UnicodeDecodeError, csv.Error, ValueError):
+        raise HTTPException(status_code=422, detail="Dataset must be a valid UTF-8 CSV with a header row.")
+    try:
+        metadata = json.loads(provenance)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=422, detail="Dataset provenance must be a JSON object.")
+    if not isinstance(metadata, dict):
+        raise HTTPException(status_code=422, detail="Dataset provenance must be a JSON object.")
+    missing = sorted(RESEARCH_PROVENANCE_FIELDS - metadata.keys())
+    invalid = [key for key in RESEARCH_PROVENANCE_FIELDS
+               if not isinstance(metadata.get(key), str) or not metadata[key].strip()]
+    if missing or invalid:
+        raise HTTPException(status_code=422, detail="Dataset provenance requires non-empty string fields: " + ", ".join(sorted(RESEARCH_PROVENANCE_FIELDS)))
+    fingerprint = sha256(content).hexdigest()
+    if db.scalar(select(ResearchDataset.id).where(ResearchDataset.sha256 == fingerprint)):
+        raise HTTPException(status_code=409, detail="An identical research dataset is already registered.")
+    dataset = ResearchDataset(uploaded_by_id=user.id, filename=safe_filename,
+                              sha256=fingerprint, byte_size=len(content),
+                              provenance=metadata, csv_content=content, status="registered")
+    db.add(dataset)
+    db.flush()
+    _audit(db, user.id, "research.dataset_registered", "research_dataset", dataset.id,
+           {"sha256": fingerprint, "byte_size": len(content)})
+    db.commit()
+    db.refresh(dataset)
+    return dataset
+
+
+@app.get("/api/v1/research/datasets", response_model=list[ResearchDatasetPublic])
+async def list_research_datasets(limit: int = Query(default=100, ge=1, le=500),
+                                 user: User = Depends(require_roles(*RESEARCH_ROLES)),
+                                 db: Session = Depends(get_db)):
+    return list(db.scalars(select(ResearchDataset).options(load_only(
+        ResearchDataset.id, ResearchDataset.filename, ResearchDataset.sha256,
+        ResearchDataset.byte_size, ResearchDataset.provenance, ResearchDataset.status,
+        ResearchDataset.created_at
+    )).order_by(ResearchDataset.created_at.desc()).limit(limit)).all())
+
+
+@app.post("/api/v1/admin/training-jobs", status_code=status.HTTP_202_ACCEPTED)
+async def start_training_job(payload: TrainingJobCreate,
+                             user: User = Depends(require_roles(*ADMIN_ROLES)),
+                             db: Session = Depends(get_db)):
+    dataset = db.get(ResearchDataset, payload.dataset_id)
+    if not dataset:
+        raise HTTPException(status_code=404, detail="Research dataset not found.")
+    running = db.scalar(select(ModelTrainingJob.id).where(
+        ModelTrainingJob.dataset_id == dataset.id,
+        ModelTrainingJob.status.in_(("queued", "running"))))
+    if running:
+        raise HTTPException(status_code=409, detail="A training job for this dataset is already queued or running.")
+    if db.scalar(select(ModelVersion.id).where(ModelVersion.dataset_fingerprint == dataset.sha256)):
+        raise HTTPException(status_code=409, detail="A research model candidate already exists for this dataset fingerprint.")
+    job = ModelTrainingJob(requested_by_id=user.id, dataset_id=dataset.id,
+                           dataset_uri=f"database://research-datasets/{dataset.id}", status="queued")
+    dataset.status = "training"
+    db.add(job)
+    db.flush()
+    _audit(db, user.id, "research.training_queued", "model_training_job", job.id,
+           {"dataset_id": dataset.id, "dataset_sha256": dataset.sha256})
+    db.commit()
+    try:
+        from app.tasks import train_research_dataset
+        train_research_dataset.delay(job.id)
+    except Exception:
+        job.status = "failed"
+        job.error = "Training worker could not accept the job."
+        job.finished_at = utcnow()
+        dataset.status = "registered"
+        db.commit()
+        raise HTTPException(status_code=503, detail="Training worker is unavailable. The dataset remains registered.")
+    return {"id": job.id, "dataset_id": dataset.id, "status": job.status,
+            "message": "Training job queued. Output will remain a research candidate until separately reviewed."}
+
+
+@app.get("/api/v1/admin/training-jobs")
+async def list_training_jobs(limit: int = Query(default=100, ge=1, le=500),
+                             user: User = Depends(require_roles(*ADMIN_ROLES)),
+                             db: Session = Depends(get_db)):
+    return list(db.scalars(select(ModelTrainingJob).order_by(ModelTrainingJob.created_at.desc()).limit(limit)).all())
+
+
+@app.get("/api/v1/admin/models")
+async def list_models(user: User = Depends(require_roles(*ADMIN_ROLES + ("MONITORING_OFFICER",))),
+                      db: Session = Depends(get_db)):
+    rows = db.scalars(select(ModelVersion).options(load_only(
+        ModelVersion.id, ModelVersion.name, ModelVersion.version, ModelVersion.algorithm,
+        ModelVersion.feature_schema, ModelVersion.metrics, ModelVersion.validation_status,
+        ModelVersion.dataset_fingerprint, ModelVersion.created_at,
+    )).order_by(ModelVersion.created_at.desc()).limit(100)).all()
+    return [{"id": row.id, "name": row.name, "version": row.version,
+             "algorithm": row.algorithm, "feature_schema": row.feature_schema,
+             "metrics": row.metrics, "validation_status": row.validation_status,
+             "dataset_fingerprint": row.dataset_fingerprint, "created_at": row.created_at}
+            for row in rows]
+
+
+@app.post("/api/v1/admin/models/{model_id}/review")
+async def review_research_model(model_id: int, payload: ModelReview,
+                                user: User = Depends(require_roles("SUPER_ADMIN")),
+                                db: Session = Depends(get_db)):
+    model = db.get(ModelVersion, model_id)
+    if not model:
+        raise HTTPException(status_code=404, detail="Research model version not found.")
+    model.validation_status = "rejected" if payload.decision == "reject" else "accepted_for_external_review"
+    db.add(ModelEvaluation(model_version_id=model.id,
+                           dataset_fingerprint=model.dataset_fingerprint,
+                           metrics={"review_decision": payload.decision, "review_notes": payload.notes,
+                                    "operationally_approved": False}))
+    _audit(db, user.id, "research.model_reviewed", "model_version", model.id,
+           {"decision": payload.decision, "operationally_approved": False})
+    db.commit()
+    return {"model_id": model.id, "validation_status": model.validation_status,
+            "operationally_approved": False,
+            "message": "This review action does not enable operational flood warnings."}
+
+
+@app.get("/api/v1/admin/notification-deliveries")
+async def list_notification_deliveries(limit: int = Query(default=200, ge=1, le=1000),
+                                       user: User = Depends(require_roles(*ADMIN_ROLES)),
+                                       db: Session = Depends(get_db)):
+    rows = db.scalars(select(NotificationDelivery).order_by(NotificationDelivery.created_at.desc()).limit(limit)).all()
+    return [{"id": row.id, "alert_id": row.alert_id, "user_id": row.user_id,
+             "channel": row.channel, "status": row.status, "attempts": row.attempts,
+             "provider_reference": row.provider_reference, "last_error": row.last_error,
+             "created_at": row.created_at, "updated_at": row.updated_at} for row in rows]

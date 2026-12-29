@@ -1,0 +1,157 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: floodgate
+      POSTGRES_USER: floodgate
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-floodgate_local_only_change_me}
+    ports:
+      - "5432:5432"
+    volumes:
+      - floodgate_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U floodgate -d floodgate"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - floodgate_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    build: ./backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://floodgate:${POSTGRES_PASSWORD:-floodgate_local_only_change_me}@db:5432/floodgate
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: ./backend
+    command: ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://floodgate:${POSTGRES_PASSWORD:-floodgate_local_only_change_me}@db:5432/floodgate
+      JWT_SECRET: ${JWT_SECRET:-local-compose-secret-replace-before-deployment-2026}
+      INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:-local-compose-integration-secret-replace-before-deployment-2026}
+      CORS_ORIGINS: http://localhost:5173
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      FRONTEND_BASE_URL: http://localhost:5173
+      COOKIE_SECURE: "false"
+      REQUIRE_EMAIL_VERIFICATION: ${REQUIRE_EMAIL_VERIFICATION:-false}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      OPEN_METEO_USER_AGENT: ${OPEN_METEO_USER_AGENT:-FLOOD-GATE/1.0 (local development)}
+      FLOOD_API_URL: ${FLOOD_API_URL:-https://flood-api.open-meteo.com/v1/flood}
+      FLOOD_API_TIMEOUT_SECONDS: ${FLOOD_API_TIMEOUT_SECONDS:-20}
+      FLOOD_API_FORECAST_DAYS: ${FLOOD_API_FORECAST_DAYS:-30}
+      FLOOD_API_PAST_DAYS: ${FLOOD_API_PAST_DAYS:-14}
+      FLOOD_API_KEY: ${FLOOD_API_KEY:-}
+      GEOCODER_PROVIDER: ${GEOCODER_PROVIDER:-none}
+      GEOCODER_BASE_URL: ${GEOCODER_BASE_URL:-https://nominatim.openstreetmap.org}
+      GEOCODER_USER_AGENT: ${GEOCODER_USER_AGENT:-}
+      SMS_PROVIDER: ${SMS_PROVIDER:-none}
+      SMS_API_BASE_URL: ${SMS_API_BASE_URL:-https://api.africastalking.com/version1/messaging}
+      SMS_USERNAME: ${SMS_USERNAME:-}
+      SMS_API_KEY: ${SMS_API_KEY:-}
+      SMS_SENDER_ID: ${SMS_SENDER_ID:-}
+      WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-none}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_GRAPH_API_VERSION: ${WHATSAPP_GRAPH_API_VERSION:-v27.0}
+      WHATSAPP_TEMPLATE_NAME: ${WHATSAPP_TEMPLATE_NAME:-}
+      WHATSAPP_TEMPLATE_LANGUAGE: ${WHATSAPP_TEMPLATE_LANGUAGE:-en}
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: ./backend
+    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://floodgate:${POSTGRES_PASSWORD:-floodgate_local_only_change_me}@db:5432/floodgate
+      INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:-local-compose-integration-secret-replace-before-deployment-2026}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      FLOOD_API_URL: ${FLOOD_API_URL:-https://flood-api.open-meteo.com/v1/flood}
+      FLOOD_API_TIMEOUT_SECONDS: ${FLOOD_API_TIMEOUT_SECONDS:-20}
+      FLOOD_API_FORECAST_DAYS: ${FLOOD_API_FORECAST_DAYS:-30}
+      FLOOD_API_PAST_DAYS: ${FLOOD_API_PAST_DAYS:-14}
+      FLOOD_API_KEY: ${FLOOD_API_KEY:-}
+      SMS_PROVIDER: ${SMS_PROVIDER:-none}
+      SMS_API_BASE_URL: ${SMS_API_BASE_URL:-https://api.africastalking.com/version1/messaging}
+      SMS_USERNAME: ${SMS_USERNAME:-}
+      SMS_API_KEY: ${SMS_API_KEY:-}
+      SMS_SENDER_ID: ${SMS_SENDER_ID:-}
+      WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-none}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_GRAPH_API_VERSION: ${WHATSAPP_GRAPH_API_VERSION:-v27.0}
+      WHATSAPP_TEMPLATE_NAME: ${WHATSAPP_TEMPLATE_NAME:-}
+      WHATSAPP_TEMPLATE_LANGUAGE: ${WHATSAPP_TEMPLATE_LANGUAGE:-en}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  beat:
+    build: ./backend
+    command: ["celery", "-A", "app.celery_app:celery_app", "beat", "--loglevel=INFO"]
+    environment:
+      APP_ENV: development
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  frontend:
+    image: node:20-alpine
+    working_dir: /frontend
+    command: ["sh", "-c", "npm install && npm run dev -- --host 0.0.0.0"]
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/frontend
+      - floodgate_node_modules:/frontend/node_modules
+    depends_on:
+      - api
+
+volumes:
+  floodgate_pgdata:
+  floodgate_redisdata:
+  floodgate_node_modules:

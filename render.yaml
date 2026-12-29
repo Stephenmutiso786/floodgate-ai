@@ -1,0 +1,250 @@
+services:
+  - type: web
+    name: flood-gate-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: 1c-2g
+    healthCheckPath: /api/v1/health/ready
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: flood-gate-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: INTEGRATION_ENCRYPTION_KEY
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: none
+      - key: REQUIRE_EMAIL_VERIFICATION
+        value: "true"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: FRONTEND_BASE_URL
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: SMTP_STARTTLS
+        value: "true"
+      - key: SMS_PROVIDER
+        sync: false
+      - key: SMS_API_BASE_URL
+        value: https://api.africastalking.com/version1/messaging
+      - key: SMS_USERNAME
+        sync: false
+      - key: SMS_API_KEY
+        sync: false
+      - key: SMS_SENDER_ID
+        sync: false
+      - key: WHATSAPP_PROVIDER
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_GRAPH_API_VERSION
+        value: v27.0
+      - key: WHATSAPP_TEMPLATE_NAME
+        sync: false
+      - key: WHATSAPP_TEMPLATE_LANGUAGE
+        value: en
+      - key: OPEN_METEO_USER_AGENT
+        sync: false
+      - key: FLOOD_API_KEY
+        sync: false
+      - key: GEOCODER_PROVIDER
+        value: none
+      - key: GEOCODER_BASE_URL
+        value: https://nominatim.openstreetmap.org
+      - key: GEOCODER_USER_AGENT
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          name: flood-gate-cache
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: flood-gate-cache
+          type: keyvalue
+          property: connectionString
+  - type: worker
+    name: flood-gate-worker
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerCommand: celery -A app.celery_app:celery_app worker --loglevel=INFO --concurrency=2
+    plan: 1c-2g
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: INTEGRATION_ENCRYPTION_KEY
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: INTEGRATION_ENCRYPTION_KEY
+      - key: DATABASE_URL
+        fromDatabase:
+          name: flood-gate-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: flood-gate-cache
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: flood-gate-cache
+          type: keyvalue
+          property: connectionString
+      - key: OPEN_METEO_USER_AGENT
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: OPEN_METEO_USER_AGENT
+      - key: FLOOD_API_KEY
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: FLOOD_API_KEY
+      - key: SMTP_HOST
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMTP_HOST
+      - key: SMTP_PORT
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMTP_PORT
+      - key: SMTP_USERNAME
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMTP_USERNAME
+      - key: SMTP_PASSWORD
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMTP_PASSWORD
+      - key: SMTP_FROM
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMTP_FROM
+      - key: SMTP_STARTTLS
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMTP_STARTTLS
+      - key: SMS_PROVIDER
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMS_PROVIDER
+      - key: SMS_API_BASE_URL
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMS_API_BASE_URL
+      - key: SMS_USERNAME
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMS_USERNAME
+      - key: SMS_API_KEY
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMS_API_KEY
+      - key: SMS_SENDER_ID
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: SMS_SENDER_ID
+      - key: WHATSAPP_PROVIDER
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: WHATSAPP_PROVIDER
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: WHATSAPP_PHONE_NUMBER_ID
+      - key: WHATSAPP_ACCESS_TOKEN
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: WHATSAPP_ACCESS_TOKEN
+      - key: WHATSAPP_GRAPH_API_VERSION
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: WHATSAPP_GRAPH_API_VERSION
+      - key: WHATSAPP_TEMPLATE_NAME
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: WHATSAPP_TEMPLATE_NAME
+      - key: WHATSAPP_TEMPLATE_LANGUAGE
+        fromService:
+          name: flood-gate-api
+          type: web
+          envVarKey: WHATSAPP_TEMPLATE_LANGUAGE
+
+  - type: worker
+    name: flood-gate-scheduler
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerCommand: celery -A app.celery_app:celery_app beat --loglevel=INFO
+    plan: 0.5c-512mb
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: REDIS_URL
+        fromService:
+          name: flood-gate-cache
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: flood-gate-cache
+          type: keyvalue
+          property: connectionString
+
+  - type: web
+    name: flood-gate-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false
+
+  - type: keyvalue
+    name: flood-gate-cache
+    plan: 1g
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+databases:
+  - name: flood-gate-db
+    databaseName: floodgate
+    user: floodgate
+    plan: 1c-2g

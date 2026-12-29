@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import ipaddress
+import json
+import socket
+import time
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core import settings
+from app.models import ApiIntegration, ApiIntegrationLog, utcnow
+
+
+CATALOG: tuple[dict[str, Any], ...] = (
+    {"key": "open_meteo", "name": "Open-Meteo", "category": "Weather & flood data",
+     "description": "Current and forecast weather plus GloFAS modelled discharge already used by FLOOD GATE.",
+     "docs_url": "https://open-meteo.com/en/docs", "endpoint_url": "https://api.open-meteo.com/v1/forecast",
+     "test_url": "https://api.open-meteo.com/v1/forecast?latitude=-1.286&longitude=36.817&current=temperature_2m",
+     "auth_type": "none", "secret_label": "Optional API key", "default_enabled": True,
+     "modules": ["Flood monitoring", "Farmer weather"], "integration_kind": "api"},
+    {"key": "open_meteo_flood", "name": "Open-Meteo Flood API / GloFAS", "category": "River discharge",
+     "description": "Modelled daily discharge series from the Open-Meteo Flood API. It is not river stage or a gauge reading.",
+     "docs_url": "https://open-meteo.com/en/docs/flood-api", "endpoint_url": "https://flood-api.open-meteo.com/v1/flood",
+     "test_url": "https://flood-api.open-meteo.com/v1/flood?latitude=-1.286&longitude=36.817&daily=river_discharge&forecast_days=2",
+     "auth_type": "none", "auth_field": "apikey", "secret_label": "Optional customer API key", "default_enabled": True,
+     "modules": ["Flood monitoring", "Agriculture intelligence"], "integration_kind": "api"},
+    {"key": "openweather", "name": "OpenWeather", "category": "Weather & climate",
+     "description": "Optional alternative weather provider. FLOOD GATE does not switch providers until an adapter is enabled.",
+     "docs_url": "https://openweathermap.org/api", "endpoint_url": "https://api.openweathermap.org/data/2.5/weather",
+     "test_url": "https://api.openweathermap.org/data/2.5/weather?lat=-1.286&lon=36.817&units=metric&appid=__SECRET__",
+     "auth_type": "api_key_query", "auth_field": "appid", "secret_label": "API key", "default_enabled": False,
+     "modules": ["Weather & climate"], "integration_kind": "api"},
+    {"key": "nasa_earthdata", "name": "NASA Earthdata", "category": "Satellite & environmental data",
+     "description": "Earth observation discovery and data access. Account permissions and dataset licences vary by product.",
+     "docs_url": "https://developer.earthdata.nasa.gov/", "endpoint_url": "https://cmr.earthdata.nasa.gov/search/collections.json?page_size=1",
+     "test_url": "https://cmr.earthdata.nasa.gov/search/collections.json?page_size=1",
+     "auth_type": "none", "secret_label": "Earthdata token (optional for public metadata)", "default_enabled": False,
+     "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
+    {"key": "copernicus", "name": "Copernicus Data Space", "category": "Satellite & climate data",
+     "description": "Catalogue, Sentinel imagery and processing APIs. Products require their own access and data handling.",
+     "docs_url": "https://documentation.dataspace.copernicus.eu/APIs.html", "endpoint_url": None,
+     "test_url": None, "auth_type": "bearer", "secret_label": "OAuth access token", "default_enabled": False,
+     "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
+    {"key": "africas_talking", "name": "Africa's Talking", "category": "SMS notifications",
+     "description": "SMS provider catalogue entry. Sending a test message can incur charges, so connection testing never sends a message.",
+     "docs_url": "https://developers.africastalking.com/docs/sms/overview", "endpoint_url": "https://api.africastalking.com/version1/messaging",
+     "test_url": None, "auth_type": "api_key_header", "auth_field": "apiKey", "secret_label": "API key", "default_enabled": False,
+     "modules": ["Flood alerts", "Farmer alerts"], "integration_kind": "api"},
+    {"key": "whatsapp_cloud", "name": "WhatsApp Cloud API", "category": "WhatsApp notifications",
+     "description": "Meta WhatsApp Business Cloud API. Requires business approval and approved templates for production messaging.",
+     "docs_url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/overview", "endpoint_url": "https://graph.facebook.com/v27.0/",
+     "test_url": "https://graph.facebook.com/v27.0/__PHONE_NUMBER_ID__?fields=id%2Cdisplay_phone_number%2Cverified_name", "auth_type": "bearer", "secret_label": "Access token", "default_enabled": False,
+     "modules": ["Flood alerts", "Farmer alerts"], "integration_kind": "api"},
+    {"key": "resend", "name": "Resend", "category": "Email notifications",
+     "description": "Email API catalogue entry. Existing account links and warnings still use the current SMTP adapter.",
+     "docs_url": "https://resend.com/docs/api-reference", "endpoint_url": "https://api.resend.com/domains",
+     "test_url": "https://api.resend.com/domains", "auth_type": "bearer", "secret_label": "API key", "default_enabled": False,
+     "modules": ["Flood alerts", "Farmer alerts"], "integration_kind": "api"},
+    {"key": "maptiler", "name": "MapTiler", "category": "Maps & geocoding",
+     "description": "Maps and location API catalogue entry. Current map tiles continue to use OpenStreetMap.",
+     "docs_url": "https://docs.maptiler.com/cloud/api/", "endpoint_url": "https://api.maptiler.com/geocoding/Nairobi.json",
+     "test_url": "https://api.maptiler.com/geocoding/Nairobi.json?key=__SECRET__", "auth_type": "api_key_query",
+     "auth_field": "key", "secret_label": "API key", "default_enabled": False,
+     "modules": ["Maps", "Location search"], "integration_kind": "api"},
+    {"key": "kalro", "name": "KALRO Knowledge Sources", "category": "Agricultural knowledge",
+     "description": "Kenyan agricultural research and extension source registry. No public diagnostic API is assumed.",
+     "docs_url": "https://www.kalro.org/", "endpoint_url": None, "test_url": None,
+     "auth_type": "none", "secret_label": "Provider access (only if supplied by KALRO)", "default_enabled": False,
+     "modules": ["Crop guidance", "Livestock guidance"], "integration_kind": "reference_only"},
+    {"key": "fao", "name": "FAO Knowledge Sources", "category": "Agricultural knowledge",
+     "description": "FAO resources and data catalogue. A specific licensed dataset or API must be selected before integration.",
+     "docs_url": "https://www.fao.org/faostat/en/#data", "endpoint_url": None, "test_url": None,
+     "auth_type": "none", "secret_label": "Provider access (if required)", "default_enabled": False,
+     "modules": ["Crop guidance", "Food security"], "integration_kind": "reference_only"},
+    {"key": "woah", "name": "WOAH Animal Health Sources", "category": "Veterinary knowledge",
+     "description": "Animal health standards and disease information. The catalogue does not claim a public diagnosis API.",
+     "docs_url": "https://wahis.woah.org/", "endpoint_url": None, "test_url": None,
+     "auth_type": "none", "secret_label": "Provider access (if supplied by WOAH)", "default_enabled": False,
+     "modules": ["Livestock health", "Animal health alerts"], "integration_kind": "reference_only"},
+    {"key": "crop_disease_ai", "name": "Crop Disease Inference Service", "category": "AI model API",
+     "description": "A private, administrator-configured inference endpoint for validated Kenyan crop image screening.",
+     "docs_url": "", "endpoint_url": None, "test_url": None, "auth_type": "bearer", "secret_label": "Model service token",
+     "default_enabled": False, "modules": ["Crop disease scanner"], "integration_kind": "model"},
+    {"key": "livestock_triage_ai", "name": "Livestock Triage Inference Service", "category": "AI model API",
+     "description": "A private, administrator-configured inference endpoint for validated livestock symptom and image triage.",
+     "docs_url": "", "endpoint_url": None, "test_url": None, "auth_type": "bearer", "secret_label": "Model service token",
+     "default_enabled": False, "modules": ["Livestock health assistant"], "integration_kind": "model"},
+    {"key": "farm_prediction_ai", "name": "Agricultural Prediction Service", "category": "AI model API",
+     "description": "A private, administrator-configured model for locally evaluated crop, drought and farm predictions.",
+     "docs_url": "", "endpoint_url": None, "test_url": None, "auth_type": "bearer", "secret_label": "Model service token",
+     "default_enabled": False, "modules": ["Farm predictions"], "integration_kind": "model"},
+)
+CATALOG_BY_KEY = {entry["key"]: entry for entry in CATALOG}
+AUTH_TYPES = {"none", "bearer", "api_key_header", "api_key_query", "basic"}
+SUPPORTED_ADAPTERS = {"open_meteo", "open_meteo_flood", "africas_talking",
+                      "whatsapp_cloud", "crop_disease_ai", "livestock_triage_ai",
+                      "farm_prediction_ai"}
+
+
+def _cipher() -> Fernet:
+    raw = (settings.integration_encryption_key.get_secret_value()
+           if settings.integration_encryption_key
+           else settings.jwt_secret.get_secret_value() + ":flood-gate-integration-secrets:v1")
+    key = base64.urlsafe_b64encode(hashlib.sha256(raw.encode("utf-8")).digest())
+    return Fernet(key)
+
+
+def encrypt_secret(value: str) -> str:
+    return _cipher().encrypt(value.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        return _cipher().decrypt(value.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Stored integration credentials cannot be decrypted. Check INTEGRATION_ENCRYPTION_KEY.") from error
+
+
+def ensure_catalog(db: Session) -> None:
+    changed = False
+    for item in CATALOG:
+        record = db.get(ApiIntegration, item["key"])
+        if not record:
+            db.add(ApiIntegration(
+                key=item["key"], display_name=item["name"], category=item["category"],
+                endpoint_url=item["endpoint_url"], auth_type=item["auth_type"],
+                auth_field=item.get("auth_field"), enabled=item["default_enabled"],
+                health_status="available" if item["default_enabled"] else "not_configured",
+            ))
+            changed = True
+    if changed:
+        db.commit()
+
+
+def integration_public(record: ApiIntegration) -> dict[str, Any]:
+    item = CATALOG_BY_KEY.get(record.key, {})
+    return {
+        "key": record.key,
+        "name": record.display_name,
+        "category": record.category,
+        "description": item.get("description") or record.extra_config.get("description", "Custom administrator-managed integration."),
+        "docs_url": item.get("docs_url") or record.extra_config.get("docs_url"),
+        "endpoint_url": record.endpoint_url,
+        "auth_type": record.auth_type,
+        "auth_field": record.auth_field,
+        "modules": item.get("modules") or record.extra_config.get("modules", []),
+        "integration_kind": item.get("integration_kind", "custom"),
+        "adapter_supported": record.key in SUPPORTED_ADAPTERS,
+        "extra_config": record.extra_config,
+        "enabled": record.enabled,
+        "configured": False if item.get("integration_kind") == "reference_only" else bool(record.secret_ciphertext) or record.auth_type == "none",
+        "credentials_saved": bool(record.secret_ciphertext),
+        "validated_for_farmers": record.validated_for_farmers,
+        "validation_reference": record.validation_reference,
+        "monthly_limit": record.monthly_limit,
+        "requests_this_month": record.requests_this_month,
+        "health_status": record.health_status,
+        "last_checked_at": record.last_checked_at,
+        "last_success_at": record.last_success_at,
+        "last_error": record.last_error,
+        "updated_at": record.updated_at,
+        "secret_label": item.get("secret_label", "API secret"),
+        "test_supported": bool(item.get("test_url") or (record.key not in CATALOG_BY_KEY and record.endpoint_url)),
+    }
+
+
+def append_log(db: Session, record: ApiIntegration, event: str, outcome: str,
+               status_code: int | None = None, duration_ms: int | None = None,
+               detail: dict[str, Any] | None = None) -> None:
+    now = utcnow()
+    month = now.strftime("%Y-%m")
+    if record.usage_month != month:
+        record.usage_month = month
+        record.requests_this_month = 0
+    record.requests_this_month += 1
+    record.last_checked_at = now
+    if outcome == "success":
+        record.health_status = "healthy"
+        record.last_success_at = now
+        record.last_error = None
+    elif outcome == "failure":
+        record.health_status = "degraded"
+        record.last_error = (str((detail or {}).get("message", "Provider request failed."))[:500])
+    db.add(ApiIntegrationLog(
+        integration_key=record.key, event=event, outcome=outcome,
+        status_code=status_code, duration_ms=duration_ms,
+        detail=detail or {}, created_at=now,
+    ))
+
+
+def use_integration(record: ApiIntegration, event: str) -> None:
+    if not record.enabled:
+        raise HTTPException(status_code=409, detail="This integration is disabled by the Super Admin.")
+    month = utcnow().strftime("%Y-%m")
+    count = record.requests_this_month if record.usage_month == month else 0
+    if record.monthly_limit is not None and count >= record.monthly_limit:
+        raise HTTPException(status_code=429, detail=f"The monthly usage limit for {record.display_name} has been reached.")
+    if record.auth_type != "none" and not record.secret_ciphertext:
+        raise HTTPException(status_code=409, detail=f"{record.display_name} credentials are not configured.")
+    if record.key in {"crop_disease_ai", "livestock_triage_ai"} and not record.validated_for_farmers:
+        raise HTTPException(status_code=409, detail="A validated model and review reference are required before farmer-facing inference can run.")
+
+
+def validate_endpoint_url(url: str) -> str:
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+        raise HTTPException(status_code=422, detail="Integration endpoints must be public HTTPS URLs without embedded credentials.")
+    secret_query_keys = {"key", "api_key", "apikey", "token", "access_token", "password", "secret", "client_secret"}
+    if any(key.casefold() in secret_query_keys for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        raise HTTPException(status_code=422, detail="Put API credentials in the encrypted credentials field, not in the endpoint URL.")
+    host = parts.hostname.rstrip(".").lower()
+    if host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal", ".localhost")):
+        raise HTTPException(status_code=422, detail="Private and local integration endpoints are not allowed.")
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            addresses = [ipaddress.ip_address(result[4][0]) for result in socket.getaddrinfo(host, parts.port or 443, type=socket.SOCK_STREAM)]
+        except OSError as error:
+            raise HTTPException(status_code=422, detail="The configured integration hostname could not be resolved.") from error
+    if not addresses or any(not address.is_global for address in addresses):
+        raise HTTPException(status_code=422, detail="Private, loopback and reserved integration endpoints are not allowed.")
+    return url
+
+
+def request_auth(record: ApiIntegration, secret: str | None, url: str) -> tuple[str, dict[str, str], str, tuple[str, str] | None]:
+    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "FLOOD-GATE/1.0"}
+    auth = None
+    if record.auth_type == "bearer" and secret:
+        headers["Authorization"] = f"Bearer {secret}"
+    elif record.auth_type == "api_key_header" and secret:
+        headers[record.auth_field or "X-API-Key"] = secret
+    elif record.auth_type == "api_key_query" and secret:
+        parts = urlsplit(url)
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        query[record.auth_field or "key"] = secret
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    elif record.auth_type == "basic" and secret:
+        username, separator, password = secret.partition(":")
+        if not separator:
+            raise HTTPException(status_code=422, detail="Basic authentication credentials must be entered as username:password.")
+        auth = (username, password)
+    elif record.auth_type != "none":
+        raise HTTPException(status_code=409, detail="Credentials are not configured for this integration.")
+    return url, headers, record.auth_type, auth
+
+
+async def test_connection(record: ApiIntegration, catalog_item: dict[str, Any]) -> tuple[int, int]:
+    if catalog_item.get("key") and not catalog_item.get("test_url"):
+        raise HTTPException(status_code=422, detail="This provider has no approved read-only health endpoint. FLOOD GATE will not send a test message or inference request.")
+    default_endpoint = catalog_item.get("endpoint_url")
+    url = (catalog_item.get("test_url") if catalog_item.get("test_url") and
+           record.endpoint_url == default_endpoint else record.endpoint_url)
+    url = url or catalog_item.get("test_url")
+    if not url:
+        raise HTTPException(status_code=422, detail="This provider has no safe read-only health endpoint. Configure one before testing; messaging tests never send billable messages.")
+    secret = decrypt_secret(record.secret_ciphertext)
+    url = url.replace("__SECRET__", secret or "")
+    url = url.replace("__PHONE_NUMBER_ID__", str(record.extra_config.get("phone_number_id", "")))
+    url = validate_endpoint_url(url)
+    url, headers, _, auth = request_auth(record, secret, url)
+    started = time.perf_counter()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=False) as client:
+        response = await client.get(url, headers=headers, auth=auth)
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    if not response.is_success:
+        raise HTTPException(status_code=502, detail=f"Provider test returned HTTP {response.status_code}.")
+    return response.status_code, duration_ms
+
+
+async def run_model(record: ApiIntegration, task: str, fields: dict[str, Any], image: bytes | None,
+                    mime_type: str | None) -> tuple[dict[str, Any], int]:
+    use_integration(record, task)
+    if not record.endpoint_url:
+        raise HTTPException(status_code=409, detail="The model inference endpoint has not been configured.")
+    url = validate_endpoint_url(record.endpoint_url)
+    secret = decrypt_secret(record.secret_ciphertext)
+    url, headers, _, auth = request_auth(record, secret, url)
+    headers["Content-Type"] = "application/json"
+    payload = {"task": task, "input": fields}
+    if image is not None:
+        payload["input"]["image_base64"] = base64.b64encode(image).decode("ascii")
+        payload["input"]["image_mime_type"] = mime_type
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0), follow_redirects=False) as client:
+            response = await client.post(url, headers=headers, json=payload, auth=auth)
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail="Configured model service could not be reached.") from error
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    if not response.is_success:
+        raise HTTPException(status_code=502, detail=f"Configured model service returned HTTP {response.status_code}.")
+    try:
+        result = response.json()
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="Configured model service returned invalid JSON.") from error
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=502, detail="Model response does not match the documented FLOOD GATE inference contract.")
+    if task in {"crop_disease_scan", "livestock_health_triage"}:
+        if not isinstance(result.get("possible_conditions"), list):
+            raise HTTPException(status_code=502, detail="Model response does not match the documented FLOOD GATE inference contract.")
+        result["possible_conditions"] = result["possible_conditions"][:3]
+    elif task == "farm_prediction" and not isinstance(result.get("prediction"), dict):
+        raise HTTPException(status_code=502, detail="Model response does not match the documented FLOOD GATE prediction contract.")
+    return result, duration_ms

@@ -1,0 +1,49 @@
+# Development progress
+
+## Imported project assessment
+
+The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/SQLAlchemy backend. Existing farm and community-observation tables were useful. Authentication, role checks, migrations, user-owned monitoring locations, a real provider adapter, background workers, model evaluation, approval-gated alerts, and API tests were absent. The starter risk score was a heuristic and was removed from the operational flow.
+
+## Implemented in the workspace
+
+- [x] FastAPI settings, PostgreSQL/PostGIS Alembic foundation, health routes, OpenAPI documentation and Docker image.
+- [x] Argon2id password hashes, short-lived JWT access, rotating/revocable hashed refresh sessions, email verification/reset paths, role checks, request rate limits and security headers.
+- [x] Private monitored locations, user-requested GPS/manual/map coordinates, farm APIs, community observations with no risk score, audit logs and ownership checks.
+- [x] Open-Meteo current/hourly weather forecasts and Open-Meteo Flood API/GloFAS daily modelled discharge, with retries, source/valid/retrieved metadata, database persistence, stale responses and Celery schedules.
+- [x] Draft/admin-approved public alerts, per-user in-app notifications, verified-account email opt-in, expiring phone verification, SMS/WhatsApp opt-ins, Celery channel delivery jobs, delivery records and dedupe constraints.
+- [x] Research CSV upload with size/provenance/hash checks, PostgreSQL storage, admin training queue, chronological/event/geography evaluation, candidate artifact storage, metrics and review records that cannot enable warnings.
+- [x] Responsive React frontend for registration, sign-in, reset/verification links, monitoring, weather chart/table, farms, community reports, alert inbox/preferences including phone verification, research datasets and role-protected administration.
+- [x] Screenshot-guided map-first monitoring command center with account-backed location markers, current provider conditions, approved warnings, hourly rainfall forecast and modelled discharge panels. Missing risk layers are labeled unavailable instead of showing inferred or sample risk values.
+- [x] Role-routed Public, Operations and System Administration portal experiences with separate navigation, responsive mobile drawer, dark navigation and light data workspace. Operations and administration screens use API-backed counts and provider/model states; community submissions remain labeled unverified.
+- [x] Farmer crop photo scan, livestock animal/health/care records and farm prediction pages with private owner-scoped endpoints, image validation, usage caps, model consent and conservative clinical safety language.
+- [x] Super Admin API Management Centre with automatically seeded providers, encrypted credentials, enablement and monthly limits, read-only health tests, usage, logs and audited configuration changes. Open-Meteo, its Flood API, Africa's Talking, WhatsApp Cloud and configurable farmer-facing model endpoints have backend adapters; other catalogue entries remain clearly marked as pending adapter work.
+- [x] Docker Compose and Render Blueprint; setup, data, database, API, security, deployment and testing documentation.
+
+## Validation completed locally
+
+- [x] Frontend production build completed with Vite after the river-discharge UI was added.
+- [x] Frontend production build completed with Vite after the screenshot-guided command-center update.
+- [x] Backend compilation and test suite: 25 tests passed, including mocked weather/GloFAS persistence, notification-provider request contracts, phone verification/attempt limits, opt-in and alert job queuing.
+- [ ] The agriculture and API Management Centre changes in this update have not had the full backend test suite or browser acceptance run.
+- [x] Alembic upgrade and downgrade through the GloFAS migration completed against a fresh SQLite database; PostGIS was not available for this check.
+- [x] `render.yaml` and Docker Compose configuration parsed locally. The Render CLI/schema validator was not run.
+- [x] One live read-only provider-adapter request returned a 44-day series for `-1.5, 40.0`; the model grid was near `-1.475, 40.025` and returned 0.00 m³/s throughout the sample. This is a single model-cell response, not evidence that a nearby river has no flow or that coverage is broadly accurate.
+- [ ] Browser acceptance, real PostGIS, Redis/Celery/SMTP, live provider verification, deployment, backup/restore and emergency-performance testing remain outstanding.
+
+## Outstanding product and integration work
+
+- No sourced, geographically representative flood-event dataset or independently validated operational model exists. The prediction API deliberately says no validated model is deployed.
+- Weather and GloFAS modelled discharge are connected. Local rain/river gauges, water-stage observations, historical weather/event feeds and satellite products are not connected. GloFAS river selection and local representativeness need field/provider review.
+- Text location search is optional and disabled until an operator deliberately enables/configures it. Public Nominatim use must follow its current application-wide policy.
+- Public risk-map layers and public warning geometry are not implemented because there is no non-private spatial warning dataset.
+- SMS and WhatsApp adapters now read credentials from the Super Admin API centre; provider registration, approved WhatsApp template setup, real provider acceptance, handset delivery receipts and escalation rules remain unverified or unimplemented.
+- Crop disease, livestock and farm prediction model services require administrator-supplied endpoints and independent local evaluation. No such model, Kenyan disease dataset, verified veterinary knowledge base, expert network or specialist portal is shipped.
+- There is no privacy deletion/retention UI, managed backup/restore procedure, MFA, external monitoring, CSP policy, load test, penetration test or live Render deployment.
+- The API currently calls synchronous SQLAlchemy from async handlers, and scheduled weather refresh is sequential. Address these before high-volume use.
+
+## Known constraints
+
+- SMTP, Redis, PostGIS, Celery workers, the public frontend URL, the independent integration encryption key, and SMS/WhatsApp credentials still require deployment setup and live checks. SMTP/provider acceptance is not mailbox/handset delivery confirmation. The one GloFAS call does not establish broad coverage or accuracy.
+- User reports are unverified and should not be treated as station measurements.
+- A locally trained candidate and its metrics do not establish predictive skill or authorize emergency warnings.
+- Production emergency use requires authoritative data, independent scientific validation, legal/privacy review, operator training and end-to-end alert acceptance.
