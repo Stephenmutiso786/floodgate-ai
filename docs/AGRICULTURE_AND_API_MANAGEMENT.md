@@ -21,13 +21,13 @@ Set `INTEGRATION_ENCRYPTION_KEY` to an independent random secret of at least 32 
 The current connected adapters are:
 
 - Open-Meteo forecast and Open-Meteo Flood API/GloFAS discharge, used by manual and scheduled refresh paths. The Flood API can use its public endpoint or a customer API key saved in the encrypted credentials field.
-- Africa's Talking SMS, after configuring its API key, username, optional sender ID and activation.
+- Olympus Contacts API, using a bearer token and contact-group UID for a read-only connection check. SMS sending remains unavailable until the Olympus send-message request and response contract is configured.
 - Meta WhatsApp Cloud API, after configuring its access token, phone number ID, approved template name and activation.
 - Administrator-configured crop screening, livestock triage and farm prediction model endpoints. These require HTTPS, a credential where applicable, farmer-data consent before sending, and a non-empty review reference before farmer-facing model output is enabled.
 
 AI model integrations support the documented FLOOD GATE task/input contract or an OpenAI-compatible chat-completions protocol. In OpenAI-compatible mode, enter the provider name, model ID, HTTPS base/chat-completions URL and bearer API key in the model's API Management form. The key is encrypted on the backend and never returned to the browser. This path requires chat completions, bearer auth, image URL data for image tasks, and JSON-object response formatting. Native provider APIs that do not implement that contract need their own adapter; a key alone does not create compatibility or train a model. Test uses the provider's read-only `/models` endpoint where available.
 
-Connection tests only use safe GET requests; FLOOD GATE does not send a billable test SMS, WhatsApp message, or model inference request. Some providers do not expose a safe read-only test endpoint, so their configuration remains unverified until the connected module performs an authorized request.
+Connection tests use safe read-only requests. The Olympus check uses its documented contacts-in-group POST endpoint and does not create, update or delete contacts. FLOOD GATE does not send a billable test SMS or WhatsApp message, or a model inference request. Some providers do not expose a safe read-only test endpoint, so their configuration remains unverified until the connected module performs an authorized request.
 
 Other catalogue entries such as OpenWeather, NASA Earthdata, Copernicus, Resend and MapTiler are discoverable and can be configured, but they cannot be enabled as active services until a module adapter is implemented. KALRO, FAO and WOAH are information-source entries, not claimed diagnostic APIs. Custom APIs can be registered and read-only checked but do not automatically become a module adapter. Catalogue presence, saved credentials and an enabled connector are distinct states.
 

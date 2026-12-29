@@ -17,13 +17,9 @@ class NotificationProviderError(RuntimeError):
 
 
 def sms_configured(integration: ApiIntegration | None = None) -> bool:
-    if integration is not None:
-        return bool(integration.enabled and integration.auth_type == "api_key_header"
-                    and integration.secret_ciphertext and integration.endpoint_url
-                    and str(integration.extra_config.get("username", "")).strip())
-    return settings.sms_provider.lower() == "africastalking" and bool(
-        settings.sms_username and settings.sms_api_key
-    )
+    # Olympus documents contact management in the supplied API material, but
+    # not the SMS send contract. A Contacts API token must never enable delivery.
+    return False
 
 
 def whatsapp_configured(integration: ApiIntegration | None = None) -> bool:
@@ -64,39 +60,9 @@ async def _post_with_retry(url: str, *, headers: dict[str, str], data: dict[str,
 
 async def send_sms(phone_number: str, message: str,
                    integration: ApiIntegration | None = None) -> str:
-    if not sms_configured(integration):
-        raise NotificationProviderError("SMS provider is not configured.")
-    if integration is not None:
-        api_key = decrypt_secret(integration.secret_ciphertext)
-        username = str(integration.extra_config.get("username", "")).strip()
-        endpoint = integration.endpoint_url
-        auth_field = integration.auth_field or "apiKey"
-        sender_id = str(integration.extra_config.get("sender_id", "")).strip() or None
-    else:
-        api_key = settings.sms_api_key.get_secret_value()
-        username = settings.sms_username
-        endpoint = settings.sms_api_base_url
-        auth_field = "apiKey"
-        sender_id = settings.sms_sender_id
-    headers = {
-        auth_field: api_key,
-        "Accept": "application/json",
-        "User-Agent": "FLOOD-GATE/1.0",
-    }
-    form = {"username": username, "to": phone_number,
-            "message": message, "bulkSMSMode": "1"}
-    if sender_id:
-        form["from"] = sender_id
-    response = await _post_with_retry(endpoint, headers=headers, data=form)
-    try:
-        payload = response.json()
-        recipients = payload["SMSMessageData"]["Recipients"]
-        if not recipients or str(recipients[0].get("status", "")).casefold() != "success":
-            raise NotificationProviderError("SMS provider did not accept the recipient message.")
-        reference = recipients[0].get("messageId") or recipients[0].get("message_id")
-    except (ValueError, KeyError, TypeError) as error:
-        raise NotificationProviderError("SMS provider returned an invalid response.") from error
-    return str(reference or "africastalking:accepted")
+    raise NotificationProviderError(
+        "Olympus SMS delivery is not configured. The current API documentation needs its send-message endpoint, request fields and response contract."
+    )
 
 
 async def send_whatsapp_warning(phone_number: str, *, severity: str, area: str,

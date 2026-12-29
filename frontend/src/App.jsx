@@ -16,7 +16,9 @@ import AccountSetup from './AccountSetup.jsx';
 import KenyaCountyLayer from './KenyaCountyLayer.jsx';
 import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
 
-const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+// Use the current origin by default. Vite proxies /api during development; a
+// hosted split frontend/API deployment can set VITE_API_BASE_URL at build time.
+const API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
 const MONITOR_ROLES = [...ADMIN_ROLES, 'MONITORING_OFFICER'];
 const PORTAL_NAV = {
@@ -62,7 +64,9 @@ async function decode(response) {
     const detail = typeof payload?.detail === 'string' ? payload.detail :
       Array.isArray(payload?.detail) ? payload.detail.map((x) => x.msg).join(', ') :
       (typeof payload === 'string' ? payload : `Request failed (${response.status}).`);
-    throw new Error(detail || `Request failed (${response.status}).`);
+    const error = new Error(detail || `Request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
   }
   return payload;
 }
@@ -165,7 +169,6 @@ function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClos
 
 function PublicAlertList() {
   const [alerts, setAlerts] = useState([]);
-  useEffect(() => { fetch(`${API}/api/v1/alerts/public`).then(decode).then((data) => setAlerts(data.alerts || [])).catch(() => setAlerts([])); }, []);
   if (!alerts.length) return <p className="subtext">No active approved warnings are currently listed.</p>;
   return <div className="public-alert-items">{alerts.slice(0, 3).map((alert) => <article key={alert.id}><span className="severity">{alert.severity}</span><div><b>{alert.title}</b><small>{alert.area_label} · {new Date(alert.starts_at || alert.created_at).toLocaleString()}</small></div></article>)}</div>;
 }
@@ -200,6 +203,7 @@ export default function App() {
   const tokenRef = useRef(null);
   const pageRef = useRef('Dashboard');
   const refreshPromiseRef = useRef(null);
+  const locationResolveRef = useRef(0);
   const postSetupPageRef = useRef('My profile');
   const [token, setToken] = useState(null);
   const [user, setUser] = useState(null);
@@ -287,6 +291,17 @@ export default function App() {
     setNotice('');
   }
 
+  function refreshSession() {
+    if (!refreshPromiseRef.current) {
+      refreshPromiseRef.current = fetch(`${API}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' } })
+        .then(decode).then((renewed) => {
+          setSession(renewed);
+          return renewed;
+        }).finally(() => { refreshPromiseRef.current = null; });
+    }
+    return refreshPromiseRef.current;
+  }
+
   function requestGuestAuth(destination = 'Dashboard', reason = '', mode = 'login') {
     if (destination) sessionStorage.setItem('fg-return-to', destination);
     setGuestAuthReason(reason);
@@ -318,16 +333,17 @@ export default function App() {
     let response = await makeRequest(tokenRef.current);
     if (response.status === 401 && !noRefresh && tokenRef.current) {
       try {
-        if (!refreshPromiseRef.current) {
-          refreshPromiseRef.current = fetch(`${API}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' } })
-            .then(decode).then((renewed) => {
-              tokenRef.current = renewed.access_token; setToken(renewed.access_token); setUser(renewed.user);
-              return renewed;
-            }).finally(() => { refreshPromiseRef.current = null; });
-        }
-        const renewed = await refreshPromiseRef.current;
+        const renewed = await refreshSession();
         response = await makeRequest(renewed.access_token);
-      } catch { tokenRef.current = null; setToken(null); setUser(null); }
+      } catch (refreshError) {
+        if (refreshError.status === 401) {
+          tokenRef.current = null; setToken(null); setUser(null);
+        } else {
+          const retryError = new Error('The server could not refresh your session right now. Your sign-in is being kept; check the connection and retry.');
+          retryError.cause = refreshError;
+          throw retryError;
+        }
+      }
     }
     if (responseType === 'blob') {
       if (!response.ok) await decode(response);
@@ -362,10 +378,18 @@ export default function App() {
         .catch((err) => { if (alive) setNotice(err.message); })
         .finally(() => { window.history.replaceState({}, '', '/'); });
     }
-    fetch(`${API}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' } })
-      .then(decode).then((data) => { if (alive) setSession(data); })
-      .catch(() => {}).finally(() => { if (alive) setAuthChecking(false); });
-    return () => { alive = false; };
+    const recoverSession = () => {
+      if (!alive || tokenRef.current || !navigator.onLine) return;
+      refreshSession().catch(() => {});
+    };
+    refreshSession().catch(() => {}).finally(() => { if (alive) setAuthChecking(false); });
+    window.addEventListener('online', recoverSession);
+    document.addEventListener('visibilitychange', recoverSession);
+    return () => {
+      alive = false;
+      window.removeEventListener('online', recoverSession);
+      document.removeEventListener('visibilitychange', recoverSession);
+    };
   }, []);
 
   useEffect(() => {
@@ -415,30 +439,60 @@ export default function App() {
   }
   function flash(message) { setNotice(message); setError(''); window.setTimeout(() => setNotice(''), 5500); }
   function showError(message) { setError(message); setNotice(''); }
+  async function fillLocationFromCoordinates(latitude, longitude, target, requestId) {
+    const latitudeText = Number(latitude).toFixed(6);
+    const longitudeText = Number(longitude).toFixed(6);
+    let county = '';
+    try { county = countyForCoordinates(await loadKenyaCounties(), Number(latitudeText), Number(longitudeText)) || ''; }
+    catch { /* GPS and coordinates still fill if county boundaries are unavailable. */ }
+    let details = {};
+    try {
+      details = await api(`/api/v1/locations/reverse?latitude=${encodeURIComponent(latitudeText)}&longitude=${encodeURIComponent(longitudeText)}`);
+    } catch { /* Use the offline county boundary as the safe fallback. */ }
+    if (requestId !== locationResolveRef.current) return;
+    const resolvedCounty = details.county || county;
+    const locality = details.locality || '';
+    const subCounty = details.sub_county || '';
+    const readableName = locality || subCounty || resolvedCounty || `Location ${Number(latitude).toFixed(3)}, ${Number(longitude).toFixed(3)}`;
+    const locationFields = {
+      latitude: latitudeText,
+      longitude: longitudeText,
+      country_code: details.country_code || 'KE',
+      county: resolvedCounty,
+      sub_county: subCounty,
+      locality,
+      name: readableName,
+    };
+    if (target === 'farm') {
+      setFarmForm((value) => ({ ...value, latitude: latitudeText, longitude: longitudeText,
+        county: resolvedCounty, name: `Farm · ${readableName}` }));
+    } else {
+      setLocationForm((value) => ({ ...value, ...locationFields }));
+      setReportForm((value) => ({ ...value, latitude: latitudeText, longitude: longitudeText,
+        county: resolvedCounty, location_name: readableName }));
+    }
+    if (details.locality || details.sub_county) {
+      flash(`Location filled: ${[locality, subCounty, resolvedCounty].filter(Boolean).join(', ')}.`);
+    } else if (resolvedCounty) {
+      flash(`${resolvedCounty} County and coordinates filled. The location provider did not return a town or sub-county for this point.`);
+    } else {
+      flash('GPS coordinates filled. The location name provider could not resolve this point.');
+    }
+  }
   function useGps(target = 'location') {
     if (!navigator.geolocation) { showError('Browser location is unavailable. Enter coordinates or select a point on the map.'); return; }
-    navigator.geolocation.getCurrentPosition(async (position) => {
-      const latitude = position.coords.latitude.toFixed(6); const longitude = position.coords.longitude.toFixed(6);
-      let county = '';
-      try { county = countyForCoordinates(await loadKenyaCounties(), Number(latitude), Number(longitude)) || ''; } catch { /* coordinates remain usable without the county file */ }
-      if (target === 'farm') setFarmForm((value) => ({ ...value, latitude, longitude, county: county || value.county, name: value.name || (county ? `Farm · ${county}` : '') }));
-      else {
-        setLocationForm((value) => ({ ...value, latitude, longitude, county: county || value.county, name: value.name || (county ? `${county} County` : '') }));
-        setReportForm((value) => ({ ...value, latitude, longitude, county: county || value.county, location_name: value.location_name || (county ? `${county} County` : '') }));
-      }
-      flash(county ? `${county} County and coordinates filled from your device location.` : 'Coordinates received from your device. The county map could not identify this point.');
-    }, () => showError('Location permission was not granted. Enter coordinates or select a point on the map.'), { enableHighAccuracy: true, timeout: 12000, maximumAge: 300000 });
+    const requestId = ++locationResolveRef.current;
+    flash('Reading your device location and filling the location form…');
+    navigator.geolocation.getCurrentPosition((position) => {
+      if (requestId !== locationResolveRef.current) return;
+      fillLocationFromCoordinates(position.coords.latitude, position.coords.longitude, target, requestId);
+    }, () => {
+      if (requestId === locationResolveRef.current) showError('Location permission was not granted. Enter coordinates or select a point on the map.');
+    }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 300000 });
   }
   async function pickCoordinates(latitude, longitude, target = 'location') {
-    const coords = { latitude: latitude.toFixed(6), longitude: longitude.toFixed(6) };
-    let county = '';
-    try { county = countyForCoordinates(await loadKenyaCounties(), latitude, longitude) || ''; } catch { /* coordinate selection remains available if county data is offline */ }
-    if (target === 'farm') {
-      setFarmForm((value) => ({ ...value, ...coords, county: county || value.county, name: value.name || (county ? `Farm · ${county}` : '') }));
-    } else {
-      setLocationForm((value) => ({ ...value, ...coords, county: county || value.county, name: value.name || (county ? `${county} County` : '') }));
-      setReportForm((value) => ({ ...value, ...coords, county: county || value.county, location_name: value.location_name || (county ? `${county} County` : '') }));
-    }
+    const requestId = ++locationResolveRef.current;
+    await fillLocationFromCoordinates(latitude, longitude, target, requestId);
   }
   async function searchLocations(event) {
     event.preventDefault(); if (searchText.trim().length < 3) return;
@@ -767,11 +821,12 @@ export default function App() {
     </div>;
   } else if (page === 'Locations') content = <>
     <SectionHeading eyebrow="LOCATION SUBSCRIPTIONS" title="Monitor places that matter" detail="Saved locations are private to your account and can be refreshed independently." />
-    <div className="two-col locations-layout"><section className="panel"><h3>Add a monitoring location</h3><p className="muted">Select a point on the map, use GPS after granting permission, or enter coordinates. Text search is available only when a geocoder has been configured by the operator.</p>
+    <div className="two-col locations-layout"><section className="panel"><h3>Add a monitoring location</h3><p className="muted">Tap Detect and fill from GPS or select a point on the map. FLOOD GATE fills the coordinates, Kenya county and available town or sub-county details for you. Your browser asks permission when you tap Detect.</p>
       <form className="search-row" onSubmit={searchLocations}><input value={searchText} onChange={(event) => setSearchText(event.target.value)} placeholder="Search a town or locality" minLength="3" /><button className="secondary" disabled={busy}>Search</button></form>
       {searchResults.map((result, index) => <button className="search-result" key={`${result.latitude}-${index}`} onClick={() => setLocationForm((old) => ({ ...old, name: result.locality || result.display_name.split(',')[0], county: result.county || '', sub_county: result.sub_county || '', locality: result.locality || '', country_code: result.country_code || 'KE', latitude: result.latitude, longitude: result.longitude }))}><MapPin size={16} /><span>{result.display_name}<small>{result.latitude.toFixed(5)}, {result.longitude.toFixed(5)} · {result.attribution}</small></span></button>)}
       <div className="map-picker"><MapView locations={locations} selected={selectedId} onSelect={setSelectedId} onPick={(lat, lon) => pickCoordinates(lat, lon)} center={locationForm.latitude ? [Number(locationForm.latitude), Number(locationForm.longitude)] : undefined} alerts={alerts} /><span className="map-hint">Click the map to set coordinates · county boundaries and satellite imagery available</span></div>
       <div className="button-row"><button className="secondary" type="button" onClick={() => useGps('location')}><LocateFixed size={15} /> Detect and fill from GPS</button><span className="muted">Browser permission is requested when you tap this button.</span></div>
+      <p className="muted location-provider-note">FLOOD GATE sends the selected coordinates to its location provider to fill available locality details. Lookup requests are cached and rate-limited.</p>
       <form className="form-grid" onSubmit={saveLocation}>
         <Field label="Location name" value={locationForm.name} onChange={(value) => setLocationForm({ ...locationForm, name: value })} required />
         <Field label="Country code" value={locationForm.country_code} onChange={(value) => setLocationForm({ ...locationForm, country_code: value.toUpperCase() })} required />

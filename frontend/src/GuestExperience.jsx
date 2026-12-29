@@ -4,7 +4,9 @@ import { Activity, ArrowRight, Bell, BookOpen, CloudRain, Compass, Droplets, Gau
 import KenyaCountyLayer, { KenyaCountySelect } from './KenyaCountyLayer.jsx';
 import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
 
-const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+// Same-origin by default; Vite proxies /api in development and deployments can
+// set VITE_API_BASE_URL when the API lives on a separate host.
+const API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const MODULES = [
   ['overview', 'Situation overview', Activity], ['map', 'Live map', Globe2],
   ['alerts', 'Public alerts', Bell], ['weather', 'Weather', CloudRain],
@@ -153,18 +155,41 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
 
   useEffect(() => {
     let alive = true;
-    fetch(`${API}/api/v1/public/access`).then(read).then(async (data) => {
-      if (!alive) return;
-      setPolicy(data);
-      if (!data.enabled) return;
+    let retryTimer;
+    async function loadPublicAccess() {
       try {
-        await ensureGuestSession();
+        const data = await fetch(`${API}/api/v1/public/access`).then(read);
         if (!alive) return;
+        setPolicyError('');
+        setPolicy(data);
+        if (!data.enabled) return;
+        try {
+          await ensureGuestSession();
+          if (!alive) return;
+        } catch (error) {
+          if (alive) setMessage(error.message);
+        }
       } catch (error) {
-        if (alive) setMessage(error.message);
+        if (!alive) return;
+        const connectionMessage = error.message === 'Failed to fetch'
+          ? 'FLOOD GATE cannot reach its service right now. Reconnecting automatically…'
+          : error.message;
+        setPolicyError(connectionMessage);
+        setPolicy({ enabled: false, public_modules: [] });
+        retryTimer = window.setTimeout(loadPublicAccess, 10000);
       }
-    }).catch((error) => { if (alive) { setPolicyError(error.message); setPolicy({ enabled: false, public_modules: [] }); } });
-    return () => { alive = false; };
+    }
+    const retryWhenOnline = () => {
+      if (retryTimer) window.clearTimeout(retryTimer);
+      loadPublicAccess();
+    };
+    loadPublicAccess();
+    window.addEventListener('online', retryWhenOnline);
+    return () => {
+      alive = false;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      window.removeEventListener('online', retryWhenOnline);
+    };
   }, []);
 
   useEffect(() => {
@@ -217,13 +242,30 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
     return () => window.clearInterval(timer);
   }, [guestExpiresAt, screen]);
 
-  async function startExplore() {
+  async function enterExplore(nextSection = 'overview', { locate = false } = {}) {
     if (!policy?.enabled) return;
-    requestLocation();
+    const policySection = nextSection === 'overview' ? 'dashboard' : nextSection;
+    if (!policy.public_modules?.includes(policySection)) {
+      setMessage(nextSection === 'map'
+        ? 'The public map is currently disabled by the platform administrator.'
+        : 'Public access to the situation overview is currently disabled.');
+      return;
+    }
+    setSection(nextSection);
+    if (locate) requestLocation();
     try {
       await ensureGuestSession();
       setScreen('explore');
     } catch (error) { setMessage(error.message); }
+  }
+
+  function browseCounty(name, center) {
+    locationRequest.current += 1;
+    setCounty(name);
+    setLocationKind('selection');
+    setPlace(`${name} County`);
+    setCoords([Number(center[0].toFixed(4)), Number(center[1].toFixed(4))]);
+    enterExplore('map');
   }
 
   async function search(event) {
@@ -295,9 +337,9 @@ export default function GuestExperience({ onRequestAuth, theme, setTheme }) {
   }
 
   if (screen === 'landing') return <main className="explore-landing">
-    <header className="explore-topbar"><a href="#home" className="explore-brand"><img src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>ENVIRONMENTAL INTELLIGENCE</small></span></a><nav aria-label="Public portal"><a href="#public-access">Public access</a><a href="#field-network">Field network</a><a href="#principles">Data principles</a><button className="theme-button" aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setTheme((value) => value === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button><button className="enterprise-button" onClick={() => auth('Dashboard', 'Sign in to your FLOOD GATE account.')}>Sign in</button></nav></header>
-    <section className="explore-hero" id="home"><div className="explore-hero-copy"><p className="eyebrow"><i /> PUBLIC ENVIRONMENTAL INTELLIGENCE · KENYA</p><h1>Understand the conditions.<br /><em>Make safer decisions.</em></h1><p className="explore-lede">Explore published flood warnings, source-attributed weather and preparedness information for Kenya. Browse first; create an account only when you need personal tools.</p><div className="explore-actions"><button className="enterprise-primary" disabled={policy === null || !policy.enabled} onClick={startExplore}>{policy === null ? 'Preparing public access…' : policy.enabled ? 'Explore near my location' : 'Public access is paused'} <ArrowRight size={17} /></button><button className="enterprise-quiet" onClick={() => auth('Dashboard', 'Create an account for saved locations and personal alerts.', 'register')}>Create an account</button></div><p className="access-note">{message || (policy?.enabled ? 'No account required. FLOOD GATE asks to use your location when you choose Explore.' : policyError || 'Public access is currently disabled by the platform administrator.')}</p></div>
-      <div className="explore-hero-visual"><img src="/images/field-station-flood.webp" alt="Solar-powered water monitoring equipment beside a swollen river" /><div className="hero-image-credit">Field reference image · not a live FLOOD GATE station</div><div className="explore-hero-brief"><div className="brief-top"><span>PUBLIC SITUATION BRIEF</span><span className="brief-live"><i /> PUBLISHED FEED</span></div><div className="brief-number">{alertState === 'ready' ? String(alerts.length).padStart(2, '0') : '—'}</div><p>active approved warnings</p><div className="brief-divider" /><div className="brief-row"><ShieldAlert size={17} /><span>Warnings require authorized review.</span></div><div className="brief-row"><CloudRain size={17} /><span>Weather values identify their provider.</span></div><div className="brief-row"><LockKeyhole size={17} /><span>Private records stay protected.</span></div></div></div>
+    <header className="explore-topbar"><a href="#home" className="explore-brand"><img src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>ENVIRONMENTAL INTELLIGENCE</small></span></a><nav aria-label="Public portal"><a href="#public-access">Public access</a><a href="#field-network">Field network</a><a href="#principles">Data principles</a><button className="enterprise-text" onClick={() => enterExplore('map')}>Map & counties</button><button className="theme-button" aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setTheme((value) => value === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button><button className="enterprise-button" onClick={() => auth('Dashboard', 'Sign in to your FLOOD GATE account.')}>Sign in</button></nav></header>
+    <section className="explore-hero" id="home"><div className="explore-hero-copy"><p className="eyebrow"><i /> PUBLIC ENVIRONMENTAL INTELLIGENCE · KENYA</p><h1>Understand the conditions.<br /><em>Make safer decisions.</em></h1><p className="explore-lede">Explore published flood warnings, source-attributed weather and preparedness information for Kenya. Browse first; create an account only when you need personal tools.</p><div className="explore-actions"><button className="enterprise-primary" disabled={policy === null || !policy.enabled} onClick={() => enterExplore('overview', { locate: true })}>{policy === null ? 'Preparing public access…' : policyError ? 'Public service unavailable' : policy.enabled ? 'Explore near my location' : 'Public access is paused'} <ArrowRight size={17} /></button><button className="enterprise-quiet" onClick={() => enterExplore('map')}>Explore the map</button><button className="enterprise-quiet" onClick={() => auth('Dashboard', 'Create an account for saved locations and personal alerts.', 'register')}>Create an account</button></div><p className="access-note" role="status">{locationMessage || message || (policy?.enabled ? 'No account required. FLOOD GATE asks to use your location when you choose Explore.' : policyError || 'Public access is currently disabled by the platform administrator.')}</p><div className="landing-county-picker"><span className="section-kicker">OR EXPLORE A COUNTY</span><KenyaCountySelect value={locationKind === 'default' ? '' : county} onChange={browseCounty} /></div></div>
+      <div className="explore-hero-visual"><img src="/images/rainfall-catchment.webp" alt="Storm clouds over a river catchment" /><div className="hero-image-credit">Catchment reference image · not a live FLOOD GATE station · Getty Images</div><div className="explore-hero-brief"><div className="brief-top"><span>PUBLIC SITUATION BRIEF</span><span className="brief-live"><i /> PUBLISHED FEED</span></div><div className="brief-number">{alertState === 'ready' ? String(alerts.length).padStart(2, '0') : '—'}</div><p>active approved warnings</p><div className="brief-divider" /><div className="brief-row"><ShieldAlert size={17} /><span>Warnings require authorized review.</span></div><div className="brief-row"><CloudRain size={17} /><span>Weather values identify their provider.</span></div><div className="brief-row"><LockKeyhole size={17} /><span>Private records stay protected.</span></div></div></div>
     </section>
     <section className="explore-capabilities" id="public-access"><div className="section-kicker">OPEN PUBLIC ACCESS</div><h2>Explore the information that is safe to share.</h2><div className="capability-grid">{[
       [Globe2, 'Public map', 'Explore Kenya on a real interactive map and inspect weather at a location you choose.'],

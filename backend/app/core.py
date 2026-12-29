@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     app_name: str = "FLOOD GATE"
     app_env: str = "development"
     database_url: str = "sqlite:///./flood_gate_dev.db"
-    cors_origins: str = "http://localhost:5173"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     jwt_secret: SecretStr = SecretStr("local-development-secret-change-before-production")
     integration_encryption_key: SecretStr | None = None
     access_token_minutes: int = 60
@@ -41,11 +41,6 @@ class Settings(BaseSettings):
     geocoder_base_url: str = "https://nominatim.openstreetmap.org"
     geocoder_user_agent: str | None = None
     max_research_dataset_bytes: int = 20 * 1024 * 1024
-    sms_provider: str = "none"
-    sms_api_base_url: str = "https://api.africastalking.com/version1/messaging"
-    sms_username: str | None = None
-    sms_api_key: SecretStr | None = None
-    sms_sender_id: str | None = None
     whatsapp_provider: str = "none"
     whatsapp_phone_number_id: str | None = None
     whatsapp_access_token: SecretStr | None = None
@@ -83,18 +78,14 @@ class Settings(BaseSettings):
                 raise RuntimeError("SMTP_HOST and SMTP_FROM are required when email verification is enabled.")
             if not self.redis_url:
                 raise RuntimeError("REDIS_URL is required in production for shared rate limits and background jobs.")
-            if self.geocoder_provider.lower() == "nominatim" and not self.geocoder_user_agent:
-                raise RuntimeError("GEOCODER_USER_AGENT must identify the application and provide a contact when Nominatim is enabled.")
+            if self.geocoder_provider.lower() == "nominatim":
+                geocoder_agent = (self.geocoder_user_agent or "").lower()
+                if "flood" not in geocoder_agent or not ("@" in geocoder_agent or "https://" in geocoder_agent):
+                    raise RuntimeError("GEOCODER_USER_AGENT must identify FLOOD GATE and include an operator email or HTTPS contact URL in production.")
             if "contact" in self.open_meteo_user_agent.lower() or "research platform" in self.open_meteo_user_agent.lower():
                 raise RuntimeError("OPEN_METEO_USER_AGENT must identify the deployed application and an operator contact.")
             if not self.flood_api_url.lower().startswith("https://"):
                 raise RuntimeError("FLOOD_API_URL must use HTTPS in production.")
-            if self.sms_provider.lower() not in {"none", "africastalking"}:
-                raise RuntimeError("SMS_PROVIDER must be 'none' or 'africastalking'.")
-            if self.sms_provider.lower() == "africastalking" and not (self.sms_username and self.sms_api_key):
-                raise RuntimeError("SMS_USERNAME and SMS_API_KEY are required for Africa's Talking SMS.")
-            if self.sms_provider.lower() == "africastalking" and not self.sms_api_base_url.lower().startswith("https://"):
-                raise RuntimeError("SMS_API_BASE_URL must use HTTPS in production.")
             if self.whatsapp_provider.lower() not in {"none", "meta_cloud"}:
                 raise RuntimeError("WHATSAPP_PROVIDER must be 'none' or 'meta_cloud'.")
             if self.whatsapp_provider.lower() == "meta_cloud" and not (

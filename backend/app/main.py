@@ -45,7 +45,7 @@ from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, A
                         ProviderState, RefreshSession, User, WeatherForecast,
                         WeatherSnapshot, utcnow)
 from app.providers.open_meteo import ATTRIBUTION, PROVIDER_NAME, ProviderUnavailable, fetch_forecast
-from app.providers.geocoding import search_locations
+from app.providers.geocoding import reverse_location, search_locations
 from app.providers.glofas import (ATTRIBUTION as RIVER_ATTRIBUTION,
                                   PROVIDER_NAME as RIVER_PROVIDER_NAME,
                                   RiverProviderUnavailable, fetch_river_discharge)
@@ -501,6 +501,16 @@ async def search_location_names(request: Request, q: str = Query(min_length=3, m
         await enforce_rate_limit(request, "location-search", limit=10, window_seconds=60)
     results = await search_locations(q.strip(), limit)
     return {"results": results, "provider": settings.geocoder_provider, "query_mode": "user_submitted_search"}
+
+
+@app.get("/api/v1/locations/reverse")
+async def reverse_location_details(request: Request,
+                                   latitude: float = Query(ge=-90, le=90),
+                                   longitude: float = Query(ge=-180, le=180),
+                                   user: User = Depends(get_current_user)):
+    await enforce_rate_limit(request, f"location-reverse:{user.id}", limit=20, window_seconds=60)
+    details = await reverse_location(latitude, longitude)
+    return {**details, "provider": settings.geocoder_provider}
 
 
 def _notification_preferences(user: User, db: Session) -> NotificationPreferences:
@@ -1148,11 +1158,18 @@ async def list_predictions(location_id: int, user: User = Depends(get_current_us
 
 
 @app.get("/api/v1/alerts/public")
-async def public_alerts(request: Request, db: Session = Depends(get_db)):
+async def public_alerts(request: Request,
+                        credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+                        db: Session = Depends(get_db)):
     policy = _guest_policy(db)
-    _public_module(policy, "alerts")
+    # Public visitors need a short-lived Explore token. Signed-in users can read
+    # the same already-public alert fields with their normal bearer session.
+    if credentials:
+        await get_authenticated_user(credentials, db)
+    else:
+        _public_module(policy, "alerts")
+        _require_guest_session(request)
     await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
-    _require_guest_session(request)
     now = utcnow()
     rows = db.scalars(select(Alert).where(Alert.state == "active").order_by(Alert.created_at.desc()).limit(200)).all()
     active = []
@@ -1594,12 +1611,11 @@ async def discover_ai_provider_models(payload: AiProviderConnectionRequest, requ
 async def save_ai_provider(payload: AiProviderConnectionRequest, request: Request,
                            actor: User = Depends(require_roles("SUPER_ADMIN")),
                            db: Session = Depends(get_db)):
-    if not payload.model_id:
-        raise HTTPException(status_code=422, detail="Choose a model returned by your provider before saving.")
     await enforce_rate_limit(request, f"ai-provider-save:{actor.id}", limit=5, window_seconds=60)
     provider_name, endpoint_url = _ai_provider_endpoint(payload)
     models = await _fetch_ai_provider_models(endpoint_url, payload.api_key)
-    if payload.model_id not in models:
+    model_id = (payload.model_id or "").strip() or models[0]
+    if model_id not in models:
         raise HTTPException(status_code=422, detail="The selected model was not returned by this provider key. Load models again and choose an available model.")
     ensure_catalog(db)
     model_keys = ("crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai")
@@ -1614,7 +1630,7 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
         record.auth_field = "Authorization"
         record.secret_ciphertext = encrypt_secret(payload.api_key)
         record.extra_config = {"provider_mode": "openai_compatible", "provider_name": provider_name,
-                              "model_id": payload.model_id}
+                              "model_id": model_id}
         record.enabled = True
         # Connecting a provider is not clinical/agricultural validation. Farmer output stays gated.
         record.validated_for_farmers = False
@@ -1627,16 +1643,16 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
         record.updated_at = now
         db.add(ApiIntegrationLog(integration_key=record.key, event="ai_provider.quick_setup",
                                  outcome="success", detail={"provider": provider_name,
-                                 "model_id": payload.model_id, "credentials_changed": True,
+                                 "model_id": model_id, "credentials_changed": True,
                                  "enabled": True, "validated_for_farmers": False}))
         configured.append({"key": key, "name": record.display_name,
                            "status": "awaiting_model_validation"})
     _audit(db, actor.id, "api_integration.ai_provider_configured", "api_provider", payload.provider,
-           {"provider": provider_name, "model_id": payload.model_id,
+           {"provider": provider_name, "model_id": model_id,
             "modules_configured": list(model_keys), "credential_changed": True,
             "validated_for_farmers": False})
     db.commit()
-    return {"provider": provider_name, "model_id": payload.model_id,
+    return {"provider": provider_name, "model_id": model_id,
             "modules_configured": configured,
             "message": "Provider credentials were encrypted and saved across the three AI modules. Farmer-facing outputs remain blocked until each model passes review."}
 
@@ -1967,14 +1983,18 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
                                  db: Session = Depends(get_db)):
     record = _api_record(db, integration_key)
     item = CATALOG_BY_KEY.get(integration_key, {})
-    if item.get("integration_kind") == "pending_delivery" and payload.enabled:
-        raise HTTPException(status_code=409, detail="Olympus credentials can be saved and its documented contacts endpoint tested, but SMS delivery stays disabled until the official send-message endpoint, fields and response contract are supplied.")
     if item.get("integration_kind") == "pending_adapter" and payload.enabled:
         raise HTTPException(status_code=409, detail="This provider's adapter cannot be enabled until its official API documentation and sample request are added.")
     if item.get("integration_kind") == "reference_only" and payload.enabled:
         raise HTTPException(status_code=409, detail="This catalogue entry is an information source, not a public API integration. Register a specific licensed endpoint as a custom API.")
     if payload.enabled and integration_key not in SUPPORTED_ADAPTERS:
         raise HTTPException(status_code=409, detail="This provider is registered in the catalogue, but FLOOD GATE does not yet have an active module adapter for it.")
+    if integration_key == "olympus_sms" and payload.enabled:
+        group_id = str(payload.extra_config.get("group_id", "")).strip()
+        if not group_id or len(group_id) > 128:
+            raise HTTPException(status_code=422, detail="Enter the Olympus Contact Groups UID before enabling the documented Contacts API.")
+        if payload.auth_type != "bearer":
+            raise HTTPException(status_code=422, detail="Olympus API uses a bearer token.")
     if payload.auth_type not in AUTH_TYPES:
         raise HTTPException(status_code=422, detail="Unsupported authentication method.")
     secret_keys = {"secret", "token", "password", "api_key", "apikey", "access_token", "client_secret"}

@@ -45,7 +45,7 @@ def _normalise_results(payload: Any) -> list[dict[str, Any]]:
     return results
 
 
-async def _cache_get(key: str) -> list[dict[str, Any]] | None:
+async def _cache_get(key: str) -> Any | None:
     if not settings.redis_url:
         return None
     global _redis
@@ -61,7 +61,7 @@ async def _cache_get(key: str) -> list[dict[str, Any]] | None:
         return None
 
 
-async def _cache_set(key: str, value: list[dict[str, Any]]) -> None:
+async def _cache_set(key: str, value: Any) -> None:
     if not settings.redis_url:
         return
     try:
@@ -124,3 +124,73 @@ async def search_locations(query: str, limit: int = 5) -> list[dict[str, Any]]:
 
     await _cache_set(cache_key, results)
     return results
+
+
+async def reverse_location(latitude: float, longitude: float) -> dict[str, Any]:
+    """Resolve a selected GPS/map point into human-readable OSM address fields."""
+    provider = settings.geocoder_provider.lower()
+    user_agent = settings.geocoder_user_agent
+    # Local development works without extra setup. Production still requires an
+    # operator supplied, identifying User-Agent and the explicit provider setting.
+    if provider == "none" and settings.app_env.lower() != "production":
+        provider = "nominatim"
+        user_agent = user_agent or "FLOOD-GATE/1.0 (development reverse geocoding)"
+    if provider != "nominatim":
+        raise HTTPException(status_code=503, detail="Reverse location lookup is not configured.")
+    if not user_agent:
+        raise HTTPException(status_code=503, detail="Location provider is missing its application contact configuration.")
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise HTTPException(status_code=422, detail="Location coordinates are outside valid bounds.")
+
+    rounded_latitude = round(latitude, 5)
+    rounded_longitude = round(longitude, 5)
+    cache_key = "geocoder:reverse:" + hashlib.sha256(
+        f"{rounded_latitude:.5f},{rounded_longitude:.5f}".encode()
+    ).hexdigest()
+    cached = await _cache_get(cache_key)
+    if isinstance(cached, dict):
+        return cached
+
+    await _throttle_global()
+    base_url = settings.geocoder_base_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0), headers={"User-Agent": user_agent}) as client:
+            response = await client.get(f"{base_url}/reverse", params={
+                "lat": latitude,
+                "lon": longitude,
+                "format": "jsonv2",
+                "addressdetails": 1,
+                "zoom": 14,
+            })
+            response.raise_for_status()
+            payload = response.json()
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 404:
+            payload = {}
+        else:
+            raise HTTPException(status_code=502, detail="Location provider could not resolve this point.")
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(status_code=502, detail="Location provider is unavailable or returned invalid data.")
+
+    address = payload.get("address") if isinstance(payload, dict) else {}
+    if not isinstance(address, dict):
+        address = {}
+    county = address.get("county") or address.get("state_district") or address.get("state") or ""
+    locality = (address.get("city") or address.get("town") or address.get("village")
+                or address.get("suburb") or address.get("hamlet") or "")
+    sub_county = (address.get("city_district") or address.get("borough")
+                  or address.get("municipality") or "")
+    if str(sub_county).casefold() == str(county).casefold():
+        sub_county = ""
+    result = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "country_code": str(address.get("country_code", ""))[:2].upper(),
+        "county": str(county)[:160],
+        "sub_county": str(sub_county)[:160],
+        "locality": str(locality)[:160],
+        "display_name": str(payload.get("display_name", ""))[:500] if isinstance(payload, dict) else "",
+        "attribution": ATTRIBUTION,
+    }
+    await _cache_set(cache_key, result)
+    return result

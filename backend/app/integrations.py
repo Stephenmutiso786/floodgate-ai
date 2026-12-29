@@ -8,7 +8,7 @@ import socket
 import time
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -51,10 +51,10 @@ CATALOG: tuple[dict[str, Any], ...] = (
      "test_url": None, "auth_type": "bearer", "secret_label": "OAuth access token", "default_enabled": False,
      "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
     {"key": "olympus_sms", "name": "Olympus SMS", "category": "SMS notifications",
-     "description": "Bearer credentials and the documented Contacts endpoint can be configured and checked here. The supplied documentation does not include the outbound SMS request, so alert and phone-verification delivery stays disabled until that contract is supplied.",
+     "description": "Enables the documented Olympus Contacts API with a read-only group check. SMS sending and phone verification stay off until the provider's send-message request and response contract are configured.",
      "docs_url": "https://sms.ots.co.ke/api/v3/contacts", "endpoint_url": "https://sms.ots.co.ke/api/v3/contacts",
-     "test_url": "https://sms.ots.co.ke/api/v3/contacts", "auth_type": "bearer", "secret_label": "Olympus API token", "default_enabled": False,
-     "modules": ["Provider connection check", "Phone book contacts"], "integration_kind": "pending_delivery"},
+     "test_url": None, "auth_type": "bearer", "secret_label": "Olympus API token", "default_enabled": False,
+     "modules": ["Read-only Contacts API check"], "integration_kind": "olympus_contacts"},
     {"key": "whatsapp_cloud", "name": "WhatsApp Cloud API", "category": "WhatsApp notifications",
      "description": "Meta WhatsApp Business Cloud API. Requires business approval and approved templates for production messaging.",
      "docs_url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/overview", "endpoint_url": "https://graph.facebook.com/v27.0/",
@@ -113,7 +113,7 @@ AI_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
 }
 
 SUPPORTED_ADAPTERS = {"open_meteo", "open_meteo_flood",
-                      "whatsapp_cloud", "crop_disease_ai", "livestock_triage_ai",
+                      "whatsapp_cloud", "olympus_sms", "crop_disease_ai", "livestock_triage_ai",
                       "farm_prediction_ai"}
 
 
@@ -200,6 +200,8 @@ def integration_public(record: ApiIntegration) -> dict[str, Any]:
         "updated_at": record.updated_at,
         "secret_label": item.get("secret_label", "API secret"),
         "test_supported": bool(item.get("test_url") or
+                               (item.get("integration_kind") == "olympus_contacts" and
+                                str(record.extra_config.get("group_id", "")).strip()) or
                                (item.get("integration_kind") == "model" and
                                 record.extra_config.get("provider_mode") == "openai_compatible") or
                                (record.key not in CATALOG_BY_KEY and record.endpoint_url)),
@@ -288,6 +290,37 @@ def request_auth(record: ApiIntegration, secret: str | None, url: str) -> tuple[
 
 
 async def test_connection(record: ApiIntegration, catalog_item: dict[str, Any]) -> tuple[int, int]:
+    if catalog_item.get("integration_kind") == "olympus_contacts":
+        group_id = str(record.extra_config.get("group_id", "")).strip()
+        if not group_id:
+            raise HTTPException(status_code=422, detail="Enter the Olympus Contact Groups UID before testing the Contacts API.")
+        if not record.secret_ciphertext:
+            raise HTTPException(status_code=409, detail="Save the Olympus API token before testing the Contacts API.")
+        if not record.endpoint_url:
+            raise HTTPException(status_code=409, detail="Configure the Olympus Contacts API base URL before testing.")
+        base_url = validate_endpoint_url(record.endpoint_url)
+        parts = urlsplit(base_url)
+        path = parts.path.rstrip("/")
+        if not path.endswith("/contacts"):
+            raise HTTPException(status_code=422, detail="Olympus Contacts API base URL must end in /api/v3/contacts.")
+        url = urlunsplit((parts.scheme, parts.netloc,
+                          f"{path}/{quote(group_id, safe='')}/all", "", ""))
+        secret = decrypt_secret(record.secret_ciphertext)
+        url, headers, _, auth = request_auth(record, secret, url)
+        headers["Content-Type"] = "application/json"
+        started = time.perf_counter()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=False) as client:
+            response = await client.post(url, headers=headers, auth=auth)
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        if not response.is_success:
+            raise HTTPException(status_code=502, detail=f"Olympus Contacts API returned HTTP {response.status_code}.")
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise HTTPException(status_code=502, detail="Olympus Contacts API returned an invalid JSON response.") from error
+        if not isinstance(payload, dict) or str(payload.get("status", "")).casefold() != "success":
+            raise HTTPException(status_code=502, detail="Olympus did not confirm the read-only Contacts API request.")
+        return response.status_code, duration_ms
     if (catalog_item.get("integration_kind") == "model" and
             record.extra_config.get("provider_mode") == "openai_compatible"):
         if not record.endpoint_url:
