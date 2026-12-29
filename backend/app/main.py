@@ -80,9 +80,38 @@ PUBLIC_ACCESS_MODULES = ("dashboard", "map", "alerts", "weather", "predictions",
 DEFAULT_PUBLIC_MODULES = list(PUBLIC_ACCESS_MODULES)
 
 
+def _validate_stored_encryption_key() -> None:
+    """Fail startup when a production deploy cannot read existing encrypted records."""
+    if settings.app_env.lower() != "production":
+        return
+
+    with Session(engine) as db:
+        ciphertext = db.scalar(
+            select(ApiIntegration.secret_ciphertext)
+            .where(ApiIntegration.secret_ciphertext.is_not(None))
+            .limit(1)
+        )
+        if not ciphertext:
+            ciphertext = db.scalar(
+                select(IdentityVerification.national_id_ciphertext)
+                .where(IdentityVerification.national_id_ciphertext != "")
+                .limit(1)
+            )
+
+    if ciphertext:
+        try:
+            decrypt_secret(ciphertext)
+        except HTTPException as error:
+            raise RuntimeError(
+                "The database contains encrypted records that this deployment cannot read. "
+                "Restore the original INTEGRATION_ENCRYPTION_KEY before serving traffic."
+            ) from error
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.validate_runtime()
+    _validate_stored_encryption_key()
     yield
 
 

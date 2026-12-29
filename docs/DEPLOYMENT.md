@@ -25,7 +25,20 @@ Create these services in one Railway project/environment:
 
 The web image needs `VITE_API_BASE_URL` at build time. Set the public HTTPS API origin in the web service variables; the frontend Dockerfile declares it as a build argument. Set `CORS_ORIGINS` to the exact HTTPS web origin and `FRONTEND_BASE_URL` to that same public URL. Do not use a wildcard for credentialed browser requests.
 
-Set these production values through Railway's service variables and shared/reference variables:
+### Keep saved API keys across deployments
+
+API credentials are rows in PostgreSQL, encrypted with `INTEGRATION_ENCRYPTION_KEY`. The API container filesystem is disposable and must never be the production database. The backend image now defaults to `APP_ENV=production` and validates production settings before running migrations, so a missing `DATABASE_URL` or a SQLite URL stops startup instead of silently creating a fresh in-container database.
+
+For every deployment, keep all of these values stable:
+
+- Keep the same PostgreSQL service and its attached persistent volume. Do not replace the database service or detach/swap its volume when deploying the API.
+- Set the API `DATABASE_URL` to a Railway reference to that PostgreSQL service's connection URL. Use Railway's reference-variable picker so the service name and variable are correct. Point the worker to the same database.
+- Store one `INTEGRATION_ENCRYPTION_KEY` as a Railway shared variable and reference that exact value from the API and worker. Never generate a new key as part of a release or set a different key on a replacement API service.
+- Keep regular database backups and a protected backup of `INTEGRATION_ENCRYPTION_KEY` together. A database backup without its encryption key cannot restore saved API credentials or identity records.
+
+The API checks an existing encrypted record at startup. If the configured key changed, it refuses to serve traffic and tells the operator to restore the original key; it does not erase those rows. If the API starts but API Management is empty after a deployment, verify that the API still references the original PostgreSQL service and its volume. Reconnect to the old database or restore its backup. If records exist but fail decryption, restore the original encryption key. Re-entering credentials is only necessary if both the original ciphertext and its matching encryption key are unavailable.
+
+Set these production values through Railway's service variables and shared/reference variables. Railway variables are scoped to services unless shared or referenced, so explicitly use the same database and encryption-key references for the API and worker:
 
 - API: `APP_ENV=production`, `DATABASE_URL`, a long random `JWT_SECRET`, a separate random `INTEGRATION_ENCRYPTION_KEY` (at least 32 characters), `CORS_ORIGINS`, `FRONTEND_BASE_URL`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=none`, `REDIS_URL`, and `CELERY_BROKER_URL`.
 - Worker: the same `DATABASE_URL`, `INTEGRATION_ENCRYPTION_KEY`, `REDIS_URL` and `CELERY_BROKER_URL`. Add SMTP, SMS, WhatsApp and forecast settings needed by its tasks.
