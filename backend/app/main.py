@@ -1557,21 +1557,22 @@ def _ai_provider_endpoint(payload: AiProviderConnectionRequest) -> tuple[str, st
         provider_name = preset["name"]
         endpoint_url = payload.endpoint_url or preset["endpoint_url"]
     else:
-        raise HTTPException(status_code=422, detail="Choose OpenAI, OpenRouter, Groq, DeepSeek or a custom OpenAI-compatible provider.")
+        raise HTTPException(status_code=422, detail="Choose Google Gemini, OpenAI, OpenRouter, Groq, DeepSeek or a custom OpenAI-compatible provider.")
     if not endpoint_url:
         raise HTTPException(status_code=422, detail="An HTTPS model API endpoint is required.")
     validate_endpoint_url(endpoint_url)
     return provider_name[:100], endpoint_url.rstrip("/")
 
 
-async def _fetch_ai_provider_models(endpoint_url: str, api_key: str) -> list[str]:
+async def _fetch_ai_provider_models(endpoint_url: str, api_key: str, provider: str) -> list[str]:
+    headers = {"Accept": "application/json", "User-Agent": "FLOOD-GATE/1.0"}
+    if provider == "gemini":
+        headers["x-goog-api-key"] = api_key
+    else:
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=False) as client:
-            response = await client.get(f"{endpoint_url}/models", headers={
-                "Authorization": f"Bearer {api_key}",
-                "Accept": "application/json",
-                "User-Agent": "FLOOD-GATE/1.0",
-            })
+            response = await client.get(f"{endpoint_url}/models", headers=headers)
     except httpx.TimeoutException as error:
         raise HTTPException(status_code=504, detail="The AI provider model-list request timed out.") from error
     except httpx.HTTPError as error:
@@ -1584,9 +1585,22 @@ async def _fetch_ai_provider_models(endpoint_url: str, api_key: str) -> list[str
         raise HTTPException(status_code=502, detail=f"The AI provider model-list endpoint returned HTTP {response.status_code}.")
     try:
         body = response.json()
-        models = sorted({str(item.get("id", "")).strip()[:200]
-                         for item in body.get("data", [])
-                         if isinstance(item, dict) and str(item.get("id", "")).strip()})
+        if provider == "gemini":
+            candidates = []
+            for item in body.get("models", []):
+                if not isinstance(item, dict) or "generateContent" not in item.get("supportedGenerationMethods", []):
+                    continue
+                model_id = str(item.get("baseModelId") or item.get("name", "").removeprefix("models/")).strip()
+                if model_id:
+                    candidates.append(model_id[:200])
+            rank = lambda model: (0 if model == "gemini-4-hydrogen" else
+                                  1 if model == "gemini-3.8-flash" else
+                                  2 if "flash" in model.casefold() else 3, model)
+            models = sorted(set(candidates), key=rank)
+        else:
+            models = sorted({str(item.get("id", "")).strip()[:200]
+                             for item in body.get("data", [])
+                             if isinstance(item, dict) and str(item.get("id", "")).strip()})
     except (ValueError, TypeError, AttributeError) as error:
         raise HTTPException(status_code=502, detail="The AI provider returned an unsupported model-list response.") from error
     if not models:
@@ -1600,7 +1614,7 @@ async def discover_ai_provider_models(payload: AiProviderConnectionRequest, requ
                                       db: Session = Depends(get_db)):
     await enforce_rate_limit(request, f"ai-model-discovery:{actor.id}", limit=10, window_seconds=60)
     provider_name, endpoint_url = _ai_provider_endpoint(payload)
-    models = await _fetch_ai_provider_models(endpoint_url, payload.api_key)
+    models = await _fetch_ai_provider_models(endpoint_url, payload.api_key, payload.provider)
     _audit(db, actor.id, "api_integration.ai_models_discovered", "api_integration", payload.provider,
            {"provider": provider_name, "model_count": len(models)})
     db.commit()
@@ -1613,7 +1627,7 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
                            db: Session = Depends(get_db)):
     await enforce_rate_limit(request, f"ai-provider-save:{actor.id}", limit=5, window_seconds=60)
     provider_name, endpoint_url = _ai_provider_endpoint(payload)
-    models = await _fetch_ai_provider_models(endpoint_url, payload.api_key)
+    models = await _fetch_ai_provider_models(endpoint_url, payload.api_key, payload.provider)
     model_id = (payload.model_id or "").strip() or models[0]
     if model_id not in models:
         raise HTTPException(status_code=422, detail="The selected model was not returned by this provider key. Load models again and choose an available model.")
@@ -1626,10 +1640,10 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
         if not record:
             raise HTTPException(status_code=500, detail="The built-in AI module catalogue is incomplete.")
         record.endpoint_url = endpoint_url
-        record.auth_type = "bearer"
-        record.auth_field = "Authorization"
+        record.auth_type = "api_key_header" if payload.provider == "gemini" else "bearer"
+        record.auth_field = "x-goog-api-key" if payload.provider == "gemini" else "Authorization"
         record.secret_ciphertext = encrypt_secret(payload.api_key)
-        record.extra_config = {"provider_mode": "openai_compatible", "provider_name": provider_name,
+        record.extra_config = {"provider_mode": "gemini" if payload.provider == "gemini" else "openai_compatible", "provider_name": provider_name,
                               "model_id": model_id}
         record.enabled = True
         # Connecting a provider is not clinical/agricultural validation. Farmer output stays gated.
@@ -2008,13 +2022,18 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
         raise HTTPException(status_code=422, detail="Configure a provider endpoint before enabling this integration.")
     if integration_key in {"crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai"}:
         provider_mode = str(payload.extra_config.get("provider_mode", "flood_gate")).strip().lower()
-        if provider_mode not in {"flood_gate", "openai_compatible"}:
-            raise HTTPException(status_code=422, detail="Choose FLOOD GATE inference contract or OpenAI-compatible chat completions.")
+        if provider_mode not in {"flood_gate", "openai_compatible", "gemini"}:
+            raise HTTPException(status_code=422, detail="Choose FLOOD GATE inference, OpenAI-compatible, or Gemini API mode.")
         if provider_mode == "openai_compatible":
             if payload.auth_type != "bearer":
                 raise HTTPException(status_code=422, detail="OpenAI-compatible providers use a bearer API key.")
             if payload.enabled and len(str(payload.extra_config.get("model_id", "")).strip()) < 2:
                 raise HTTPException(status_code=422, detail="Enter the model ID supplied by your AI provider.")
+        if provider_mode == "gemini":
+            if payload.auth_type != "api_key_header" or str(payload.auth_field or "").casefold() != "x-goog-api-key":
+                raise HTTPException(status_code=422, detail="Gemini uses the x-goog-api-key header.")
+            if payload.enabled and len(str(payload.extra_config.get("model_id", "")).strip()) < 2:
+                raise HTTPException(status_code=422, detail="Choose a Gemini model that supports content generation.")
         model_identity_changed = (
             payload.endpoint_url != record.endpoint_url or
             payload.extra_config.get("provider_mode", "flood_gate") != record.extra_config.get("provider_mode", "flood_gate") or
