@@ -496,3 +496,26 @@ def test_research_dataset_registration_and_training_queue_are_role_protected(api
                                               json={"dataset_id": registered.json()["id"]})
             assert duplicate_job.status_code == 409
     asyncio.run(scenario())
+
+
+def test_approving_a_model_clears_the_awaiting_status(api_app):
+    async def scenario():
+        async with client_for(api_app) as client:
+            created = await register(client)
+            with api_app.state.test_session_factory() as db:
+                ensure_catalog(db)
+                db.get(User, created["user"]["id"]).role = "SUPER_ADMIN"
+                record = db.get(ApiIntegration, "crop_disease_ai")
+                record.enabled = True
+                record.auth_type = "none"
+                record.endpoint_url = "https://example.com/model"
+                record.health_status = "awaiting_model_validation"
+                db.commit()
+            response = await client.put(
+                "/api/v1/admin/api-integrations/crop_disease_ai",
+                headers={"Authorization": f"Bearer {created['access_token']}"},
+                json={"endpoint_url": "https://example.com/model", "auth_type": "none", "enabled": True,
+                      "validated_for_farmers": True, "validation_reference": "Field review 2026-12"})
+            assert response.status_code == 200, response.text
+            assert response.json()["health_status"] == "configured"
+    asyncio.run(scenario())
