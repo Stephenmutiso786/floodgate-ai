@@ -4,6 +4,16 @@
 
 The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/SQLAlchemy backend. Existing farm and community-observation tables were useful. Authentication, role checks, migrations, user-owned monitoring locations, a real provider adapter, background workers, model evaluation, approval-gated alerts, and API tests were absent. The starter risk score was a heuristic and was removed from the operational flow.
 
+## 29 December 2026 account and interface update
+
+- [x] Added a required first-sign-in profile step for new accounts, with an international phone number, national ID number and front/back ID images.
+- [x] Stored national ID values and ID images as Fernet ciphertext; image uploads are validated and re-encoded without EXIF metadata. Profile pictures use a separate private media table and owner-only endpoint.
+- [x] Added administrator-only ID document review, verified/rejected decisions, rejection notes, and audit records for document access and decisions. Submission remains pending until an administrator reviews it.
+- [x] Kept WhatsApp delivery tied to the submitted account phone only after SMS verification and explicit WhatsApp opt-in.
+- [x] Added persistent light/dark theme controls, an enterprise design layer, retractable desktop navigation, and a mobile bottom module bar while retaining the module drawer.
+- [x] Added guest location permission request when Explore starts, with a manual search/map fallback and no server-side persistence of guest coordinates.
+- [x] Cropped and optimized the three user-supplied reference photographs for public field-context displays, with source credits and labels that they are illustrative rather than live station feeds.
+
 ## Implemented in the workspace
 
 - [x] FastAPI settings, PostgreSQL/PostGIS Alembic foundation, health routes, OpenAPI documentation and Docker image.
@@ -29,6 +39,10 @@ The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/
 - [ ] Railway service configuration and live deployment have not been verified. Docker Compose remains the local development configuration.
 - [x] One live read-only provider-adapter request returned a 44-day series for `-1.5, 40.0`; the model grid was near `-1.475, 40.025` and returned 0.00 m³/s throughout the sample. This is a single model-cell response, not evidence that a nearby river has no flow or that coverage is broadly accurate.
 - [ ] Browser acceptance, real PostGIS, Redis/Celery/SMTP, live provider verification, deployment, backup/restore and emergency-performance testing remain outstanding.
+- [x] Account identity/profile, core API, guest access, GloFAS and notification tests: 30 passed after adding the account verification flow.
+- [x] Fresh SQLite Alembic upgrade completed through `0007_account_profile_identity`.
+- [x] Frontend production build completed after adding profile setup, responsive shell, field imagery and theme support.
+- [ ] Full pytest collection remains blocked in this environment because `scikit-learn` is not installed; `tests/test_ml.py` cannot import `sklearn`.
 
 ## Outstanding product and integration work
 

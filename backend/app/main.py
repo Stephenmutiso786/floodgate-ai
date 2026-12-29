@@ -10,6 +10,7 @@ import io
 import json
 import math
 import re
+from PIL import Image, ImageOps, UnidentifiedImageError
 from secrets import randbelow, token_urlsafe
 from typing import Any
 
@@ -30,10 +31,11 @@ from app.integrations import (AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADA
                               integration_public, run_model, test_connection,
                               use_integration, validate_endpoint_url)
 from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
-                        AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction,
+                        AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction, IdentityVerification,
                         GuestAccessPolicy,
                         InAppNotification, ModelTrainingJob, ModelVersion,
                         LivestockAnimal, LivestockCareRecord, LivestockHealthAssessment,
+                        UserProfileImage,
                         ModelEvaluation, MonitoredLocation, NotificationDelivery, Observation,
                         PhoneVerification,
                         RiverDischargeForecast,
@@ -59,13 +61,13 @@ from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
                          ModelReview, NotificationPreferences,
                          NotificationPreferencesUpdate, ObservationCreate, PasswordResetComplete,
                          PhoneVerificationConfirm, PhoneVerificationRequest,
-                         PasswordResetRequest, RefreshResponse, RoleUpdate, GuestAccessSettingsUpdate,
+                         PasswordResetRequest, RefreshResponse, RoleUpdate, IdentityReviewUpdate, GuestAccessSettingsUpdate,
                          ResearchDatasetPublic, TrainingJobCreate, UserCreate, UserPublic, WeatherBundle)
 from app.security import (create_access_token, create_refresh_session,
                           bearer, get_current_user, hash_password, opaque_hash,
                           require_roles, revoke_refresh_session,
                           rotate_refresh_session, verify_password,
-                          DUMMY_PASSWORD_HASH)
+                          DUMMY_PASSWORD_HASH, get_authenticated_user)
 
 ADMIN_ROLES = ("SUPER_ADMIN", "ADMIN")
 ALERT_AUTHOR_ROLES = ("SUPER_ADMIN", "ADMIN", "MONITORING_OFFICER")
@@ -202,7 +204,8 @@ async def register(payload: UserCreate, request: Request, response: Response, db
     password_hash = hash_password(payload.password)
     user = User(email=payload.email.lower(), full_name=payload.full_name.strip(),
                 password_hash=password_hash, role="RESIDENT",
-                is_active=True, is_verified=not settings.require_email_verification)
+                is_active=True, is_verified=not settings.require_email_verification,
+                profile_complete=False)
     db.add(user)
     try:
         db.flush()
@@ -268,8 +271,144 @@ async def logout(request: Request, response: Response, db: Session = Depends(get
 
 
 @app.get("/api/v1/auth/me", response_model=UserPublic)
-async def me(user: User = Depends(get_current_user)):
+async def me(user: User = Depends(get_authenticated_user)):
     return user
+
+
+async def _read_verified_image(upload: UploadFile, label: str, maximum_bytes: int) -> tuple[bytes, str]:
+    data = await upload.read(maximum_bytes + 1)
+    if len(data) > maximum_bytes:
+        raise HTTPException(status_code=413, detail=f"{label} must be {maximum_bytes // (1024 * 1024)} MB or smaller.")
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            image_format = source.format
+            if getattr(source, "n_frames", 1) != 1:
+                raise HTTPException(status_code=415, detail=f"{label} must be a still image.")
+            if source.width * source.height > 32_000_000:
+                raise HTTPException(status_code=413, detail=f"{label} dimensions are too large.")
+            source.verify()
+        format_details = {"JPEG": ("image/jpeg", "JPEG"), "PNG": ("image/png", "PNG"), "WEBP": ("image/webp", "WEBP")}
+        if image_format not in format_details:
+            raise HTTPException(status_code=415, detail=f"{label} must be a valid JPEG, PNG or WebP image.")
+        detected, save_format = format_details[image_format]
+        if upload.content_type not in {detected, "image/jpg" if detected == "image/jpeg" else detected}:
+            raise HTTPException(status_code=415, detail=f"{label} must be a valid JPEG, PNG or WebP image.")
+        with Image.open(io.BytesIO(data)) as source:
+            image = ImageOps.exif_transpose(source)
+            if save_format == "JPEG" and image.mode not in {"RGB", "L"}:
+                image = image.convert("RGB")
+            cleaned = io.BytesIO()
+            if save_format == "JPEG":
+                image.save(cleaned, format=save_format, quality=94, optimize=True)
+            elif save_format == "WEBP":
+                image.save(cleaned, format=save_format, quality=94, method=5)
+            else:
+                image.save(cleaned, format=save_format, optimize=True)
+            clean_data = cleaned.getvalue()
+        if len(clean_data) > maximum_bytes:
+            raise HTTPException(status_code=413, detail=f"Processed {label.lower()} exceeds the permitted size.")
+        return clean_data, detected
+    except HTTPException:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
+        raise HTTPException(status_code=415, detail=f"{label} must be a valid JPEG, PNG or WebP image.") from error
+
+
+@app.post("/api/v1/auth/profile/complete", response_model=UserPublic)
+async def complete_profile(
+    request: Request,
+    phone_number: str = Form(..., min_length=9, max_length=16),
+    national_id_number: str = Form(..., min_length=5, max_length=20),
+    id_front: UploadFile = File(...),
+    id_back: UploadFile = File(...),
+    profile_picture: UploadFile | None = File(default=None),
+    user: User = Depends(get_authenticated_user),
+    db: Session = Depends(get_db),
+):
+    await enforce_rate_limit(request, f"profile-complete:{user.id}", limit=4, window_seconds=3600)
+    phone_number = phone_number.strip()
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", phone_number):
+        raise HTTPException(status_code=422, detail="Enter a phone number in international format, for example +2547XXXXXXXX.")
+    national_id_number = re.sub(r"[\s-]", "", national_id_number)
+    if not re.fullmatch(r"[A-Za-z0-9]{5,20}", national_id_number):
+        raise HTTPException(status_code=422, detail="Enter a valid national ID number.")
+    if db.scalar(select(User.id).where(User.phone_number == phone_number, User.id != user.id)):
+        raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
+    front_data, front_mime = await _read_verified_image(id_front, "Front of national ID", 5 * 1024 * 1024)
+    back_data, back_mime = await _read_verified_image(id_back, "Back of national ID", 5 * 1024 * 1024)
+    if profile_picture is not None and profile_picture.filename:
+        picture_data, picture_mime = await _read_verified_image(profile_picture, "Profile picture", 2 * 1024 * 1024)
+        stored_picture = db.get(UserProfileImage, user.id)
+        if stored_picture is None:
+            stored_picture = UserProfileImage(user_id=user.id, image_data=picture_data, mime_type=picture_mime)
+            db.add(stored_picture)
+        else:
+            stored_picture.image_data = picture_data
+            stored_picture.mime_type = picture_mime
+        user.has_profile_picture = True
+
+    identity = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user.id))
+    if identity is None:
+        identity = IdentityVerification(user_id=user.id, national_id_ciphertext="", front_image_ciphertext="",
+                                        front_image_mime_type=front_mime, back_image_ciphertext="",
+                                        back_image_mime_type=back_mime)
+        db.add(identity)
+    identity.national_id_ciphertext = encrypt_secret(national_id_number)
+    identity.front_image_ciphertext = encrypt_secret(base64.b64encode(front_data).decode("ascii"))
+    identity.front_image_mime_type = front_mime
+    identity.back_image_ciphertext = encrypt_secret(base64.b64encode(back_data).decode("ascii"))
+    identity.back_image_mime_type = back_mime
+    identity.status = "pending"
+    identity.reviewer_notes = None
+    identity.reviewed_by_id = None
+    identity.reviewed_at = None
+    if user.phone_number != phone_number:
+        user.phone_number = phone_number
+        user.phone_verified = False
+        user.sms_alerts_enabled = False
+        user.whatsapp_alerts_enabled = False
+    user.identity_status = "pending"
+    user.profile_complete = True
+    _audit(db, user.id, "account.profile_completed", "user", user.id,
+           {"identity_review": "pending", "phone_number_present": True,
+            "profile_picture_present": user.has_profile_picture})
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
+    db.refresh(user)
+    return user
+
+
+@app.get("/api/v1/auth/profile-picture")
+async def profile_picture(user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
+    stored_picture = db.get(UserProfileImage, user.id)
+    if not stored_picture:
+        raise HTTPException(status_code=404, detail="No profile picture has been uploaded.")
+    return Response(content=stored_picture.image_data, media_type=stored_picture.mime_type,
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@app.put("/api/v1/auth/profile-picture")
+async def update_profile_picture(
+    request: Request,
+    picture: UploadFile = File(...),
+    user: User = Depends(get_authenticated_user),
+    db: Session = Depends(get_db),
+):
+    await enforce_rate_limit(request, f"profile-picture:{user.id}", limit=10, window_seconds=3600)
+    data, mime_type = await _read_verified_image(picture, "Profile picture", 2 * 1024 * 1024)
+    stored_picture = db.get(UserProfileImage, user.id)
+    if stored_picture is None:
+        db.add(UserProfileImage(user_id=user.id, image_data=data, mime_type=mime_type))
+    else:
+        stored_picture.image_data = data
+        stored_picture.mime_type = mime_type
+    user.has_profile_picture = True
+    _audit(db, user.id, "account.profile_picture_updated", "user", user.id)
+    db.commit()
+    return {"message": "Profile picture updated."}
 
 
 @app.post("/api/v1/auth/verify-email", response_model=ApiMessage)
@@ -353,7 +492,7 @@ async def search_location_names(request: Request, q: str = Query(min_length=3, m
     _public_module(policy, "map")
     await enforce_rate_limit(request, "guest-public", limit=policy.requests_per_minute, window_seconds=60)
     if credentials:
-        await get_current_user(credentials, db)
+        await get_authenticated_user(credentials, db)
     else:
         _require_guest_session(request)
     if request:
@@ -381,7 +520,7 @@ def _notification_preferences(user: User, db: Session) -> NotificationPreference
 
 @app.post("/api/v1/auth/phone-verification/request", status_code=status.HTTP_202_ACCEPTED)
 async def request_phone_verification(payload: PhoneVerificationRequest, request: Request,
-                                     user: User = Depends(get_current_user),
+                                     user: User = Depends(get_authenticated_user),
                                      db: Session = Depends(get_db)):
     await enforce_rate_limit(request, f"phone-verification:{user.id}", limit=3, window_seconds=600)
     await enforce_rate_limit(request, "phone-verification-ip", limit=10, window_seconds=3600)
@@ -425,7 +564,7 @@ async def request_phone_verification(payload: PhoneVerificationRequest, request:
 
 @app.post("/api/v1/auth/phone-verification/confirm", response_model=NotificationPreferences)
 async def confirm_phone_verification(payload: PhoneVerificationConfirm,
-                                     user: User = Depends(get_current_user),
+                                     user: User = Depends(get_authenticated_user),
                                      db: Session = Depends(get_db)):
     challenge = db.scalar(select(PhoneVerification).where(
         PhoneVerification.user_id == user.id,
@@ -962,6 +1101,54 @@ async def admin_overview(user: User = Depends(require_roles(*ADMIN_ROLES + ("MON
 @app.get("/api/v1/admin/users", response_model=list[UserPublic])
 async def admin_users(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
     return list(db.scalars(select(User).order_by(User.created_at.desc()).limit(limit)).all())
+
+
+@app.get("/api/v1/admin/users/{user_id}/identity-documents")
+async def admin_identity_documents(user_id: int, actor: User = Depends(require_roles(*ADMIN_ROLES)),
+                                   db: Session = Depends(get_db)):
+    record = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user_id))
+    if not record:
+        raise HTTPException(status_code=404, detail="No identity documents were submitted for this account.")
+    try:
+        national_id_number = decrypt_secret(record.national_id_ciphertext)
+        front_encoded = decrypt_secret(record.front_image_ciphertext)
+        back_encoded = decrypt_secret(record.back_image_ciphertext)
+        front_data = base64.b64decode(front_encoded or "", validate=True)
+        back_data = base64.b64decode(back_encoded or "", validate=True)
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=503, detail="Stored identity documents could not be decrypted.") from error
+    _audit(db, actor.id, "identity.documents_viewed", "user", user_id)
+    db.commit()
+    return Response(
+        content=json.dumps({
+            "national_id_number": national_id_number,
+            "front_image": {"mime_type": record.front_image_mime_type, "data_base64": base64.b64encode(front_data).decode("ascii")},
+            "back_image": {"mime_type": record.back_image_mime_type, "data_base64": base64.b64encode(back_data).decode("ascii")},
+            "status": record.status,
+        }),
+        media_type="application/json",
+        headers={"Cache-Control": "private, no-store", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.patch("/api/v1/admin/users/{user_id}/identity-review", response_model=UserPublic)
+async def review_user_identity(user_id: int, payload: IdentityReviewUpdate,
+                               actor: User = Depends(require_roles(*ADMIN_ROLES)),
+                               db: Session = Depends(get_db)):
+    target = db.get(User, user_id)
+    record = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user_id))
+    if not target or not record:
+        raise HTTPException(status_code=404, detail="Identity submission not found.")
+    target.identity_status = payload.status
+    record.status = payload.status
+    record.reviewer_notes = (payload.reviewer_notes or "").strip() or None
+    record.reviewed_by_id = actor.id
+    record.reviewed_at = utcnow()
+    _audit(db, actor.id, f"identity.{payload.status}", "user", target.id,
+           {"reviewer_notes_present": bool(record.reviewer_notes)})
+    db.commit()
+    db.refresh(target)
+    return target
 
 
 @app.patch("/api/v1/admin/users/{user_id}", response_model=UserPublic)

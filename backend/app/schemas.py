@@ -18,6 +18,11 @@ class UserPublic(BaseModel):
     role: str
     is_active: bool
     is_verified: bool
+    profile_complete: bool = True
+    identity_status: str = "not_submitted"
+    phone_number: str | None = None
+    phone_verified: bool = False
+    has_profile_picture: bool = False
     created_at: datetime
 
 
@@ -307,6 +312,25 @@ class PhoneVerificationRequest(BaseModel):
 
 class PhoneVerificationConfirm(BaseModel):
     code: str = Field(pattern=r"^\d{6}$")
+
+
+class IdentityReviewUpdate(BaseModel):
+    status: str
+    reviewer_notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("status")
+    @classmethod
+    def valid_identity_status(cls, value: str) -> str:
+        value = value.lower().strip()
+        if value not in {"verified", "rejected"}:
+            raise ValueError("Identity status must be verified or rejected.")
+        return value
+
+    @model_validator(mode="after")
+    def rejection_requires_reason(self):
+        if self.status == "rejected" and not (self.reviewer_notes or "").strip():
+            raise ValueError("Add a short review note when rejecting an identity submission.")
+        return self
 
 
 class TrainingJobCreate(BaseModel):

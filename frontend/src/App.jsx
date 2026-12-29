@@ -3,7 +3,7 @@ import { MapContainer, TileLayer, CircleMarker, Popup, useMap, useMapEvents } fr
 import {
   Activity, Bell, CloudRain, Compass, Download, Droplets, Gauge, Globe2, Leaf,
   LocateFixed, LogOut, MapPin, Menu, Moon, Plus, RefreshCw, ShieldAlert, Sun,
-  LockKeyhole, PanelLeftClose, PanelLeftOpen, Search,
+  LockKeyhole, PanelLeftClose, PanelLeftOpen, Search, UserRound, MoreHorizontal,
   Trash2, Users, Waves, X
 } from 'lucide-react';
 import {
@@ -12,6 +12,7 @@ import {
 import 'leaflet/dist/leaflet.css';
 import { AgricultureGovernance, ApiManagement, CropScanner, FarmPredictions, LivestockHealth } from './modules.jsx';
 import GuestExperience from './GuestExperience.jsx';
+import AccountSetup from './AccountSetup.jsx';
 
 const API = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
@@ -27,18 +28,21 @@ const PORTAL_NAV = {
     { page: 'Community reports', label: 'Report flooding', icon: Waves },
     { page: 'My farms', label: 'My farms', icon: Leaf },
     { page: 'Alerts', label: 'Alerts & preferences', icon: Bell },
+    { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
   operations: [
     { page: 'Dashboard', label: 'Command centre', icon: Activity },
     { page: 'Community reports', label: 'Incident reports', icon: Waves },
     { page: 'Weather', label: 'Environmental data', icon: CloudRain },
     { page: 'Administration', label: 'Operations console', icon: ShieldAlert },
+    { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
   administration: [
     { page: 'Dashboard', label: 'System overview', icon: Activity },
     { page: 'Community reports', label: 'Community reports', icon: Waves },
     { page: 'Research', label: 'AI & model governance', icon: Gauge },
     { page: 'Administration', label: 'Users & system', icon: ShieldAlert },
+    { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
 };
 const PORTAL_META = {
@@ -99,7 +103,7 @@ function MapView({ locations, selected, onSelect, onPick, center, markerKind = '
   </MapContainer>;
 }
 
-function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClose, initialMode = 'login' }) {
+function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClose, initialMode = 'login', theme = 'light', setTheme = () => {} }) {
   const [mode, setMode] = useState(resetToken ? 'reset' : initialMode);
   const [form, setForm] = useState({ email: '', full_name: '', password: '' });
   const [busy, setBusy] = useState(false);
@@ -125,7 +129,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClos
   return <div className={`auth-shell ${modal ? 'auth-dialog-overlay' : ''}`} role={modal ? 'presentation' : undefined} onMouseDown={modal ? onClose : undefined}>
     <div className={modal ? 'auth-dialog-content' : undefined} role={modal ? 'dialog' : undefined} aria-modal={modal ? 'true' : undefined} aria-labelledby={modal ? 'auth-dialog-title' : undefined} onMouseDown={modal ? (event) => event.stopPropagation() : undefined}>
     {modal && <button className="auth-dialog-close" onClick={onClose} aria-label="Close sign in"><X size={18} /></button>}
-    <header className="public-nav"><Brand /><span className="public-portal-pill">PUBLIC PORTAL</span><a href="#public-alerts">Active warnings</a><a href="#safety">Flood safety</a><a href="#about">How it works</a></header>
+    <header className="public-nav"><Brand /><span className="public-portal-pill">PUBLIC PORTAL</span><a href="#public-alerts">Active warnings</a><a href="#safety">Flood safety</a><a href="#about">How it works</a><button className="theme-button" aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setTheme((value) => value === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button></header>
     <main className="auth-main">
       <section className="hero-copy"><div className="eyebrow"><span className="pulse" /> ENVIRONMENTAL MONITORING</div>
         <h1>Know what’s happening<br /><em>where it matters.</em></h1>
@@ -187,6 +191,7 @@ function RiverDischargeChart({ rows }) {
 
 export default function App() {
   const tokenRef = useRef(null);
+  const postSetupPageRef = useRef('My profile');
   const [token, setToken] = useState(null);
   const [user, setUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
@@ -199,7 +204,11 @@ export default function App() {
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
-  const [theme, setTheme] = useState('light');
+  const [theme, setTheme] = useState(() => localStorage.getItem('fg-theme') === 'dark' ? 'dark' : 'light');
+  const [pictureUrl, setPictureUrl] = useState('');
+  const [identityReview, setIdentityReview] = useState(null);
+  const [identityNotes, setIdentityNotes] = useState('');
+  const [identityBusy, setIdentityBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -270,7 +279,9 @@ export default function App() {
     setSession(data);
     const known = [...PORTAL_NAV.public, ...PORTAL_NAV.operations, ...PORTAL_NAV.administration,
       { page: 'Agriculture & livestock' }, { page: 'API Management' }, { page: 'Access Management' }].map((item) => item.page);
-    setPage(destination && known.includes(destination) ? destination : 'Dashboard');
+    const nextPage = destination && known.includes(destination) ? destination : 'Dashboard';
+    postSetupPageRef.current = data.user?.profile_complete ? 'My profile' : nextPage;
+    setPage(nextPage);
     setGuestAuthOpen(false);
   }
 
@@ -294,7 +305,7 @@ export default function App() {
   }
 
   async function loadWorkspace() {
-    if (!tokenRef.current) return;
+    if (!tokenRef.current || !user?.profile_complete) return;
     try {
       const [nextLocations, nextFarms, nextObservations, publicAlerts, nextNotifications, preferences] = await Promise.all([
         api('/api/v1/locations'), api('/api/v1/farms'), api('/api/v1/observations?limit=100'),
@@ -322,11 +333,23 @@ export default function App() {
     fetch(`${API}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' } })
       .then(decode).then((data) => { if (alive) setSession(data); })
       .catch(() => {}).finally(() => { if (alive) setAuthChecking(false); });
-    const saved = localStorage.getItem('fg-theme'); if (saved === 'light' || saved === 'dark') setTheme(saved);
     return () => { alive = false; };
   }, []);
 
-  useEffect(() => { if (token) loadWorkspace(); }, [token]);
+  useEffect(() => { if (token && user?.profile_complete) loadWorkspace(); }, [token, user?.profile_complete]);
+  useEffect(() => {
+    let active = true;
+    let objectUrl = '';
+    if (!token || !user?.has_profile_picture) { setPictureUrl(''); return undefined; }
+    fetch(`${API}/api/v1/auth/profile-picture`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((response) => response.ok ? response.blob() : null)
+      .then((blob) => {
+        if (!active || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setPictureUrl(objectUrl);
+      }).catch(() => {});
+    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [token, user?.has_profile_picture]);
   useEffect(() => {
     if (!selectedLocation || !tokenRef.current) { setWeather(null); setRiverDischarge(null); return; }
     api(`/api/v1/locations/${selectedLocation.id}/weather`).then((data) => setWeather(data)).catch(() => setWeather(null));
@@ -541,16 +564,53 @@ export default function App() {
     }
   }, [user?.role, page]);
 
+  async function uploadProfilePicture(file) {
+    if (!file) return;
+    const body = new FormData(); body.append('picture', file);
+    try {
+      await api('/api/v1/auth/profile-picture', { method: 'PUT', body });
+      setUser((value) => ({ ...value, has_profile_picture: true }));
+      flash('Profile picture updated.');
+    } catch (err) { showError(err.message); }
+  }
+
+  async function openIdentityReview(target) {
+    setIdentityNotes(''); setIdentityBusy(true);
+    try {
+      const documents = await api(`/api/v1/admin/users/${target.id}/identity-documents`);
+      setIdentityReview({ user: target, documents });
+    } catch (err) { showError(err.message); }
+    finally { setIdentityBusy(false); }
+  }
+
+  async function submitIdentityReview(status) {
+    if (!identityReview) return;
+    setIdentityBusy(true);
+    try {
+      const updated = await api(`/api/v1/admin/users/${identityReview.user.id}/identity-review`, {
+        method: 'PATCH', body: { status, reviewer_notes: identityNotes }
+      });
+      setAdmin((value) => ({ ...value, users: value.users.map((item) => item.id === updated.id ? updated : item) }));
+      setIdentityReview(null); setIdentityNotes('');
+      flash(`Identity submission marked ${status}.`);
+    } catch (err) { showError(err.message); }
+    finally { setIdentityBusy(false); }
+  }
+
   const highCount = alerts.filter((alert) => ['HIGH', 'VERY HIGH', 'EXTREME'].includes(alert.severity)).length;
   const unreadCount = notifications.filter((item) => !item.read_at).length;
   if (authChecking) return <div className="loading-screen"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><p>Opening your FLOOD GATE workspace…</p></div>;
   if (!user || !token) {
-    if (resetToken) return <AuthScreen notice={notice} resetToken={resetToken} onAuthenticated={setSession} />;
-    return <><GuestExperience onRequestAuth={requestGuestAuth} />{guestAuthOpen && <AuthScreen modal initialMode={guestAuthMode} notice={guestAuthReason} onClose={() => setGuestAuthOpen(false)} onAuthenticated={finishGuestAuth} />}</>;
+    if (resetToken) return <AuthScreen notice={notice} resetToken={resetToken} onAuthenticated={setSession} theme={theme} setTheme={setTheme} />;
+    return <><GuestExperience onRequestAuth={requestGuestAuth} theme={theme} setTheme={setTheme} />{guestAuthOpen && <AuthScreen modal initialMode={guestAuthMode} notice={guestAuthReason} onClose={() => setGuestAuthOpen(false)} onAuthenticated={finishGuestAuth} theme={theme} setTheme={setTheme} />}</>;
   }
 
+  if (!user.profile_complete) return <AccountSetup user={user} api={api} theme={theme} setTheme={setTheme} onComplete={(updated) => { setUser(updated); setPage(postSetupPageRef.current); postSetupPageRef.current = 'My profile'; flash('Profile submitted. Your identity review is pending.'); }} />;
+
   let content;
-  if (page === 'Dashboard' && portalKey === 'public') {
+  if (page === 'My profile') {
+    content = <div className="profile-workspace"><div className="command-heading"><div><span className="command-eyebrow"><i /> ACCOUNT AND VERIFICATION</span><h1>My profile</h1><p>Manage how FLOOD GATE identifies and contacts you.</p></div></div><section className="panel profile-id-card"><div className="profile-photo">{pictureUrl ? <img src={pictureUrl} alt={`${user.full_name} profile`} /> : <span>{user.full_name.slice(0, 1).toUpperCase()}</span>}</div><div className="profile-id-details"><span className="profile-card-kicker">FLOOD GATE ACCOUNT</span><h2>{user.full_name}</h2><p>{user.email}</p><div className="profile-card-fields"><div><small>PHONE / WHATSAPP TARGET</small><b>{user.phone_number || 'Not added'}</b><span>{user.phone_verified ? 'Verified number' : 'Phone verification required before messaging'}</span>{!user.phone_verified && <button className="text-button" onClick={() => setPage('Alerts')}>Verify phone and manage WhatsApp alerts</button>}</div><div><small>NATIONAL ID REVIEW</small><b className={`identity-status ${user.identity_status}`}>{(user.identity_status || 'not submitted').replaceAll('_', ' ')}</b><span>Identity is confirmed only after an authorized review.</span></div></div></div><label className="profile-picture-change">{pictureUrl ? 'Change picture' : 'Add profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadProfilePicture(event.target.files?.[0])} /></label></section><section className="panel profile-security-note"><LockKeyhole size={17} /><p>Your national ID number and document images are kept in a separate encrypted record and are not included in this profile view. Contact an administrator if you need to replace submitted identity documents.</p></section></div>;
+  } else if (page === 'Dashboard' && portalKey === 'public') {
     const latestDischarge = riverDischarge?.series?.at(-1)?.discharge_m3s;
     const current = weather?.current || {};
     content = <div className="command-dashboard">
@@ -737,7 +797,7 @@ export default function App() {
     <div className="two-col"><section className="panel"><h3>Provider status</h3>{admin.overview.provider_states?.length ? admin.overview.provider_states.map((provider) => <article className="provider-row" key={provider.name}><span className={`health-dot ${provider.state}`} /><div><b>{provider.name}</b><small>{provider.state} · Last success {provider.last_success_at ? formatDate(provider.last_success_at) : 'not recorded'}</small></div></article>) : <p className="muted">No provider jobs have reported status yet.</p>}<p className="notice-line"><ShieldAlert size={16} /> A connected weather provider does not mean flood predictions are available.</p></section>
     <section className="panel"><h3>Draft an official warning</h3><p className="muted">A draft is not public. An administrator must approve it. Use a sourced observation or official information reference.</p><form className="form-grid" onSubmit={saveDraft}><Field label="Affected area" value={draft.area_label} onChange={(value) => setDraft({ ...draft, area_label: value })} required /><label className="field">Severity<select value={draft.severity} onChange={(event) => setDraft({ ...draft, severity: event.target.value })}>{['LOW', 'MODERATE', 'HIGH', 'VERY HIGH', 'EXTREME'].map((item) => <option key={item}>{item}</option>)}</select></label><Field label="Title" value={draft.title} onChange={(value) => setDraft({ ...draft, title: value })} required /><Field label="Information source" value={draft.information_source} onChange={(value) => setDraft({ ...draft, information_source: value })} required /><label className="field full-span">Warning message<textarea rows="3" value={draft.message} onChange={(event) => setDraft({ ...draft, message: event.target.value })} required minLength="10" /></label><label className="field full-span">Recommended safety action<textarea rows="3" value={draft.safety_action} onChange={(event) => setDraft({ ...draft, safety_action: event.target.value })} required minLength="10" /></label><button className="primary form-submit" disabled={busy}>Save draft</button></form></section></div>
     <section className="panel"><h3>Warning review queue</h3>{admin.alerts.length ? admin.alerts.map((alert) => <article className="admin-alert" key={alert.id}><div><span className={`state-tag ${alert.state}`}>{alert.state}</span><b>{alert.title}</b><small>{alert.area_label} · {alert.severity} · {formatDate(alert.created_at)}</small><p>{alert.information_source}</p></div>{isAdmin && alert.state === 'draft' && <button className="primary small-button" onClick={() => approveAlert(alert)}>Approve and notify</button>}</article>) : <p className="muted">No warning records.</p>}</section>
-    {isAdmin && <><section className="panel"><h3>Account access management</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Verified</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td>{target.full_name}<small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
+    {isAdmin && <><section className="panel"><h3>Account access and identity review</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email verified</th><th>Identity</th><th>Phone</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td>{target.full_name}<small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td><span className={`state-tag ${target.identity_status || 'not_submitted'}`}>{(target.identity_status || 'not submitted').replaceAll('_', ' ')}</span>{target.identity_status && target.identity_status !== 'not_submitted' && <button className="text-button identity-review-link" disabled={identityBusy} onClick={() => openIdentityReview(target)}>Review documents</button>}</td><td>{target.phone_number ? `${target.phone_verified ? 'Verified' : 'Unverified'} · ${target.phone_number}` : 'Not added'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
     </>}</> : <section className="panel"><Empty title="Access denied" body="The administration workspace requires a monitoring officer or administrator role." /></section>;
 
   return <div className={`workspace theme-${theme} portal-${portalKey} ${navCollapsed ? 'nav-collapsed' : ''}`}>
@@ -750,11 +810,13 @@ export default function App() {
       <nav className="portal-nav" aria-label={`${portalTitle} navigation`}>
         {administrationNav.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={`nav-item ${page === targetPage ? 'active' : ''}`} onClick={() => { setPage(targetPage); setMenuOpen(false); }}><Icon size={17} /><span>{label}</span>{targetPage === 'Alerts' && unreadCount > 0 && <span className="nav-count">{unreadCount}</span>}</button>)}
       </nav>
-      <div className="sidebar-bottom"><div className="user-mini"><div className="avatar">{user.full_name.slice(0, 1).toUpperCase()}</div><div><b>{user.full_name}</b><small>{user.role.replaceAll('_', ' ')}</small></div></div><button className="nav-item signout" onClick={signOut}><LogOut size={16} /><span>Sign out</span></button></div>
+      <div className="sidebar-bottom"><button className="user-mini profile-shortcut" onClick={() => { setPage('My profile'); setMenuOpen(false); }} aria-label="Open my profile"><div className="avatar">{pictureUrl ? <img src={pictureUrl} alt="" /> : user.full_name.slice(0, 1).toUpperCase()}</div><div><b>{user.full_name}</b><small>{user.role.replaceAll('_', ' ')}</small></div></button><button className="nav-item signout" onClick={signOut}><LogOut size={16} /><span>Sign out</span></button></div>
     </aside>
-    <main className="main-content"><header className="topbar"><button className="nav-menu-button" title="Open portal navigation" aria-label="Open portal navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><Menu size={19} /></button><div className="crumb"><small>FLOOD GATE</small><span>/</span><small>{activeNavItem?.label || page}</small></div><div className="workspace-command-search"><Search size={15} /><input aria-label="Search workspace features" placeholder="Search features…" value={commandQuery} onFocus={() => setCommandSearchOpen(true)} onBlur={() => window.setTimeout(() => setCommandSearchOpen(false), 150)} onChange={(event) => { setCommandQuery(event.target.value); setCommandSearchOpen(true); }} onKeyDown={(event) => { if (event.key === 'Escape') { setCommandSearchOpen(false); setCommandQuery(''); } else if (event.key === 'Enter' && commandMatches[0]) { setPage(commandMatches[0].page); setCommandSearchOpen(false); setCommandQuery(''); } }} />{commandSearchOpen && <div className="workspace-search-results" role="listbox">{commandMatches.map((item) => <button key={item.page} role="option" aria-selected="false" onMouseDown={(event) => event.preventDefault()} onClick={() => { setPage(item.page); setCommandSearchOpen(false); setCommandQuery(''); }}><item.icon size={15} /><span>{item.label}</span><small>Open</small></button>)}{!commandMatches.length && <p>No matching workspace feature.</p>}</div>}</div><div className="top-actions"><span className="role-pill">{portalTitle}</span><button className="theme-button" title="Change theme" onClick={() => setTheme((old) => old === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>{portalKey === 'public' && <button className="profile-button" title="Open alerts and preferences" onClick={() => setPage('Alerts')}><Bell size={17} />{unreadCount > 0 && <i />}</button>}</div></header>
+    <main className="main-content"><header className="topbar"><button className="nav-menu-button" title="Open portal navigation" aria-label="Open portal navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><Menu size={19} /></button><div className="crumb"><small>FLOOD GATE</small><span>/</span><small>{activeNavItem?.label || page}</small></div><div className="workspace-command-search"><Search size={15} /><input aria-label="Search workspace features" placeholder="Search features…" value={commandQuery} onFocus={() => setCommandSearchOpen(true)} onBlur={() => window.setTimeout(() => setCommandSearchOpen(false), 150)} onChange={(event) => { setCommandQuery(event.target.value); setCommandSearchOpen(true); }} onKeyDown={(event) => { if (event.key === 'Escape') { setCommandSearchOpen(false); setCommandQuery(''); } else if (event.key === 'Enter' && commandMatches[0]) { setPage(commandMatches[0].page); setCommandSearchOpen(false); setCommandQuery(''); } }} />{commandSearchOpen && <div className="workspace-search-results" role="listbox">{commandMatches.map((item) => <button key={item.page} role="option" aria-selected="false" onMouseDown={(event) => event.preventDefault()} onClick={() => { setPage(item.page); setCommandSearchOpen(false); setCommandQuery(''); }}><item.icon size={15} /><span>{item.label}</span><small>Open</small></button>)}{!commandMatches.length && <p>No matching workspace feature.</p>}</div>}</div><div className="top-actions"><span className="role-pill">{portalTitle}</span><button className="theme-button" aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setTheme((old) => old === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>{portalKey === 'public' && <button className="profile-button" title="Open alerts and preferences" onClick={() => setPage('Alerts')}><Bell size={17} />{unreadCount > 0 && <i />}</button>}</div></header>
       <div className="page-container">{notice && <div className="toast success" role="status">{notice}<button onClick={() => setNotice('')}><X size={15} /></button></div>}{error && <div className="toast failure" role="alert">{error}<button onClick={() => setError('')}><X size={15} /></button></div>}{content}<footer className="app-footer">FLOOD GATE · Provider source and data freshness are shown with environmental information. Follow official emergency authority directions.</footer></div>
     </main>
+    <nav className="mobile-module-nav" aria-label="Primary modules">{administrationNav.slice(0, 4).map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={page === targetPage ? 'active' : ''} onClick={() => setPage(targetPage)} aria-current={page === targetPage ? 'page' : undefined}><Icon size={18} /><span>{label}</span></button>)}<button onClick={() => setMenuOpen(true)} aria-label="Open all modules"><MoreHorizontal size={19} /><span>More</span></button></nav>
+    {identityReview && <div className="identity-dialog-backdrop" role="presentation" onMouseDown={() => setIdentityReview(null)}><section className="identity-review-dialog" role="dialog" aria-modal="true" aria-labelledby="identity-dialog-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="profile-card-kicker">PRIVATE IDENTITY REVIEW</span><h2 id="identity-dialog-title">{identityReview.user.full_name}</h2><p>{identityReview.user.email} · ID {identityReview.documents.national_id_number}</p></div><button className="icon-button" aria-label="Close identity review" onClick={() => setIdentityReview(null)}><X size={17} /></button></header><div className="identity-review-images">{[['Front of national ID', identityReview.documents.front_image], ['Back of national ID', identityReview.documents.back_image]].map(([label, image]) => <figure key={label}><img src={`data:${image.mime_type};base64,${image.data_base64}`} alt={label} /><figcaption>{label}</figcaption></figure>)}</div><label className="field">Review note<textarea rows="2" maxLength="1000" value={identityNotes} onChange={(event) => setIdentityNotes(event.target.value)} placeholder="Required when rejecting; otherwise optional." /></label><footer><span>Document access and decision are recorded in the audit log.</span><div><button className="secondary" disabled={identityBusy || !identityNotes.trim()} onClick={() => submitIdentityReview('rejected')}>Reject</button><button className="primary" disabled={identityBusy} onClick={() => submitIdentityReview('verified')}>Mark verified</button></div></footer></section></div>}
   </div>;
 }
 

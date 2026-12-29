@@ -102,7 +102,7 @@ def revoke_refresh_session(db: Session, raw: str | None) -> None:
         db.commit()
 
 
-async def get_current_user(
+async def get_authenticated_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
 ) -> User:
@@ -120,6 +120,12 @@ async def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account unavailable.")
     if settings.require_email_verification and not user.is_verified:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verify your email before using the platform.")
+    return user
+
+
+async def get_current_user(user: User = Depends(get_authenticated_user)) -> User:
+    if not user.profile_complete:
+        raise HTTPException(status_code=428, detail="Complete your account profile before using protected platform features.")
     return user
 
 

@@ -25,6 +25,9 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(32), default="RESIDENT", index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    profile_complete: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    identity_status: Mapped[str] = mapped_column(String(24), default="not_submitted", index=True)
+    has_profile_picture: Mapped[bool] = mapped_column(Boolean, default=False)
     email_alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     phone_number: Mapped[str | None] = mapped_column(String(16), nullable=True)
     phone_verified: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -34,6 +37,31 @@ class User(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     sessions: Mapped[list["RefreshSession"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     locations: Mapped[list["MonitoredLocation"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
+
+
+
+class UserProfileImage(Base):
+    __tablename__ = "user_profile_images"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    image_data: Mapped[bytes] = mapped_column(LargeBinary)
+    mime_type: Mapped[str] = mapped_column(String(80))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class IdentityVerification(Base):
+    __tablename__ = "identity_verifications"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    national_id_ciphertext: Mapped[str] = mapped_column(Text)
+    front_image_ciphertext: Mapped[str] = mapped_column(Text)
+    front_image_mime_type: Mapped[str] = mapped_column(String(80))
+    back_image_ciphertext: Mapped[str] = mapped_column(Text)
+    back_image_mime_type: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    reviewer_notes: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class RefreshSession(Base):

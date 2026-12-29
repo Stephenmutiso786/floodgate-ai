@@ -1,9 +1,12 @@
 import asyncio
+import itertools
+import io
 
 import fastapi.dependencies.utils
 import fastapi.concurrency
 import fastapi.routing
 import pytest
+from PIL import Image
 import starlette.concurrency
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -24,6 +27,14 @@ from app.core import Base, get_db
 from app import models  # noqa: F401
 from app.main import app
 from app.limiter import _windows
+
+_test_phone_numbers = itertools.count(1)
+
+
+def test_png_bytes(color="forestgreen"):
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), color).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 @pytest.fixture
@@ -60,4 +71,15 @@ async def register(client, email="resident@example.org", name="Resident Person")
         "password": "A-long-test-password-392!",
     })
     assert response.status_code == 201, response.text
-    return response.json()
+    data = response.json()
+    png = test_png_bytes()
+    number = next(_test_phone_numbers)
+    profile = await client.post(
+        "/api/v1/auth/profile/complete",
+        headers={"Authorization": f"Bearer {data['access_token']}"},
+        data={"phone_number": f"+2547000{number:06d}", "national_id_number": f"TEST{number:08d}"},
+        files={"id_front": ("front.png", png, "image/png"), "id_back": ("back.png", png, "image/png")},
+    )
+    assert profile.status_code == 200, profile.text
+    data["user"] = profile.json()
+    return data
