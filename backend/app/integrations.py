@@ -40,10 +40,10 @@ CATALOG: tuple[dict[str, Any], ...] = (
      "auth_type": "api_key_query", "auth_field": "appid", "secret_label": "API key", "default_enabled": False,
      "modules": ["Weather & climate"], "integration_kind": "api"},
     {"key": "nasa_earthdata", "name": "NASA Earthdata", "category": "Satellite & environmental data",
-     "description": "Earth observation discovery and data access. Account permissions and dataset licences vary by product.",
-     "docs_url": "https://developer.earthdata.nasa.gov/", "endpoint_url": "https://cmr.earthdata.nasa.gov/search/collections.json?page_size=1",
+     "description": "NASA GIBS satellite imagery and Earthdata collection metadata. Public browse imagery needs no key; an Earthdata bearer token can be saved for NASA endpoints that require account access.",
+     "docs_url": "https://developer.earthdata.nasa.gov/", "endpoint_url": "https://wvs.earthdata.nasa.gov/api/v1/snapshot",
      "test_url": "https://cmr.earthdata.nasa.gov/search/collections.json?page_size=1",
-     "auth_type": "none", "secret_label": "Earthdata token (optional for public metadata)", "default_enabled": False,
+     "auth_type": "none", "secret_label": "Earthdata bearer token (optional for public imagery)", "default_enabled": True,
      "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
     {"key": "copernicus", "name": "Copernicus Data Space", "category": "Satellite & climate data",
      "description": "Catalogue, Sentinel imagery and processing APIs. Products require their own access and data handling.",
@@ -115,7 +115,7 @@ AI_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
 }
 
 SUPPORTED_ADAPTERS = {"open_meteo", "open_meteo_flood",
-                      "whatsapp_cloud", "olympus_sms", "crop_disease_ai", "livestock_triage_ai",
+                      "nasa_earthdata", "whatsapp_cloud", "olympus_sms", "crop_disease_ai", "livestock_triage_ai",
                       "farm_prediction_ai"}
 
 
@@ -160,6 +160,16 @@ def ensure_catalog(db: Session) -> None:
                 record.auth_field = None
                 record.updated_at = utcnow()
                 changed = True
+        elif (item["key"] == "nasa_earthdata" and
+              record.endpoint_url == "https://cmr.earthdata.nasa.gov/search/collections.json?page_size=1"):
+            # The old catalogue endpoint was only a metadata probe; farm snapshots use Worldview.
+            record.endpoint_url = item["endpoint_url"]
+            if not record.secret_ciphertext:
+                record.auth_type = "none"
+                record.enabled = True
+                record.health_status = "available"
+            record.updated_at = utcnow()
+            changed = True
     # Retire the old catalogue integration without deleting its encrypted history.
     legacy_sms = db.get(ApiIntegration, "africas_talking")
     if legacy_sms:

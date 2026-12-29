@@ -31,7 +31,7 @@ from app.limiter import enforce_rate_limit
 from app.integrations import (AI_PROVIDER_PRESETS, AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADAPTERS, append_log,
                               decrypt_secret, encrypt_secret, ensure_catalog,
                               integration_public, run_model, test_connection,
-                              use_integration, validate_endpoint_url)
+                              request_auth, use_integration, validate_endpoint_url)
 from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
                         AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction, IdentityVerification,
                         GuestAccessPolicy,
@@ -848,6 +848,8 @@ async def capture_farm_satellite_snapshot(farm_id: int, request: Request,
                                           user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     farm = _owned_farm(db, farm_id, user)
     await enforce_rate_limit(request, f"farm-satellite:{user.id}", limit=12, window_seconds=3600)
+    integration = _api_record(db, "nasa_earthdata")
+    use_integration(integration, "satellite_snapshot")
     try:
         day = date.fromisoformat(observation_date) if observation_date else utcnow().date() - timedelta(days=1)
     except ValueError as error:
@@ -871,7 +873,9 @@ async def capture_farm_satellite_snapshot(farm_id: int, request: Request,
         south, north = farm.latitude - lat_radius, farm.latitude + lat_radius
     west, east = max(-180, west), min(180, east)
     south, north = max(-90, south), min(90, north)
-    snapshot_url = "https://wvs.earthdata.nasa.gov/api/v1/snapshot"
+    snapshot_url = integration.endpoint_url or "https://wvs.earthdata.nasa.gov/api/v1/snapshot"
+    secret = decrypt_secret(integration.secret_ciphertext)
+    snapshot_url, headers, _, auth = request_auth(integration, secret, snapshot_url)
     params = {
         "REQUEST": "GetSnapshot", "TIME": f"{day.isoformat()}T00:00:00Z",
         "BBOX": f"{west:.6f},{south:.6f},{east:.6f},{north:.6f}",
@@ -880,13 +884,13 @@ async def capture_farm_satellite_snapshot(farm_id: int, request: Request,
     }
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), follow_redirects=False) as client:
-            headers = {"Accept": "image/jpeg", "User-Agent": "FLOOD-GATE/1.0"}
-            response = await client.get(snapshot_url, params=params, headers=headers)
+            headers["Accept"] = "image/jpeg"
+            response = await client.get(snapshot_url, params=params, headers=headers, auth=auth)
             if response.status_code == 200 and response.headers.get("content-type", "").startswith("image/") and not _is_nonempty_imagery(response.content):
                 capabilities = await client.get(
                     "https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi",
                     params={"SERVICE": "WMS", "REQUEST": "GetCapabilities", "VERSION": "1.1.1"},
-                    headers={"Accept": "application/xml", "User-Agent": "FLOOD-GATE/1.0"},
+                    headers={**headers, "Accept": "application/xml"}, auth=auth,
                 )
                 if capabilities.status_code == 200:
                     try:
@@ -896,10 +900,16 @@ async def capture_farm_satellite_snapshot(farm_id: int, request: Request,
                     if fallback_day and fallback_day < day:
                         day = fallback_day
                         params["TIME"] = f"{day.isoformat()}T00:00:00Z"
-                        response = await client.get(snapshot_url, params=params, headers=headers)
+                        response = await client.get(snapshot_url, params=params, headers=headers, auth=auth)
     except httpx.TransportError as error:
+        append_log(db, integration, "satellite_snapshot", "failure",
+                   detail={"message": "NASA Worldview could not be reached.", "farm_id": farm.id})
+        db.commit()
         raise HTTPException(status_code=502, detail="NASA Worldview could not be reached. Try again later.") from error
     if response.status_code != 200 or not response.headers.get("content-type", "").startswith("image/"):
+        append_log(db, integration, "satellite_snapshot", "failure", status_code=response.status_code,
+                   detail={"message": "NASA did not return a satellite image for the requested area and date.", "farm_id": farm.id})
+        db.commit()
         raise HTTPException(status_code=502, detail="NASA has no satellite snapshot for that area and date yet.")
     content = response.content
     if not _is_nonempty_imagery(content):
@@ -916,6 +926,8 @@ async def capture_farm_satellite_snapshot(farm_id: int, request: Request,
     )
     db.add(item)
     db.flush()
+    append_log(db, integration, "satellite_snapshot", "success", status_code=200,
+               detail={"farm_id": farm.id, "imagery_date": day.isoformat()})
     _audit(db, user.id, "farm.satellite_snapshot_captured", "farm_media", item.id,
            {"farm_id": farm.id, "observation_date": day.isoformat(), "source": "NASA GIBS"})
     db.commit()
@@ -2083,6 +2095,8 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
         raise HTTPException(status_code=422, detail="The Flood API supports no authentication or an API key in the configured query field.")
     if integration_key == "open_meteo" and payload.auth_type != "none":
         raise HTTPException(status_code=422, detail="The Open-Meteo forecast adapter uses its public endpoint and does not accept API credentials.")
+    if integration_key == "nasa_earthdata" and payload.auth_type not in {"none", "bearer"}:
+        raise HTTPException(status_code=422, detail="NASA Earthdata uses no key for public GIBS imagery or a bearer Earthdata token for protected access.")
     if integration_key == "whatsapp_cloud":
         if payload.auth_type != "bearer":
             raise HTTPException(status_code=422, detail="WhatsApp Cloud API requires bearer token authentication.")
