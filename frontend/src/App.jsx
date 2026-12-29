@@ -217,7 +217,7 @@ export default function App() {
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
   const [commandSearchOpen, setCommandSearchOpen] = useState(false);
-  const [theme, setTheme] = useState(() => localStorage.getItem('fg-theme') === 'dark' ? 'dark' : 'light');
+  const [theme, setTheme] = useState(() => localStorage.getItem('fg-reference-ui-v1') === '1' && localStorage.getItem('fg-theme') === 'dark' ? 'dark' : 'light');
   const [pictureUrl, setPictureUrl] = useState('');
   const [identityReview, setIdentityReview] = useState(null);
   const [identityNotes, setIdentityNotes] = useState('');
@@ -431,7 +431,7 @@ export default function App() {
     api(`/api/v1/locations/${selectedLocation.id}/weather`).then((data) => setWeather(data)).catch(() => setWeather(null));
     api(`/api/v1/locations/${selectedLocation.id}/river-discharge`).then((data) => setRiverDischarge(data)).catch(() => setRiverDischarge(null));
   }, [selectedId, locations.length]);
-  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('fg-theme', theme); }, [theme]);
+  useEffect(() => { localStorage.setItem('fg-reference-ui-v1', '1'); document.documentElement.dataset.theme = theme; localStorage.setItem('fg-theme', theme); }, [theme]);
 
   async function signOut() {
     try { await api('/api/v1/auth/logout', { method: 'POST' }); } catch { /* local sign-out still clears the session */ }
