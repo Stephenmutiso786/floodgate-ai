@@ -328,6 +328,15 @@
   .explore-hero .enterprise-primary:hover, .explore-hero .enterprise-glass:hover { transform: translateY(-1px); }
 }
 
+.map-expandable { position: relative; min-width: 0; }
+.map-expand-button { position: absolute; top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right)); z-index: 1100; display: grid; place-items: center; width: 42px; height: 42px; border: 1px solid #ffffff4a; border-radius: 11px; background: #07140de8; color: #eff8f1; box-shadow: 0 4px 14px #0005; touch-action: manipulation; }
+.map-expand-button:hover { border-color: #8bd49b; background: #10261aeF; }
+.map-expand-button span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+.map-expandable.is-expanded { position: fixed !important; inset: 0 !important; z-index: 12000 !important; width: 100vw !important; height: 100vh !important; height: 100dvh !important; min-width: 0 !important; max-width: none !important; margin: 0 !important; overflow: hidden !important; border: 0 !important; border-radius: 0 !important; background: #08130d; }
+.map-expandable.is-expanded > .map, .map-expandable.is-expanded > .farm-map { width: 100% !important; height: 100% !important; min-height: 0 !important; max-width: none !important; border: 0 !important; border-radius: 0 !important; }
+.map-expandable.is-expanded .leaflet-container { width: 100% !important; height: 100% !important; }
+.map-shell .map-layer-control { top: 48px; }
+
 /* Charcoal storm palette and glass surfaces from the supplied weather UI studies. */
 .explore-landing { background: #080d12; }
 .explore-topbar { border-color: #d4e6f018; background: #080d12e8; }

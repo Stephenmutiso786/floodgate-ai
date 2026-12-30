@@ -15,6 +15,7 @@ import GuestExperience from './GuestExperience.jsx';
 import AccountSetup from './AccountSetup.jsx';
 import KenyaCountyLayer from './KenyaCountyLayer.jsx';
 import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
+import ExpandableMapFrame from './ExpandableMapFrame.jsx';
 
 // Use the current origin by default. Vite proxies /api during development; a
 // hosted split frontend/API deployment can set VITE_API_BASE_URL at build time.
@@ -130,7 +131,7 @@ function MapView({ api, locations, selected, onSelect, onPick, center, markerKin
     const timer = window.setInterval(refresh, 15 * 60 * 1000);
     return () => { alive = false; window.clearInterval(timer); };
   }, []);
-  return <MapContainer center={center || [-0.5, 37.8]} zoom={center ? 9 : 6} scrollWheelZoom className="map">
+  return <ExpandableMapFrame className="map-shell" label="Kenya environmental map"><MapContainer center={center || [-0.5, 37.8]} zoom={center ? 9 : 6} scrollWheelZoom className="map">
     <MapSizeWatcher />
     {baseMap === 'satellite' ? <TileLayer attribution="Tiles &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community" url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" /> : baseMap === 'nasa' ? <WMSTileLayer url="https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi" layers="VIIRS_SNPP_CorrectedReflectance_TrueColor" format="image/jpeg" transparent={false} version="1.1.1" attribution="NASA GIBS · latest available imagery (not live video)" /> : <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />}
     <MapFocus locations={locations} center={center} />
@@ -148,7 +149,7 @@ function MapView({ api, locations, selected, onSelect, onPick, center, markerKin
       pathOptions={{ color: selected === location.id ? '#c4f07d' : markerColor, fillOpacity: 0.82 }}
       eventHandlers={{ click: () => onSelect?.(location.id) }}
     ><Popup><b>{location.name || location.location_name}</b><br />{location.locality || location.county || (markerKind === 'report' ? 'Unverified community report' : 'Saved monitoring location')}<br />{location.latitude.toFixed(4)}, {location.longitude.toFixed(4)}</Popup></CircleMarker>)}
-  </MapContainer>;
+  </MapContainer></ExpandableMapFrame>;
 }
 
 function VerifiedName({ name, identityStatus, className = '' }) {
@@ -1087,7 +1088,7 @@ export default function App() {
     </form></section>
   </> : <section className="panel"><Empty title="Access denied" body="Only the Super Admin can configure public guest access." /></section>;
   else if (page === 'Research') content = <>
-    <SectionHeading eyebrow="RESEARCH WORKSPACE" title="Data and model evaluation" detail="The repository includes a provenance-gated research training pipeline. No sourced flood-event dataset or validated production model is currently configured." right={['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user.role) && <button className="secondary" onClick={loadResearch}><RefreshCw size={15} /> Refresh research</button>} />
+    <SectionHeading eyebrow="RESEARCH WORKSPACE" title="Data and model evaluation" detail="The repository includes a provenance-gated research training pipeline. A connected AI provider key does not train the flood model; no sourced flood-event dataset or validated production model is currently configured." right={['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user.role) && <button className="secondary" onClick={loadResearch}><RefreshCw size={15} /> Refresh research</button>} />
     <div className="stats-grid"><Stat icon={Gauge} label="Flood-event model" value="Not trained" foot="No sourced, labeled flood dataset registered" /><Stat icon={CloudRain} label="Stored forecast locations" value={locations.length} foot="User-owned subscriptions" /><Stat icon={Waves} label="Available community reports" value={observations.length} foot="Unverified reports, not flood labels" /><Stat icon={ShieldAlert} label="Operational prediction" value="Disabled" foot="Warnings require human approval" /></div>
     <div className="two-col"><section className="panel"><h3>Download sourced observations</h3><p className="muted">Researchers and administrators can export observation records to CSV. Exported community reports must retain their unverified source labels.</p><button className="secondary" onClick={downloadCsv}><Download size={15} /> Download observations CSV</button></section><section className="panel"><h3>Research training requirements</h3><ul className="plain-list"><li>Documented source, license, geographic and time coverage</li><li>Defined flood-event labels and sampling method</li><li>Chronological and event-group isolated evaluation</li><li>Geographic holdout and false-negative review</li><li>Independent review before any warning integration</li></ul></section></div>
     {['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user.role) && <section className="panel"><h3>Register a research dataset</h3><p className="muted">Upload CSVs with real labels and provenance. Files are capped at 20 MB and stored in PostgreSQL for the API and worker to share. Registering data does not independently verify it.</p><form className="form-grid" onSubmit={uploadDataset}>
