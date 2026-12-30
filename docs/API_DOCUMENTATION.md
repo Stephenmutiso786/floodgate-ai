@@ -9,6 +9,7 @@ FastAPI publishes interactive OpenAPI documentation at `/docs` and the schema at
 | `/api/v1/health` | Liveness and database/provider readiness. Readiness explicitly does not assert flood prediction availability. |
 | `/api/v1/auth` | Register, login, rotate refresh, logout, current user, verify/resend email, reset password, phone verification, and get/update warning preferences. |
 | `/api/v1/locations` | List/create/delete private monitoring locations, optional text search, refresh provider forecast, retrieve stored forecast, inspect prediction availability. |
+| `GET /api/v1/weather/counties` | Read saved forecast-model readings for representative points in all 47 Kenyan counties. A stale or missing county batch is refreshed from the provider. Requires an authenticated account. |
 | `GET /api/v1/locations/{id}/river-discharge`, `POST /api/v1/locations/{id}/river-discharge/refresh` | Retrieve or refresh the location-scoped daily GloFAS modelled discharge series; values are not gauge observations. |
 | `/api/v1/farms` | List/create/delete private farm records. |
 | `/api/v1/agriculture/crop-scans` | Upload, list and delete owner-scoped crop photo screening records. Model transmission requires explicit consent and a reviewed integration. |
@@ -54,7 +55,7 @@ Register a research dataset with multipart fields `file` and `provenance`. `prov
 
 Request phone verification with `POST /api/v1/auth/phone-verification/request` and `{"phone_number":"+254712345678"}`. Phone values must be E.164. Confirm the six-digit code with `POST /api/v1/auth/phone-verification/confirm` and `{"code":"123456"}`. Codes expire after ten minutes and allow five attempts. Email, SMS, and WhatsApp preferences can then be updated independently; enabling a channel requires an enabled configured provider in API Management and the relevant verified account address/phone. External delivery records remain `accepted` until a provider delivery-receipt integration exists.
 
-Crop scans and livestock assessments use multipart form fields; uploads are capped at 5 MiB and checked against JPEG, PNG or WebP signatures. Farmers can submit at most 10 crop scans and 10 livestock reports per account each day. Farm predictions are capped at 20 per account each day. See [the agriculture and API management guide](AGRICULTURE_AND_API_MANAGEMENT.md) for model response contracts and safety constraints.
+Crop scans and livestock assessments use multipart form fields; uploads are capped at 5 MiB and checked against JPEG, PNG or WebP signatures. Farmers can submit at most 10 crop scans and 10 livestock reports per account each day. `POST /api/v1/agriculture/crop-scans/{id}/reanalyze` accepts `{"consent_to_model":true}` to deliberately send a previously saved photo to the configured vision service again; refreshing the history does not send the photo. Farm predictions are capped at 20 per account each day. See [the agriculture and API management guide](AGRICULTURE_AND_API_MANAGEMENT.md) for model response contracts and safety constraints.
 
 ## Limits and authorization
 

@@ -11,7 +11,7 @@ import json
 import math
 import re
 import xml.etree.ElementTree as ET
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 from secrets import randbelow, token_urlsafe
 from typing import Any
 
@@ -26,6 +26,8 @@ from sqlalchemy.orm import Session, load_only
 from sqlalchemy import delete
 
 from app.core import Base, engine, get_db, settings
+from app.county_points import KENYA_COUNTY_POINTS
+from app.county_weather import county_snapshot_is_fresh, county_weather_response, store_county_weather
 from app.email_service import send_account_link, smtp_configured
 from app.limiter import enforce_rate_limit
 from app.integrations import (AI_PROVIDER_PRESETS, AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADAPTERS, append_log,
@@ -33,6 +35,7 @@ from app.integrations import (AI_PROVIDER_PRESETS, AUTH_TYPES, CATALOG, CATALOG_
                               integration_public, run_model, test_connection,
                               request_auth, use_integration, validate_endpoint_url)
 from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
+                        CountyWeatherSnapshot,
                         AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction, IdentityVerification,
                         GuestAccessPolicy,
                         InAppNotification, ModelTrainingJob, ModelVersion,
@@ -44,7 +47,8 @@ from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, A
                         ResearchDataset,
                         ProviderState, RefreshSession, User, WeatherForecast,
                         WeatherSnapshot, utcnow)
-from app.providers.open_meteo import ATTRIBUTION, PROVIDER_NAME, ProviderUnavailable, fetch_forecast
+from app.providers.open_meteo import (ATTRIBUTION, PROVIDER_NAME, ProviderUnavailable,
+                                      fetch_county_forecasts, fetch_forecast)
 from app.providers.geocoding import reverse_location, search_locations
 from app.providers.glofas import (ATTRIBUTION as RIVER_ATTRIBUTION,
                                   PROVIDER_NAME as RIVER_PROVIDER_NAME,
@@ -54,7 +58,7 @@ from app.providers.notifications import (NotificationProviderError, send_sms,
 from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
                          AgriculturePredictionCreate, AgriculturePredictionPublic,
                          AlertCreate, AiProviderConnectionRequest, ApiIntegrationUpdate, ApiMessage, AuthResponse,
-                         CropScanPublic, CustomApiCreate, EmailTokenRequest,
+                         CropScanPublic, CropScanReanalyzeRequest, CustomApiCreate, EmailTokenRequest,
                          FarmBoundaryUpdate, FarmCreate, FarmMediaPublic, FarmPublic,
                          LivestockAnimalCreate, LivestockAnimalPublic,
                          LivestockAssessmentCreate, LivestockAssessmentPublic,
@@ -979,6 +983,43 @@ async def delete_location(location_id: int, user: User = Depends(get_current_use
     return ApiMessage(message="Monitoring location removed.")
 
 
+@app.get("/api/v1/weather/counties")
+async def county_weather_readings(request: Request, user: User = Depends(get_current_user),
+                                 db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "county-weather-readings", limit=6, window_seconds=60)
+    cached = list(db.scalars(select(CountyWeatherSnapshot)).all())
+    warning = "Each reading is a forecast-model estimate at one representative point per county, not a county-wide gauge measurement or flood warning."
+    if county_snapshot_is_fresh(cached, len(KENYA_COUNTY_POINTS)):
+        return county_weather_response(cached, status="fresh", attribution=ATTRIBUTION, warning=warning)
+    integration = _api_record(db, "open_meteo")
+    use_integration(integration, "county_weather_readings")
+    try:
+        rows = await fetch_county_forecasts(KENYA_COUNTY_POINTS, endpoint_url=integration.endpoint_url)
+    except ProviderUnavailable as error:
+        append_log(db, integration, "county_weather_readings", "failure",
+                   detail={"message": "County weather provider request failed."})
+        state = db.get(ProviderState, PROVIDER_NAME) or ProviderState(name=PROVIDER_NAME)
+        state.state = "degraded" if cached else "unavailable"
+        state.last_failure_at = utcnow()
+        state.last_error = "County forecast request failed; error details withheld from API response."
+        db.add(state)
+        db.commit()
+        if cached:
+            return county_weather_response(cached, status="stale", attribution=ATTRIBUTION,
+                                           warning=f"The latest refresh failed. Showing saved readings. {warning}")
+        raise HTTPException(status_code=502, detail="County weather readings are temporarily unavailable.") from error
+    records = store_county_weather(db, rows)
+    append_log(db, integration, "county_weather_readings", "success", status_code=200,
+               detail={"county_count": len(rows)})
+    state = db.get(ProviderState, PROVIDER_NAME) or ProviderState(name=PROVIDER_NAME)
+    state.state = "healthy"
+    state.last_success_at = utcnow()
+    state.last_error = None
+    db.add(state)
+    db.commit()
+    return county_weather_response(records, status="fresh", attribution=ATTRIBUTION, warning=warning)
+
+
 @app.post("/api/v1/locations/{location_id}/weather/refresh", response_model=WeatherBundle)
 async def refresh_weather(location_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     location = _owned_location(db, location_id, user)
@@ -1371,7 +1412,7 @@ async def admin_overview(user: User = Depends(require_roles(*ADMIN_ROLES + ("MON
                        ModelVersion.dataset_fingerprint, ModelVersion.created_at
                    )).order_by(ModelVersion.created_at.desc()).limit(20)).all()],
         "queued_training_jobs": db.scalar(select(func.count(ModelTrainingJob.id)).where(ModelTrainingJob.status == "queued")) or 0,
-        "prediction_engine": "no validated model deployed",
+        "prediction_engine": "no validated flood-event model deployed",
     }
 
 
@@ -1687,12 +1728,14 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
         record.extra_config = {"provider_mode": "gemini" if payload.provider == "gemini" else "openai_compatible", "provider_name": provider_name,
                               "model_id": model_id}
         record.enabled = True
-        # Connecting a provider is not clinical/agricultural validation. Farmer output stays gated.
+        # Provider connection does not grant reviewed-model status; consented preliminary calls remain separate.
         record.validated_for_farmers = False
         record.validation_reference = None
-        record.health_status = "awaiting_model_validation"
+        # Model discovery proves that the provider accepted the key and listed models.
+        # It does not prove image/text inference quality or local agricultural validation.
+        record.health_status = "provider_connected"
         record.last_error = None
-        record.last_checked_at = None
+        record.last_checked_at = now
         record.last_success_at = None
         record.updated_by_id = actor.id
         record.updated_at = now
@@ -1701,7 +1744,7 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
                                  "model_id": model_id, "credentials_changed": True,
                                  "enabled": True, "validated_for_farmers": False}))
         configured.append({"key": key, "name": record.display_name,
-                           "status": "awaiting_model_validation"})
+                           "status": "provider_connected"})
     _audit(db, actor.id, "api_integration.ai_provider_configured", "api_provider", payload.provider,
            {"provider": provider_name, "model_id": model_id,
             "modules_configured": list(model_keys), "credential_changed": True,
@@ -1709,7 +1752,7 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
     db.commit()
     return {"provider": provider_name, "model_id": model_id,
             "modules_configured": configured,
-            "message": "Provider credentials were encrypted and saved across the three AI modules. Farmer-facing outputs remain blocked until each model passes review."}
+            "message": "The provider accepted the key and returned its model catalogue. Consent-based preliminary crop, livestock and farm advisory requests can now run. This does not validate a local disease/yield model or permit yield estimates."}
 
 
 @app.get("/api/v1/admin/access-settings")
@@ -2124,10 +2167,10 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
     record.validation_reference = payload.validation_reference.strip() if payload.validation_reference else None
     record.updated_by_id = actor.id
     if record.key in {"crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai"} and record.enabled and not record.validated_for_farmers:
-        record.health_status = "awaiting_model_validation"
+        record.health_status = "configured"
     elif not record.enabled:
         record.health_status = "disabled"
-    elif connection_settings_changed or record.health_status == "awaiting_model_validation":
+    elif connection_settings_changed:
         record.health_status = "configured"
         record.last_checked_at = None
         record.last_success_at = None
@@ -2190,11 +2233,17 @@ async def test_api_integration(integration_key: str,
     try:
         status_code, duration_ms = await test_connection(record, item)
         append_log(db, record, "connection.test", "success", status_code=status_code,
-                   duration_ms=duration_ms, detail={"message": "Read-only connection check succeeded."})
+                   duration_ms=duration_ms, detail={"message": ("Provider model catalogue responded; this does not validate model inference or agricultural accuracy."
+                       if item.get("integration_kind") == "model" else "Read-only connection check succeeded.")})
+        if item.get("integration_kind") == "model":
+            record.health_status = "provider_connected"
         _audit(db, actor.id, "api_integration.tested", "api_integration", record.key,
                {"outcome": "success", "status_code": status_code})
         db.commit()
-        return {"key": record.key, "status": "healthy", "http_status": status_code,
+        return {"key": record.key,
+                "status": "provider_connected" if item.get("integration_kind") == "model" else "healthy",
+                "health_scope": "model catalogue only; use inference test to verify the actual model" if item.get("integration_kind") == "model" else "provider request",
+                "http_status": status_code,
                 "duration_ms": duration_ms, "tested_at": record.last_checked_at}
     except HTTPException as error:
         elapsed = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
@@ -2212,6 +2261,88 @@ async def test_api_integration(integration_key: str,
                {"outcome": "failure", "error_type": type(error).__name__})
         db.commit()
         raise HTTPException(status_code=502, detail="Connection test failed. Check the endpoint and credentials.") from error
+
+
+@app.post("/api/v1/admin/api-integrations/{integration_key}/inference-test")
+async def test_model_inference(integration_key: str, request: Request,
+                               actor: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    """Exercise a model's real FLOOD GATE request contract with synthetic, non-user data."""
+    tasks = {
+        "crop_disease_ai": "crop_disease_scan",
+        "livestock_triage_ai": "livestock_health_triage",
+        "farm_prediction_ai": "farm_prediction",
+    }
+    task = tasks.get(integration_key)
+    if not task:
+        raise HTTPException(status_code=404, detail="Inference tests are available only for FLOOD GATE model integrations.")
+    await enforce_rate_limit(request, f"model-inference-test:{actor.id}", limit=5, window_seconds=3600)
+    ensure_catalog(db)
+    record = db.get(ApiIntegration, integration_key)
+    if not record or not _model_is_configured(record):
+        raise HTTPException(status_code=409, detail="Configure and enable this model integration before testing inference.")
+
+    image_data = None
+    image_type = None
+    if task == "crop_disease_scan":
+        probe = Image.new("RGB", (256, 192), "#f2f7ef")
+        draw = ImageDraw.Draw(probe)
+        draw.ellipse((64, 25, 192, 166), fill="#63a66d", outline="#2c7040", width=4)
+        draw.line((78, 149, 177, 50), fill="#d7edc8", width=5)
+        buffer = io.BytesIO()
+        probe.save(buffer, format="PNG")
+        image_data = buffer.getvalue()
+        image_type = "image/png"
+        fields = {"crop_type": "synthetic model contract test", "notes": "Synthetic illustration, not a crop photo.",
+                  "country_code": "KE", "probe_only": True}
+    elif task == "livestock_health_triage":
+        fields = {"species": "cattle", "symptoms": "No animal symptoms supplied; synthetic provider contract test only.",
+                  "duration": None, "country_code": "KE", "probe_only": True}
+    else:
+        fields = {"farm": {"county": "Nairobi", "latitude": -1.286, "longitude": 36.817,
+                           "area_hectares": None},
+                  "crop_type": "synthetic contract test", "planting_date": None,
+                  "soil_type": None, "irrigation_method": None,
+                  "weather_provider_forecast": [], "weather_source": "unavailable",
+                  "model_validated_for_farmers": False, "probe_only": True}
+
+    started = datetime.now(timezone.utc)
+    try:
+        _, duration_ms = await run_model(
+            record, task, fields, image_data, image_type,
+            allow_preliminary_crop_screen=task == "crop_disease_scan",
+            allow_preliminary_livestock_triage=task == "livestock_health_triage",
+            allow_preliminary_farm_advisory=task == "farm_prediction",
+        )
+        append_log(db, record, "model.inference_contract_test", "success", status_code=200,
+                   duration_ms=duration_ms,
+                   detail={"task": task, "synthetic_input": True, "result_content_returned": False})
+        _audit(db, actor.id, "api_integration.inference_tested", "api_integration", record.key,
+               {"outcome": "success", "task": task, "synthetic_input": True})
+        db.commit()
+        return {"key": record.key, "task": task, "status": "inference_ready",
+                "contract_valid": True, "duration_ms": duration_ms,
+                "tested_at": record.last_checked_at,
+                "message": "The provider completed a FLOOD GATE inference request with synthetic data. This does not validate agricultural accuracy or authorize a diagnosis or yield estimate."}
+    except HTTPException as error:
+        elapsed = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+        append_log(db, record, "model.inference_contract_test", "failure",
+                   status_code=error.status_code, duration_ms=elapsed,
+                   detail={"task": task, "synthetic_input": True, "message": error.detail})
+        _audit(db, actor.id, "api_integration.inference_tested", "api_integration", record.key,
+               {"outcome": "failure", "task": task, "status_code": error.status_code})
+        db.commit()
+        raise
+    except Exception as error:
+        elapsed = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+        append_log(db, record, "model.inference_contract_test", "failure",
+                   duration_ms=elapsed,
+                   detail={"task": task, "synthetic_input": True,
+                           "message": f"Inference test failed ({type(error).__name__})."})
+        _audit(db, actor.id, "api_integration.inference_tested", "api_integration", record.key,
+               {"outcome": "failure", "task": task, "error_type": type(error).__name__})
+        db.commit()
+        raise HTTPException(status_code=502, detail="The provider did not return valid FLOOD GATE model output. Check its model and inference logs.") from error
 
 
 @app.get("/api/v1/admin/api-integrations/usage")
@@ -2243,6 +2374,17 @@ async def api_integration_logs(integration_key: str | None = None,
 def _model_is_ready(record: ApiIntegration | None) -> bool:
     return bool(record and record.enabled and record.validated_for_farmers and
                 record.endpoint_url and (record.auth_type == "none" or record.secret_ciphertext))
+
+
+def _model_is_configured(record: ApiIntegration | None) -> bool:
+    return bool(record and record.enabled and record.endpoint_url and
+                (record.auth_type == "none" or record.secret_ciphertext))
+
+
+def _crop_model_is_configured(record: ApiIntegration | None) -> bool:
+    """Configured means usable for a preliminary photo screen, not approved for diagnosis."""
+    return bool(record and record.enabled and record.endpoint_url and
+                (record.auth_type == "none" or record.secret_ciphertext))
 
 
 def _safe_model_conditions(response: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
@@ -2345,17 +2487,18 @@ async def submit_crop_scan(
         raise HTTPException(status_code=429, detail="The crop scanner allows up to 10 photos per account each day.")
     scan = CropScan(owner_id=user.id, farm_id=farm_id, crop_type=crop_type.strip(),
                     notes=(notes or "").strip() or None, image_mime_type=image_type,
-                    image_data=content, status="pending_model")
+                    image_data=content, status="consent_not_given")
     db.add(scan)
     db.flush()
     model = db.get(ApiIntegration, "crop_disease_ai")
-    if consent_to_model and _model_is_ready(model):
+    if consent_to_model and _crop_model_is_configured(model):
         try:
             response, duration = await run_model(model, "crop_disease_scan",
                                                  {"crop_type": scan.crop_type, "notes": scan.notes,
                                                   "country_code": "KE",
                                                   "reviewed_learning_examples": _approved_learning_examples(db, "crop_scan")},
-                                                 content, image_type)
+                                                 content, image_type,
+                                                 allow_preliminary_crop_screen=True)
             conditions, version = _safe_model_conditions(response)
             scan.status = "preliminary_model_screen" if conditions else "model_uncertain"
             scan.result = {"possible_conditions": conditions, "review_required": True,
@@ -2371,11 +2514,76 @@ async def submit_crop_scan(
             scan.result = {"message": "The configured model could not complete this scan. No diagnosis was produced."}
             _integration_event(db, model, "crop_disease_scan", "failure",
                                {"scan_id": scan.id, "message": error.detail}, status_code=error.status_code)
-    elif model and model.enabled and not model.validated_for_farmers:
-        scan.status = "awaiting_model_validation"
-        scan.result = {"message": "The model has not passed the required review for farmer-facing results."}
+        except Exception as error:
+            scan.status = "model_unavailable"
+            scan.result = {"message": "The configured model could not complete this scan. No diagnosis was produced."}
+            _integration_event(db, model, "crop_disease_scan", "failure",
+                               {"scan_id": scan.id, "message": f"Model request failed ({type(error).__name__})."})
+    elif not consent_to_model:
+        scan.status = "consent_not_given"
+        scan.result = {"message": "Photo saved privately. Choose the re-run action to send it to the configured model."}
+    else:
+        scan.status = "model_not_configured"
+        scan.result = {"message": "No enabled crop image model is configured. Ask an administrator to configure the crop screening service."}
     _audit(db, user.id, "crop_scan.submitted", "crop_scan", scan.id,
            {"crop_type": scan.crop_type, "model_status": scan.status})
+    db.commit()
+    db.refresh(scan)
+    return scan
+
+
+@app.post("/api/v1/agriculture/crop-scans/{scan_id}/reanalyze", response_model=CropScanPublic)
+async def reanalyze_crop_scan(
+    scan_id: int,
+    payload: CropScanReanalyzeRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not payload.consent_to_model:
+        raise HTTPException(status_code=422, detail="Consent is required before sending this crop photo to the model.")
+    await enforce_rate_limit(request, f"crop-reanalyze:{user.id}", limit=10, window_seconds=3600)
+    scan = db.scalar(select(CropScan).where(CropScan.id == scan_id, CropScan.owner_id == user.id))
+    if not scan:
+        raise HTTPException(status_code=404, detail="Crop scan not found.")
+    model = db.get(ApiIntegration, "crop_disease_ai")
+    if not _crop_model_is_configured(model):
+        scan.status = "model_not_configured"
+        scan.result = {"message": "No enabled crop image model is configured. Ask an administrator to configure the crop screening service."}
+        db.commit()
+        db.refresh(scan)
+        return scan
+    try:
+        response, duration = await run_model(
+            model, "crop_disease_scan",
+            {"crop_type": scan.crop_type, "notes": scan.notes, "country_code": "KE",
+             "reviewed_learning_examples": _approved_learning_examples(db, "crop_scan")},
+            scan.image_data, scan.image_mime_type, allow_preliminary_crop_screen=True)
+        conditions, version = _safe_model_conditions(response)
+        scan.status = "preliminary_model_screen" if conditions else "model_uncertain"
+        scan.result = {"possible_conditions": conditions, "review_required": True,
+                       "guidance": [
+                           "This is an AI-assisted screening result, not a diagnosis.",
+                           "Take clear photos of both sides of the leaf and note when symptoms began.",
+                           "Ask a county agricultural extension officer to review uncertain or worsening symptoms.",
+                           "Do not apply a pesticide or dosage based on this screen.",
+                       ]}
+        scan.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
+        scan.model_version = version
+        _integration_event(db, model, "crop_disease_scan", "success", {"scan_id": scan.id},
+                           duration_ms=duration, status_code=200)
+    except HTTPException as error:
+        scan.status = "model_unavailable"
+        scan.result = {"message": "The configured model could not complete this scan. No diagnosis was produced."}
+        _integration_event(db, model, "crop_disease_scan", "failure",
+                           {"scan_id": scan.id, "message": error.detail}, status_code=error.status_code)
+    except Exception as error:
+        scan.status = "model_unavailable"
+        scan.result = {"message": "The configured model could not complete this scan. No diagnosis was produced."}
+        _integration_event(db, model, "crop_disease_scan", "failure",
+                           {"scan_id": scan.id, "message": f"Model request failed ({type(error).__name__})."})
+    _audit(db, user.id, "crop_scan.reanalyzed", "crop_scan", scan.id,
+           {"status": scan.status, "consent_to_model": True})
     db.commit()
     db.refresh(scan)
     return scan
@@ -2489,24 +2697,28 @@ async def submit_livestock_assessment(
     db.add(assessment)
     db.flush()
     model = db.get(ApiIntegration, "livestock_triage_ai")
-    if consent_to_model and _model_is_ready(model):
+    if consent_to_model and _model_is_configured(model):
         try:
             response, duration_ms = await run_model(
                 model, "livestock_health_triage",
                 {"species": assessment.species, "symptoms": assessment.symptoms,
                  "duration": assessment.duration, "country_code": "KE",
+                 "preliminary_only": not model.validated_for_farmers,
                  "reviewed_learning_examples": _approved_learning_examples(db, "livestock_assessment")},
-                image_data, image_type,
+                image_data, image_type, allow_preliminary_livestock_triage=True,
             )
             conditions, version = _safe_model_conditions(response)
             urgency = str(response.get("urgency", "review")).lower()
             if urgency not in {"urgent", "soon", "routine", "review"}:
                 urgency = "review"
             assessment.urgency = "urgent" if red_flag or urgency == "urgent" else urgency
-            assessment.status = "preliminary_model_screen" if conditions else "model_uncertain"
+            assessment.status = ("model_uncertain" if not conditions else
+                                 "preliminary_model_screen" if not model.validated_for_farmers else
+                                 "validated_model_screen")
             assessment.result = {"possible_conditions": conditions, "red_flag_detected": red_flag,
                                  "guidance": assessment.result["guidance"],
-                                 "review_required": True}
+                                 "review_required": True,
+                                 "model_validation": "preliminary" if not model.validated_for_farmers else "reviewed"}
             assessment.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             assessment.model_version = version
             _integration_event(db, model, "livestock_health_triage", "success",
@@ -2517,6 +2729,19 @@ async def submit_livestock_assessment(
             _integration_event(db, model, "livestock_health_triage", "failure",
                                {"assessment_id": assessment.id, "message": error.detail},
                                status_code=error.status_code)
+        except Exception as error:
+            assessment.result = {**assessment.result,
+                                 "model_message": "The configured model could not complete this screening. No diagnosis was produced."}
+            _integration_event(db, model, "livestock_health_triage", "failure",
+                               {"assessment_id": assessment.id,
+                                "message": f"Model request failed ({type(error).__name__})."})
+    elif consent_to_model:
+        assessment.status = "model_not_configured"
+        assessment.result = {**assessment.result,
+                             "model_message": "No enabled livestock screening model is configured. The symptom record and urgent-sign check were saved."}
+    else:
+        assessment.result = {**assessment.result,
+                             "model_message": "AI screening was not run because consent was not given. The symptom record and urgent-sign check were saved."}
     _audit(db, user.id, "livestock.assessment_submitted", "livestock_health_assessment",
            assessment.id, {"species": assessment.species, "urgency": assessment.urgency,
                            "model_status": assessment.status})
@@ -2575,9 +2800,13 @@ async def create_livestock_care_record(animal_id: int, payload: LivestockCareRec
 async def agriculture_prediction_status(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     model = db.get(ApiIntegration, "farm_prediction_ai")
     ready = _model_is_ready(model)
-    return {"available": ready, "model_name": model.display_name if model else "Agricultural Prediction Service",
-            "status": "ready" if ready else "not_configured_or_not_validated",
-            "message": "Farm predictions require an enabled model reviewed for farmer-facing use. FLOOD GATE will not estimate yield without one."}
+    configured = _model_is_configured(model)
+    return {"available": ready, "preliminary_available": configured,
+            "model_name": model.display_name if model else "Agricultural Prediction Service",
+            "status": "reviewed_model_ready" if ready else "preliminary_advisory_only" if configured else "model_not_configured",
+            "message": ("A reviewed model is configured. Quantitative yield estimates still depend on complete local inputs." if ready else
+                        "The connected AI provider can return a consented preliminary farm advisory. FLOOD GATE suppresses yield estimates until a locally evaluated model is reviewed." if configured else
+                        "No enabled farm AI provider is configured. Save farm records and weather forecasts remain available; model output needs an administrator-configured service.")}
 
 
 @app.post("/api/v1/agriculture/predictions", response_model=AgriculturePredictionPublic,
@@ -2601,45 +2830,75 @@ async def create_agriculture_prediction(payload: AgriculturePredictionCreate,
     prediction = AgriculturePrediction(owner_id=user.id, farm_id=farm.id,
                                        crop_type=crop_type, planting_date=payload.planting_date,
                                        soil_type=payload.soil_type, irrigation_method=payload.irrigation_method,
-                                       status="model_unavailable", result=None)
+                                       status="consent_not_given" if not payload.consent_to_model else "model_not_configured",
+                                       result={"message": "Farm details were saved. Give consent to send the farm location and inputs to the configured AI provider."} if not payload.consent_to_model else {"message": "No enabled farm AI provider is configured. No estimate was produced."})
     db.add(prediction)
     db.flush()
     model = db.get(ApiIntegration, "farm_prediction_ai")
-    if _model_is_ready(model):
-        nearest = db.scalars(select(MonitoredLocation).where(MonitoredLocation.owner_id == user.id,
-                                                             MonitoredLocation.is_active.is_(True))).all()
-        site = min(nearest, key=lambda row: (row.latitude - farm.latitude) ** 2 + (row.longitude - farm.longitude) ** 2) if nearest else None
+    if payload.consent_to_model and _model_is_configured(model):
         weather_rows = []
-        if site:
-            weather_rows = list(db.scalars(select(WeatherForecast).where(
-                WeatherForecast.location_id == site.id, WeatherForecast.valid_at >= utcnow()
-            ).order_by(WeatherForecast.valid_at).limit(72)).all())
+        weather_source = "unavailable"
+        weather_integration = db.get(ApiIntegration, "open_meteo")
+        try:
+            ensure_catalog(db)
+            weather_integration = db.get(ApiIntegration, "open_meteo")
+            use_integration(weather_integration, "weather_forecast")
+            weather = await fetch_forecast(farm.latitude, farm.longitude,
+                                           endpoint_url=weather_integration.endpoint_url)
+            weather_rows = [{"valid_at": row["valid_at"].isoformat() if hasattr(row["valid_at"], "isoformat") else str(row["valid_at"]),
+                             "rainfall_mm": row.get("precipitation_mm"),
+                             "rain_probability_pct": row.get("precipitation_probability"),
+                             "temperature_c": row.get("temperature_c"),
+                             "humidity_pct": row.get("relative_humidity_pct")}
+                            for row in weather.get("hourly", [])[:72]]
+            weather_source = "Open-Meteo forecast queried at the saved farm coordinates"
+            append_log(db, weather_integration, "farm_prediction_weather_context", "success",
+                       status_code=200, detail={"prediction_id": prediction.id, "farm_id": farm.id})
+        except Exception as error:
+            append_log(db, weather_integration, "farm_prediction_weather_context", "failure",
+                       detail={"prediction_id": prediction.id,
+                               "message": f"Farm-coordinate forecast unavailable ({type(error).__name__})."})
         model_input = {"farm": {"county": farm.county, "latitude": farm.latitude,
                                 "longitude": farm.longitude, "area_hectares": farm.area_hectares},
                        "crop_type": crop_type, "planting_date": payload.planting_date.isoformat() if payload.planting_date else None,
                        "soil_type": payload.soil_type, "irrigation_method": payload.irrigation_method,
-                       "weather_provider_forecast": [{"valid_at": row.valid_at.isoformat(),
-                           "rainfall_mm": row.precipitation_mm, "temperature_c": row.temperature_c,
-                           "humidity_pct": row.relative_humidity_pct} for row in weather_rows],
-                       "weather_source": "stored provider forecast" if weather_rows else "unavailable"}
+                       "weather_provider_forecast": weather_rows,
+                       "weather_source": weather_source,
+                       "model_validated_for_farmers": bool(model.validated_for_farmers)}
         model_input["reviewed_learning_examples"] = _approved_learning_examples(db, "farm_prediction")
         try:
-            response, duration_ms = await run_model(model, "farm_prediction", model_input, None, None)
+            response, duration_ms = await run_model(
+                model, "farm_prediction", model_input, None, None,
+                allow_preliminary_farm_advisory=True)
             raw = response["prediction"]
             prediction.result = _safe_prediction_result(raw)
-            prediction.status = "preliminary_model_prediction" if prediction.result else "model_uncertain"
+            if not model.validated_for_farmers:
+                prediction.result.pop("yield_estimate", None)
+                prediction.result.pop("yield_range", None)
+            prediction.status = ("model_uncertain" if not prediction.result else
+                                 "preliminary_model_advisory" if not model.validated_for_farmers else
+                                 "validated_model_prediction")
             if not prediction.result:
-                prediction.result = {"message": "The model response did not include a supported estimate or advisory. No prediction was produced."}
+                prediction.result = {"message": "The model response did not include a supported advisory. No estimate was produced."}
+            else:
+                prediction.result["weather_source"] = weather_source
+                prediction.result["model_validation"] = "preliminary; no yield estimate allowed" if not model.validated_for_farmers else "reviewed"
             prediction.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             prediction.model_version = str(response.get("model_version", ""))[:120] or None
             _integration_event(db, model, "farm_prediction", "success",
                                {"prediction_id": prediction.id}, duration_ms=duration_ms, status_code=200)
         except HTTPException as error:
             prediction.status = "model_unavailable"
-            prediction.result = {"message": "The configured model could not return a prediction. No estimate was produced."}
+            prediction.result = {"message": "The configured model could not return an advisory. No estimate was produced."}
             _integration_event(db, model, "farm_prediction", "failure",
                                {"prediction_id": prediction.id, "message": error.detail},
                                status_code=error.status_code)
+        except Exception as error:
+            prediction.status = "model_unavailable"
+            prediction.result = {"message": "The configured model could not return an advisory. No estimate was produced."}
+            _integration_event(db, model, "farm_prediction", "failure",
+                               {"prediction_id": prediction.id,
+                                "message": f"Model request failed ({type(error).__name__})."})
     _audit(db, user.id, "agriculture.prediction_requested", "agriculture_prediction", prediction.id,
            {"farm_id": farm.id, "crop_type": crop_type, "status": prediction.status})
     db.commit()

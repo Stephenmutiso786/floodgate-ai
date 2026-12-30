@@ -296,12 +296,17 @@ class CropScanPublic(BaseModel):
     created_at: datetime
 
 
+class CropScanReanalyzeRequest(BaseModel):
+    consent_to_model: bool = Field(..., description="Explicitly consent to sending the stored crop photo to the configured model.")
+
+
 class AgriculturePredictionCreate(BaseModel):
     farm_id: int = Field(gt=0)
     crop_type: str | None = Field(default=None, max_length=80)
     planting_date: date | None = None
     soil_type: str | None = Field(default=None, max_length=100)
     irrigation_method: str | None = Field(default=None, max_length=100)
+    consent_to_model: bool = Field(default=False, description="Explicitly consent to sending farm details and coordinates to the configured model provider.")
 
 
 class AgriculturePredictionPublic(BaseModel):

@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 from sqlalchemy import select
 
-from app.integrations import ensure_catalog
+from app.integrations import append_log, ensure_catalog
 from app.models import ApiIntegration, NotificationDelivery, User
 from tests.conftest import register
 
@@ -498,24 +498,41 @@ def test_research_dataset_registration_and_training_queue_are_role_protected(api
     asyncio.run(scenario())
 
 
-def test_approving_a_model_clears_the_awaiting_status(api_app):
+def test_configured_ai_adapters_can_run_logged_synthetic_inference(api_app, monkeypatch):
+    async def fake_run_model(*args, **kwargs):
+        return {"synthetic_probe": True}, 12
+
+    monkeypatch.setattr("app.main.run_model", fake_run_model)
+
     async def scenario():
         async with client_for(api_app) as client:
             created = await register(client)
+            headers = {"Authorization": f"Bearer {created['access_token']}"}
             with api_app.state.test_session_factory() as db:
-                ensure_catalog(db)
                 db.get(User, created["user"]["id"]).role = "SUPER_ADMIN"
-                record = db.get(ApiIntegration, "crop_disease_ai")
-                record.enabled = True
-                record.auth_type = "none"
-                record.endpoint_url = "https://example.com/model"
-                record.health_status = "awaiting_model_validation"
+                ensure_catalog(db)
+                keys = ("crop_disease_ai", "livestock_triage_ai", "farm_prediction_ai")
+                for key in keys:
+                    record = db.get(ApiIntegration, key)
+                    record.enabled = True
+                    record.auth_type = "none"
+                    record.endpoint_url = "https://models.example.org/v1"
+                    record.extra_config = {"provider_mode": "openai_compatible", "model_id": "test-model"}
                 db.commit()
-            response = await client.put(
-                "/api/v1/admin/api-integrations/crop_disease_ai",
-                headers={"Authorization": f"Bearer {created['access_token']}"},
-                json={"endpoint_url": "https://example.com/model", "auth_type": "none", "enabled": True,
-                      "validated_for_farmers": True, "validation_reference": "Field review 2026-12"})
-            assert response.status_code == 200, response.text
-            assert response.json()["health_status"] == "configured"
+
+            for key in keys:
+                response = await client.post(
+                    f"/api/v1/admin/api-integrations/{key}/inference-test", headers=headers)
+                assert response.status_code == 200, response.text
+                assert response.json()["status"] == "inference_ready"
+                assert response.json()["contract_valid"] is True
+
+            with api_app.state.test_session_factory() as db:
+                for key in keys:
+                    record = db.get(ApiIntegration, key)
+                    assert record.health_status == "inference_ready"
+                    append_log(db, record, "connection.test", "success", status_code=200)
+                    assert record.health_status == "inference_ready"
+                db.commit()
+
     asyncio.run(scenario())

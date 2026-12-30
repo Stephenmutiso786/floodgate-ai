@@ -1,0 +1,237 @@
+[
+  {
+    "county": "Turkana",
+    "latitude": 3.41299,
+    "longitude": 35.43494
+  },
+  {
+    "county": "Marsabit",
+    "latitude": 2.98047,
+    "longitude": 37.56794
+  },
+  {
+    "county": "Mandera",
+    "latitude": 3.43844,
+    "longitude": 40.73678
+  },
+  {
+    "county": "Wajir",
+    "latitude": 1.8098,
+    "longitude": 40.03356
+  },
+  {
+    "county": "West Pokot",
+    "latitude": 1.72733,
+    "longitude": 35.24306
+  },
+  {
+    "county": "Samburu",
+    "latitude": 1.31982,
+    "longitude": 37.11675
+  },
+  {
+    "county": "Isiolo",
+    "latitude": 1.01187,
+    "longitude": 38.53914
+  },
+  {
+    "county": "Baringo",
+    "latitude": 0.67644,
+    "longitude": 35.94033
+  },
+  {
+    "county": "Elgeyo-Marakwet",
+    "latitude": 0.79955,
+    "longitude": 35.53639
+  },
+  {
+    "county": "Trans Nzoia",
+    "latitude": 1.05182,
+    "longitude": 34.95711
+  },
+  {
+    "county": "Bungoma",
+    "latitude": 0.75133,
+    "longitude": 34.63921
+  },
+  {
+    "county": "Garissa",
+    "latitude": -0.48832,
+    "longitude": 40.18079
+  },
+  {
+    "county": "Uasin Gishu",
+    "latitude": 0.53206,
+    "longitude": 35.31858
+  },
+  {
+    "county": "Kakamega",
+    "latitude": 0.40547,
+    "longitude": 34.74399
+  },
+  {
+    "county": "Laikipia",
+    "latitude": 0.32386,
+    "longitude": 36.76251
+  },
+  {
+    "county": "Busia",
+    "latitude": 0.38995,
+    "longitude": 34.19381
+  },
+  {
+    "county": "Meru",
+    "latitude": 0.17172,
+    "longitude": 37.76015
+  },
+  {
+    "county": "Nandi",
+    "latitude": 0.18541,
+    "longitude": 35.11235
+  },
+  {
+    "county": "Siaya",
+    "latitude": -0.05844,
+    "longitude": 34.24721
+  },
+  {
+    "county": "Nakuru",
+    "latitude": -0.46402,
+    "longitude": 36.07634
+  },
+  {
+    "county": "Vihiga",
+    "latitude": 0.07822,
+    "longitude": 34.72189
+  },
+  {
+    "county": "Nyandarua",
+    "latitude": -0.31806,
+    "longitude": 36.47793
+  },
+  {
+    "county": "Tharaka",
+    "latitude": -0.19902,
+    "longitude": 37.8717
+  },
+  {
+    "county": "Kericho",
+    "latitude": -0.24373,
+    "longitude": 35.33662
+  },
+  {
+    "county": "Kisumu",
+    "latitude": -0.16841,
+    "longitude": 34.83464
+  },
+  {
+    "county": "Nyeri",
+    "latitude": -0.34308,
+    "longitude": 36.9538
+  },
+  {
+    "county": "Tana River",
+    "latitude": -1.55716,
+    "longitude": 39.41218
+  },
+  {
+    "county": "Kitui",
+    "latitude": -1.4859,
+    "longitude": 38.40585
+  },
+  {
+    "county": "Kirinyaga",
+    "latitude": -0.52229,
+    "longitude": 37.31862
+  },
+  {
+    "county": "Embu",
+    "latitude": -0.60133,
+    "longitude": 37.62515
+  },
+  {
+    "county": "Homa Bay",
+    "latitude": -0.541,
+    "longitude": 34.36035
+  },
+  {
+    "county": "Bomet",
+    "latitude": -0.69151,
+    "longitude": 35.28134
+  },
+  {
+    "county": "Nyamira",
+    "latitude": -0.6424,
+    "longitude": 34.96482
+  },
+  {
+    "county": "Narok",
+    "latitude": -1.25395,
+    "longitude": 35.57534
+  },
+  {
+    "county": "Kisii",
+    "latitude": -0.77313,
+    "longitude": 34.77614
+  },
+  {
+    "county": "Murang'a",
+    "latitude": -0.80886,
+    "longitude": 37.03113
+  },
+  {
+    "county": "Migori",
+    "latitude": -0.9904,
+    "longitude": 34.36383
+  },
+  {
+    "county": "Kiambu",
+    "latitude": -1.06675,
+    "longitude": 36.81968
+  },
+  {
+    "county": "Machakos",
+    "latitude": -1.28982,
+    "longitude": 37.4057
+  },
+  {
+    "county": "Kajiado",
+    "latitude": -2.12063,
+    "longitude": 36.90913
+  },
+  {
+    "county": "Nairobi",
+    "latitude": -1.29275,
+    "longitude": 36.8644
+  },
+  {
+    "county": "Makueni",
+    "latitude": -2.16621,
+    "longitude": 37.79972
+  },
+  {
+    "county": "Lamu",
+    "latitude": -2.0396,
+    "longitude": 40.76624
+  },
+  {
+    "county": "Kilifi",
+    "latitude": -3.17316,
+    "longitude": 39.68314
+  },
+  {
+    "county": "Taita Taveta",
+    "latitude": -3.43245,
+    "longitude": 38.41808
+  },
+  {
+    "county": "Kwale",
+    "latitude": -4.13897,
+    "longitude": 39.15156
+  },
+  {
+    "county": "Mombasa",
+    "latitude": -4.0188,
+    "longitude": 39.66224
+  }
+]

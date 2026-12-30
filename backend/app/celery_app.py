@@ -17,6 +17,10 @@ celery_app.conf.update(
             "task": "app.tasks.refresh_monitored_locations",
             "schedule": 900.0,
         },
+        "refresh-all-county-weather-every-15-minutes": {
+            "task": "app.tasks.refresh_county_weather",
+            "schedule": 900.0,
+        },
         "refresh-modelled-river-discharge-daily": {
             "task": "app.tasks.refresh_river_discharge",
             "schedule": 86400.0,

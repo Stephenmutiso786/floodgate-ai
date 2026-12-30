@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { MapContainer, TileLayer, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet';
+import { MapContainer, TileLayer, WMSTileLayer, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet';
 import {
   Activity, Bell, CloudRain, Compass, Download, Droplets, Gauge, Globe2, Leaf,
   LocateFixed, LogOut, MapPin, Menu, Moon, Plus, RefreshCw, ShieldAlert, Sun,
@@ -30,7 +30,7 @@ const PORTAL_NAV = {
     { page: 'Livestock Health', label: 'Livestock health', icon: Activity },
     { page: 'Farm Predictions', label: 'Farm predictions', icon: Gauge },
     { page: 'Community reports', label: 'Report flooding', icon: Waves },
-    { page: 'My farms', label: 'My farms', icon: Leaf },
+    { page: 'My farms', label: 'Farm map & records', icon: Leaf },
     { page: 'Alerts', label: 'Alerts & preferences', icon: Bell },
     { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
@@ -76,6 +76,20 @@ function MapPick({ onPick }) {
   return null;
 }
 
+function MapSizeWatcher() {
+  const map = useMap();
+  useEffect(() => {
+    const container = map.getContainer();
+    const resize = () => window.requestAnimationFrame(() => map.invalidateSize({ pan: false }));
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+    observer?.observe(container);
+    window.addEventListener('orientationchange', resize);
+    const timer = window.setTimeout(resize, 120);
+    return () => { observer?.disconnect(); window.removeEventListener('orientationchange', resize); window.clearTimeout(timer); };
+  }, [map]);
+  return null;
+}
+
 function MapFocus({ locations, center }) {
   const map = useMap();
   useEffect(() => {
@@ -93,16 +107,40 @@ function MapFocus({ locations, center }) {
   return null;
 }
 
-function MapView({ locations, selected, onSelect, onPick, center, markerKind = 'location', alerts = [] }) {
+function MapView({ api, locations, selected, onSelect, onPick, center, markerKind = 'location', alerts = [] }) {
+  const apiRef = useRef(api);
+  apiRef.current = api;
   const [baseMap, setBaseMap] = useState('satellite');
+  const [climateMode, setClimateMode] = useState('rain');
+  const [countyReadings, setCountyReadings] = useState([]);
+  const [countyUpdatedAt, setCountyUpdatedAt] = useState(null);
+  const [countyStatus, setCountyStatus] = useState('loading');
+  const [countyMapUnavailable, setCountyMapUnavailable] = useState(false);
   const [selectedCounty, setSelectedCounty] = useState('');
   const markerColor = markerKind === 'report' ? '#e79a4e' : '#248ebd';
+  useEffect(() => {
+    let alive = true;
+    const refresh = async () => {
+      try {
+        const result = await apiRef.current('/api/v1/weather/counties');
+        if (alive) { setCountyReadings(result.counties || []); setCountyUpdatedAt(result.retrieved_at || null); setCountyStatus(result.status || 'unavailable'); setCountyMapUnavailable(false); }
+      } catch { if (alive) setCountyMapUnavailable(true); }
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 15 * 60 * 1000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, []);
   return <MapContainer center={center || [-0.5, 37.8]} zoom={center ? 9 : 6} scrollWheelZoom className="map">
-    {baseMap === 'satellite' ? <TileLayer attribution="Tiles &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community" url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" /> : <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />}
+    <MapSizeWatcher />
+    {baseMap === 'satellite' ? <TileLayer attribution="Tiles &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community" url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" /> : baseMap === 'nasa' ? <WMSTileLayer url="https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi" layers="VIIRS_SNPP_CorrectedReflectance_TrueColor" format="image/jpeg" transparent={false} version="1.1.1" attribution="NASA GIBS · latest available imagery (not live video)" /> : <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />}
     <MapFocus locations={locations} center={center} />
     {onPick && <MapPick onPick={onPick} />}
-    <KenyaCountyLayer alerts={alerts} selectedCounty={selectedCounty} onSelectCounty={(name) => setSelectedCounty(name)} />
-    <div className="leaflet-top leaflet-right map-style-control"><button type="button" onClick={() => setBaseMap((value) => value === 'satellite' ? 'streets' : 'satellite')}><Layers3 size={14} /> {baseMap === 'satellite' ? 'Satellite' : 'Street map'}</button></div>
+    <KenyaCountyLayer alerts={alerts} readings={countyReadings} climateMode={climateMode} selectedCounty={selectedCounty} onSelectCounty={(name) => setSelectedCounty(name)} />
+    <div className="leaflet-top leaflet-right map-style-control map-layer-control" onClick={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()} onTouchStart={(event) => event.stopPropagation()}>
+      <label><span>Climate layer</span><select aria-label="Map climate layer" value={climateMode} onChange={(event) => setClimateMode(event.target.value)}><option value="rain">Rainfall</option><option value="temperature">Temperature</option><option value="">Off</option></select></label>
+      <button type="button" onClick={() => setBaseMap((value) => value === 'satellite' ? 'streets' : value === 'streets' ? 'nasa' : 'satellite')}><Layers3 size={14} /> {baseMap === 'satellite' ? 'Satellite' : baseMap === 'nasa' ? 'NASA latest' : 'Street map'}</button>
+      <small>County model readings · {countyUpdatedAt ? `${countyStatus} · ${formatDate(countyUpdatedAt)}` : countyMapUnavailable ? 'Unavailable' : <i className="map-loading-skeleton" aria-label="Loading map readings" />}</small>
+    </div>
     {locations.map((location) => <CircleMarker
       key={location.id}
       center={[location.latitude, location.longitude]}
@@ -111,6 +149,11 @@ function MapView({ locations, selected, onSelect, onPick, center, markerKind = '
       eventHandlers={{ click: () => onSelect?.(location.id) }}
     ><Popup><b>{location.name || location.location_name}</b><br />{location.locality || location.county || (markerKind === 'report' ? 'Unverified community report' : 'Saved monitoring location')}<br />{location.latitude.toFixed(4)}, {location.longitude.toFixed(4)}</Popup></CircleMarker>)}
   </MapContainer>;
+}
+
+function VerifiedName({ name, identityStatus, className = '' }) {
+  const verified = String(identityStatus || '').toLowerCase() === 'verified';
+  return <span className={`verified-name ${className}`}>{name}{verified && <img className="identity-verified-badge" src="/brand/identity-verified.svg" alt="Identity verified" title="Identity verified" />}</span>;
 }
 
 function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClose, initialMode = 'login', theme = 'light', setTheme = () => {} }) {
@@ -155,7 +198,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClos
           {mode !== 'reset' && <Field label="Email address" type="email" value={form.email} onChange={(value) => setForm({ ...form, email: value })} required />}
           {!['forgot'].includes(mode) && <label className="field password-field">{mode === 'reset' ? 'New password' : 'Password'}<span className="password-input-wrap"><input type={passwordVisible ? 'text' : 'password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} required minLength={mode === 'register' || mode === 'reset' ? 12 : 1} /><button type="button" className="password-toggle" onClick={() => setPasswordVisible((value) => !value)} aria-label={passwordVisible ? 'Hide password' : 'Show password'} aria-pressed={passwordVisible}>{passwordVisible ? <EyeOff size={17} /> : <Eye size={17} />}</button></span></label>}
           {error && <p className="form-error">{error}</p>}{notice && <p className="form-note">{notice}</p>}
-          <button className="primary full" disabled={busy}>{busy ? 'Please wait…' : mode === 'login' ? 'Sign in' : mode === 'register' ? 'Create account' : mode === 'forgot' ? 'Send reset link' : 'Update password'}</button>
+          <button className="primary full" disabled={busy}>{busy && <i className="button-spinner" />}{mode === 'login' ? 'Sign in' : mode === 'register' ? 'Create account' : mode === 'forgot' ? 'Send reset link' : 'Update password'}</button>
         </form>
         {mode === 'login' && <button className="text-button auth-forgot" onClick={() => { setMode('forgot'); setError(''); }}>Forgot password?</button>}
         {(mode === 'forgot' || mode === 'reset') && <button className="text-button auth-forgot" onClick={() => { setMode('login'); setError(''); }}>Back to sign in</button>}
@@ -205,9 +248,14 @@ export default function App() {
   const refreshPromiseRef = useRef(null);
   const locationResolveRef = useRef(0);
   const postSetupPageRef = useRef('My profile');
+  const autoWeatherRefreshesRef = useRef(new Map());
+  const autoRiverRefreshesRef = useRef(new Map());
+  const countyReadingsRequestRef = useRef(false);
+  const initialWorkspaceLoadedRef = useRef(false);
   const [token, setToken] = useState(null);
   const [user, setUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [resetToken, setResetToken] = useState(null);
   const [guestAuthOpen, setGuestAuthOpen] = useState(false);
   const [guestAuthMode, setGuestAuthMode] = useState('login');
@@ -233,6 +281,10 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [weather, setWeather] = useState(null);
   const [riverDischarge, setRiverDischarge] = useState(null);
+  const [countyReadings, setCountyReadings] = useState(null);
+  const [countyReadingsBusy, setCountyReadingsBusy] = useState(false);
+  const [countyReadingsError, setCountyReadingsError] = useState('');
+  const [selectedCountyName, setSelectedCountyName] = useState('');
   const [locationForm, setLocationForm] = useState({ name: '', country_code: 'KE', county: '', sub_county: '', locality: '', latitude: '', longitude: '' });
   const [searchText, setSearchText] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -357,6 +409,8 @@ export default function App() {
 
   async function loadWorkspace() {
     if (!tokenRef.current || !user?.profile_complete) return;
+    const initialLoad = !initialWorkspaceLoadedRef.current;
+    if (initialLoad) setWorkspaceLoading(true);
     try {
       const [nextLocations, nextFarms, nextObservations, publicAlerts, nextNotifications, preferences] = await Promise.all([
         api('/api/v1/locations'), api('/api/v1/farms'), api('/api/v1/observations?limit=100'),
@@ -368,6 +422,7 @@ export default function App() {
       if (preferences.phone_number) setPhoneInput(preferences.phone_number);
       if (!selectedId && nextLocations.length) setSelectedId(nextLocations[0].id);
     } catch (err) { setError(err.message); }
+    finally { if (initialLoad) { initialWorkspaceLoadedRef.current = true; setWorkspaceLoading(false); } }
   }
 
   useEffect(() => {
@@ -430,14 +485,83 @@ export default function App() {
     return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [token, user?.has_profile_picture]);
   useEffect(() => {
-    if (!selectedLocation || !tokenRef.current) { setWeather(null); setRiverDischarge(null); return; }
-    api(`/api/v1/locations/${selectedLocation.id}/weather`).then((data) => setWeather(data)).catch(() => setWeather(null));
-    api(`/api/v1/locations/${selectedLocation.id}/river-discharge`).then((data) => setRiverDischarge(data)).catch(() => setRiverDischarge(null));
-  }, [selectedId, locations.length]);
+    if (!selectedLocation || !tokenRef.current) { setWeather(null); setRiverDischarge(null); return undefined; }
+    let active = true;
+    let readingRequest = false;
+    const locationId = selectedLocation.id;
+    const loadStoredReadings = async () => {
+      if (readingRequest || document.visibilityState === 'hidden') return;
+      readingRequest = true;
+      try {
+        let weatherData = await api(`/api/v1/locations/${locationId}/weather`);
+        const lastWeatherAttempt = autoWeatherRefreshesRef.current.get(locationId) || 0;
+        if ((!weatherData?.current || weatherData.status === 'stale') && Date.now() - lastWeatherAttempt >= 15 * 60 * 1000) {
+          autoWeatherRefreshesRef.current.set(locationId, Date.now());
+          try {
+            const fresh = await api(`/api/v1/locations/${locationId}/weather/refresh`, { method: 'POST' });
+            weatherData = { ...fresh, status: 'fresh', warning: 'Forecast model values are not local gauge observations and do not constitute flood warnings.' };
+          } catch { autoWeatherRefreshesRef.current.set(locationId, Date.now() - 14 * 60 * 1000); }
+        }
+        if (active) setWeather(weatherData);
+      } catch { if (active) setWeather(null); }
+      try {
+        let riverData = await api(`/api/v1/locations/${locationId}/river-discharge`);
+        const lastRiverAttempt = autoRiverRefreshesRef.current.get(locationId) || 0;
+        if ((!riverData?.series?.length || riverData.status === 'stale') && Date.now() - lastRiverAttempt >= 15 * 60 * 1000) {
+          autoRiverRefreshesRef.current.set(locationId, Date.now());
+          try { riverData = await api(`/api/v1/locations/${locationId}/river-discharge/refresh`, { method: 'POST' }); }
+          catch { autoRiverRefreshesRef.current.set(locationId, Date.now() - 14 * 60 * 1000); }
+        }
+        if (active) setRiverDischarge(riverData);
+      } catch { if (active) setRiverDischarge(null); }
+      finally { readingRequest = false; }
+    };
+    loadStoredReadings();
+    const timer = window.setInterval(loadStoredReadings, 5 * 60 * 1000);
+    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') loadStoredReadings(); };
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, [selectedLocation?.id, token]);
+  useEffect(() => {
+    if (!token || page !== 'Weather') return undefined;
+    let active = true;
+    const loadCountyReadings = async () => {
+      if (countyReadingsRequestRef.current || document.visibilityState === 'hidden') return;
+      countyReadingsRequestRef.current = true;
+      setCountyReadingsBusy(true);
+      try {
+        const result = await api('/api/v1/weather/counties');
+        if (active) {
+          setCountyReadings(result);
+          setCountyReadingsError('');
+          setSelectedCountyName((current) => current || selectedLocation?.county || result.counties?.[0]?.county || '');
+        }
+      } catch (reason) {
+        if (active) setCountyReadingsError(reason.message || 'County readings could not be refreshed.');
+      } finally {
+        countyReadingsRequestRef.current = false;
+        if (active) setCountyReadingsBusy(false);
+      }
+    };
+    loadCountyReadings();
+    const timer = window.setInterval(loadCountyReadings, 15 * 60 * 1000);
+    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') loadCountyReadings(); };
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, [page, token, selectedLocation?.county]);
   useEffect(() => { localStorage.setItem('fg-reference-ui-v1', '1'); document.documentElement.dataset.theme = theme; localStorage.setItem('fg-theme', theme); }, [theme]);
 
   async function signOut() {
     try { await api('/api/v1/auth/logout', { method: 'POST' }); } catch { /* local sign-out still clears the session */ }
+    autoWeatherRefreshesRef.current.clear(); autoRiverRefreshesRef.current.clear();
     tokenRef.current = null; setToken(null); setUser(null); setLocations([]); setWeather(null); setPage('Dashboard');
   }
   function flash(message) { setNotice(message); setError(''); window.setTimeout(() => setNotice(''), 5500); }
@@ -536,10 +660,47 @@ export default function App() {
       try { setRiverDischarge(await api(`/api/v1/locations/${selectedLocation.id}/river-discharge`)); } catch { /* show unavailable below */ }
     } finally { setBusy(false); }
   }
+  async function refreshCountyReadings() {
+    if (countyReadingsRequestRef.current) return;
+    countyReadingsRequestRef.current = true;
+    setCountyReadingsBusy(true);
+    setCountyReadingsError('');
+    try {
+      const result = await api('/api/v1/weather/counties');
+      setCountyReadings(result);
+      setSelectedCountyName((current) => current || selectedLocation?.county || result.counties?.[0]?.county || '');
+    } catch (reason) {
+      setCountyReadingsError(reason.message || 'County readings could not be refreshed.');
+    } finally {
+      countyReadingsRequestRef.current = false;
+      setCountyReadingsBusy(false);
+    }
+  }
   async function saveFarm(event) {
     event.preventDefault(); setBusy(true);
     try { const farm = await api('/api/v1/farms', { method: 'POST', body: { ...farmForm, latitude: Number(farmForm.latitude), longitude: Number(farmForm.longitude), area_hectares: farmForm.area_hectares ? Number(farmForm.area_hectares) : null } }); setFarms((items) => [farm, ...items]); setFarmForm({ name: '', county: '', crop_type: '', latitude: '', longitude: '', area_hectares: '' }); flash('Farm location saved.'); }
     catch (err) { showError(err.message); }
+    finally { setBusy(false); }
+  }
+  async function monitorFarmWeather(farm) {
+    const existing = locations.find((item) => Math.abs(Number(item.latitude) - farm.latitude) < 0.00001 && Math.abs(Number(item.longitude) - farm.longitude) < 0.00001);
+    if (existing) {
+      setSelectedId(existing.id);
+      setPage('Weather');
+      flash(`Showing provider forecast at ${farm.name}.`);
+      return;
+    }
+    setBusy(true);
+    try {
+      const created = await api('/api/v1/locations', { method: 'POST', body: {
+        name: `${farm.name} weather`, country_code: 'KE', county: farm.county,
+        latitude: farm.latitude, longitude: farm.longitude,
+      } });
+      setLocations((items) => [created, ...items]);
+      setSelectedId(created.id);
+      setPage('Weather');
+      flash(`Farm weather point saved at ${farm.name}. Its forecast will refresh automatically when stale.`);
+    } catch (reason) { showError(reason.message); }
     finally { setBusy(false); }
   }
   async function deleteFarm(farm) {
@@ -719,17 +880,18 @@ export default function App() {
 
   const highCount = alerts.filter((alert) => ['HIGH', 'VERY HIGH', 'EXTREME'].includes(alert.severity)).length;
   const unreadCount = notifications.filter((item) => !item.read_at).length;
-  if (authChecking) return <div className="loading-screen"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><p>Opening your FLOOD GATE workspace…</p></div>;
+  if (authChecking) return <div className="loading-screen" aria-label="Loading FLOOD GATE workspace"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><div className="loading-skeleton-shell"><span /><span /><span /></div><div className="loading-skeleton-grid"><span /><span /><span /></div></div>;
   if (!user || !token) {
     if (resetToken) return <AuthScreen notice={notice} resetToken={resetToken} onAuthenticated={setSession} theme={theme} setTheme={setTheme} />;
     return <><GuestExperience onRequestAuth={requestGuestAuth} theme={theme} setTheme={setTheme} />{guestAuthOpen && <AuthScreen modal initialMode={guestAuthMode} notice={guestAuthReason} onClose={() => setGuestAuthOpen(false)} onAuthenticated={finishGuestAuth} theme={theme} setTheme={setTheme} />}</>;
   }
 
   if (!user.profile_complete) return <AccountSetup user={user} api={api} theme={theme} setTheme={setTheme} onComplete={(updated) => { setUser(updated); setPage(postSetupPageRef.current); postSetupPageRef.current = 'My profile'; flash('Profile submitted. Your identity review is pending.'); }} />;
+  if (workspaceLoading) return <div className={`loading-screen theme-${theme}`} aria-label="Loading FLOOD GATE records"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><div className="loading-skeleton-shell"><span /><span /><span /></div><div className="loading-skeleton-grid"><span /><span /><span /></div></div>;
 
   let content;
   if (page === 'My profile') {
-    content = <div className="profile-workspace"><div className="command-heading"><div><span className="command-eyebrow"><i /> ACCOUNT AND VERIFICATION</span><h1>My profile</h1><p>Manage how FLOOD GATE identifies and contacts you.</p></div></div><section className="panel profile-id-card"><div className="profile-photo">{pictureUrl ? <img src={pictureUrl} alt={`${user.full_name} profile`} /> : <span>{user.full_name.slice(0, 1).toUpperCase()}</span>}</div><div className="profile-id-details"><span className="profile-card-kicker">FLOOD GATE ACCOUNT</span><h2 className="profile-name">{user.full_name}{String(user.identity_status || "").toLowerCase() === "verified" && <img className="identity-verified-badge" src="/brand/identity-verified.svg" alt="Identity verified" title="Identity verified" />}</h2><p>{user.email}</p><div className="profile-card-fields"><div><small>PHONE / WHATSAPP TARGET</small><b>{user.phone_number || 'Not added'}</b><span>{user.phone_verified ? 'Verified number' : 'Phone verification required before messaging'}</span>{!user.phone_verified && <button className="text-button" onClick={() => setPage('Alerts')}>Verify phone and manage WhatsApp alerts</button>}</div><div><small>NATIONAL ID REVIEW</small><b className={`identity-status ${user.identity_status}`}>{(user.identity_status || 'not submitted').replaceAll('_', ' ')}</b><span>Identity is confirmed only after an authorized review.</span></div></div></div><label className="profile-picture-change">{pictureUrl ? 'Change picture' : 'Add profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadProfilePicture(event.target.files?.[0])} /></label></section><section className="panel profile-security-note"><LockKeyhole size={17} /><p>Your national ID number and document images are kept in a separate encrypted record and are not included in this profile view. Contact an administrator if you need to replace submitted identity documents.</p></section></div>;
+    content = <div className="profile-workspace"><div className="command-heading"><div><span className="command-eyebrow"><i /> ACCOUNT AND VERIFICATION</span><h1>My profile</h1><p>Manage how FLOOD GATE identifies and contacts you.</p></div></div><section className="panel profile-id-card"><div className="profile-photo">{pictureUrl ? <img src={pictureUrl} alt={`${user.full_name} profile`} /> : <span>{user.full_name.slice(0, 1).toUpperCase()}</span>}</div><div className="profile-id-details"><span className="profile-card-kicker">FLOOD GATE ACCOUNT</span><h2 className="profile-name"><VerifiedName name={user.full_name} identityStatus={user.identity_status} /></h2><p>{user.email}</p><div className="profile-card-fields"><div><small>PHONE / WHATSAPP TARGET</small><b>{user.phone_number || 'Not added'}</b><span>{user.phone_verified ? 'Verified number' : 'Phone verification required before messaging'}</span>{!user.phone_verified && <button className="text-button" onClick={() => setPage('Alerts')}>Verify phone and manage WhatsApp alerts</button>}</div><div><small>NATIONAL ID REVIEW</small><b className={`identity-status ${user.identity_status}`}>{(user.identity_status || 'not submitted').replaceAll('_', ' ')}</b><span>Identity is confirmed only after an authorized review.</span></div></div></div><label className="profile-picture-change">{pictureUrl ? 'Change picture' : 'Add profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadProfilePicture(event.target.files?.[0])} /></label></section><section className="panel profile-security-note"><LockKeyhole size={17} /><p>Your national ID number and document images are kept in a separate encrypted record and are not included in this profile view. Contact an administrator if you need to replace submitted identity documents.</p></section></div>;
   } else if (page === 'Dashboard' && portalKey === 'public') {
     const latestDischarge = riverDischarge?.series?.at(-1)?.discharge_m3s;
     const current = weather?.current || {};
@@ -746,8 +908,8 @@ export default function App() {
       </div>
       <div className="command-grid">
         <section className="panel command-map-panel">
-          <div className="command-panel-head"><div><small>GEOGRAPHICAL MONITORING</small><h2>Monitoring map</h2><p>Markers are saved locations from your account.</p></div><span className="site-count"><span /> {locations.length} {locations.length === 1 ? 'site' : 'sites'}</span></div>
-          {locations.length ? <MapView locations={locations} selected={selectedLocation?.id} onSelect={setSelectedId} alerts={alerts} /> : <Empty title="No monitoring locations yet" body="Add a location to start viewing forecasts and available modelled discharge." action={<button className="primary" onClick={() => setPage('Locations')}>Set up a location</button>} />}
+          <div className="command-panel-head"><div><small>GEOGRAPHICAL MONITORING</small><h2>Kenya climate map</h2><p>County rain and temperature are provider model readings; markers show your saved locations.</p></div><span className="site-count"><span /> {locations.length} {locations.length === 1 ? 'site' : 'sites'}</span></div>
+          <MapView api={api} locations={locations} selected={selectedLocation?.id} onSelect={setSelectedId} alerts={alerts} />
           <div className="map-caption"><span><i className="legend-location" /> Saved monitoring location</span><span><i className="legend-warning" /> Approved warning areas are listed separately</span><small>Flood-risk polygons and station measurements are unavailable until sourced datasets are connected.</small></div>
         </section>
         <aside className="command-rail">
@@ -768,7 +930,7 @@ export default function App() {
         <section className="panel"><div className="command-panel-head compact"><div><small>HOURLY FORECAST</small><h2>{selectedLocation?.name || 'Rainfall forecast'}</h2><p>Provider model output · precipitation and probability</p></div><button className="text-button" onClick={() => setPage('Weather')}>Details</button></div>{weather?.hourly?.length ? <><div className="source-line"><span className={`freshness ${weather.status}`}>{weather.status}</span><span>{weather.provider || 'Provider'}</span></div><WeatherChart rows={weather.hourly.slice(0, 48)} /></> : <Empty title="Forecast unavailable" body={selectedLocation ? 'Refresh this location to request hourly provider data.' : 'Add a monitoring location to request a forecast.'} />}</section>
         <section className="panel"><div className="command-panel-head compact"><div><small>RIVER OUTLOOK</small><h2>Modelled discharge</h2><p>GloFAS forecast grid · not a river gauge measurement</p></div><button className="text-button" onClick={() => setPage('Weather')}>Details</button></div>{riverDischarge?.series?.length ? <><div className="source-line"><span className={`freshness ${riverDischarge.status}`}>{riverDischarge.status}</span><span>{riverDischarge.model || riverDischarge.provider}</span><span>Retrieved {formatDate(riverDischarge.retrieved_at)}</span></div><RiverDischargeChart rows={riverDischarge.series.slice(-30)} /><p className="command-data-note">Grid cell {riverDischarge.model_coordinates?.latitude?.toFixed?.(3)}, {riverDischarge.model_coordinates?.longitude?.toFixed?.(3)} · discharge in m³/s</p></> : <Empty title="No river forecast stored" body={selectedLocation ? riverDischarge?.message || 'No modelled discharge series is available for this location.' : 'Add a monitoring location first.'} />}</section>
       </div>
-      <section className="agri-dashboard-links"><div><small>FARMER TOOLS</small><h2>Agriculture & livestock</h2><p>Keep farm records and request reviewed crop, animal or farming support.</p></div><div className="agri-dashboard-cards"><button className="agri-dashboard-card" onClick={() => setPage('Crop Scanner')}><span className="agri-shortcut-icon"><Leaf size={18} /></span><span><b>Crop disease scanner</b><small>Save a crop photo for reviewed screening</small></span><Plus size={15} /></button><button className="agri-dashboard-card" onClick={() => setPage('Livestock Health')}><span className="agri-shortcut-icon animal"><Activity size={18} /></span><span><b>Livestock health</b><small>Record symptoms, animals and care history</small></span><Plus size={15} /></button><button className="agri-dashboard-card" onClick={() => setPage('Farm Predictions')}><span className="agri-shortcut-icon prediction"><Gauge size={18} /></span><span><b>Farm predictions</b><small>Request estimates when a reviewed model is available</small></span><Plus size={15} /></button></div></section>
+      <section className="agri-dashboard-links"><div><small>FARMER TOOLS</small><h2>Agriculture & livestock</h2><p>Keep farm records and request reviewed crop, animal or farming support.</p></div><div className="agri-dashboard-cards"><button className="agri-dashboard-card" onClick={() => setPage('My farms')}><span className="agri-shortcut-icon"><MapPin size={18} /></span><span><b>Farm map & records</b><small>Map boundaries, upload photos and save farm details</small></span><Plus size={15} /></button><button className="agri-dashboard-card" onClick={() => setPage('Crop Scanner')}><span className="agri-shortcut-icon"><Leaf size={18} /></span><span><b>Crop disease scanner</b><small>Capture a crop photo for preliminary screening</small></span><Plus size={15} /></button><button className="agri-dashboard-card" onClick={() => setPage('Livestock Health')}><span className="agri-shortcut-icon animal"><Activity size={18} /></span><span><b>Livestock health</b><small>Record symptoms, animals and care history</small></span><Plus size={15} /></button><button className="agri-dashboard-card" onClick={() => setPage('Farm Predictions')}><span className="agri-shortcut-icon prediction"><Gauge size={18} /></span><span><b>Farm predictions</b><small>Request estimates when a reviewed model is available</small></span><Plus size={15} /></button></div></section>
       <div className="command-footnote"><ShieldAlert size={15} /><span>No validated operational flood-risk model is deployed. The dashboard reports sourced weather, modelled discharge, and approved warnings without deriving a flood-risk score.</span></div>
     </div>;
   } else if (page === 'Dashboard' && portalKey === 'operations') {
@@ -780,11 +942,11 @@ export default function App() {
         <Stat icon={MapPin} label="Monitored locations" value={admin.overview?.monitored_locations ?? '—'} foot="Active account subscriptions" />
         <Stat icon={Waves} label="Recent reports" value={observations.length} foot="Latest feed · reports unverified" />
         <Stat icon={ShieldAlert} label="Approved warnings" value={admin.overview?.active_warnings ?? '—'} foot="Currently active" />
-        <Stat icon={Gauge} label="Prediction engine" value="Unavailable" foot={admin.overview?.prediction_engine || 'Status unavailable'} />
+        <Stat icon={Gauge} label="Flood-event model" value="Not trained" foot={admin.overview?.prediction_engine || 'No validated flood-event model deployed'} />
       </div>
       <div className="command-grid">
         <section className="panel command-map-panel"><div className="command-panel-head"><div><small>GEOGRAPHIC REPORTS</small><h2>Recent community reports</h2><p>Markers show user submissions and are not verified incidents.</p></div><button className="text-button" onClick={() => setPage('Community reports')}>Review feed</button></div>
-          {observations.length ? <MapView locations={observations} markerKind="report" alerts={alerts} /> : <Empty title="No recent reports with coordinates" body="Incoming field submissions will appear here after users report flooding." action={<button className="secondary" onClick={() => setPage('Community reports')}>Open report feed</button>} />}
+          <MapView api={api} locations={observations} markerKind="report" alerts={alerts} />
           <div className="map-caption"><span><i className="legend-report" /> Unverified community report</span><small>Locations are submitted by users. This map does not show a flood-risk classification.</small></div>
         </section>
         <aside className="command-rail">
@@ -808,10 +970,11 @@ export default function App() {
         <Stat icon={ShieldAlert} label="Active warnings" value={overview?.active_warnings ?? '—'} foot="Approved and currently active" />
         <Stat icon={Gauge} label="Queued training jobs" value={overview?.queued_training_jobs ?? '—'} foot="Research jobs awaiting workers" />
       </div>
+      <section className="panel command-map-panel admin-national-map"><div className="command-panel-head"><div><small>NATIONAL GEOGRAPHIC MONITORING</small><h2>Kenya climate and satellite map</h2><p>Latest county forecasts and NASA published imagery are available to administration.</p></div></div><MapView api={api} locations={[]} alerts={alerts} /></section>
       <div className="admin-overview-grid">
         <section className="panel"><div className="command-panel-head compact"><div><small>INTEGRATION STATUS</small><h2>System health</h2></div><span className="site-count">{providerStates.length} providers</span></div>
           {providerStates.length ? providerStates.map((provider) => <article className="provider-row" key={provider.name}><span className={`health-dot ${provider.state === 'healthy' ? 'healthy' : provider.state === 'degraded' ? 'degraded' : 'unavailable'}`} /><div><b>{provider.name}</b><small>{provider.state} · last success {formatDate(provider.last_success_at)}</small>{provider.last_error && <small className="provider-error">{provider.last_error}</small>}</div></article>) : <p className="muted">No provider health records have been reported.</p>}
-          <div className="model-status-callout"><b>Prediction engine</b><span>{overview?.prediction_engine || 'Status unavailable'}</span><small>Research candidates are not used to issue operational warnings.</small></div>
+          <div className="model-status-callout"><b>Flood-event model</b><span>{overview?.prediction_engine || 'No validated flood-event model deployed'}</span><small>Research candidates are not used to issue operational warnings.</small></div>
         </section>
         <section className="panel"><div className="command-panel-head compact"><div><small>MODEL GOVERNANCE</small><h2>Recent model versions</h2></div><button className="text-button" onClick={() => setPage('Research')}>Open AI workspace</button></div>
           {modelRows.length ? modelRows.slice(0, 5).map((model) => <article className="model-status-row" key={model.id}><div><b>{model.version}</b><small>{model.algorithm.replaceAll('_', ' ')} · {formatDate(model.created_at)}</small></div><span className={`state-tag ${model.validation_status}`}>{model.validation_status.replaceAll('_', ' ')}</span></article>) : <p className="muted">No model versions have been registered.</p>}
@@ -827,7 +990,7 @@ export default function App() {
     <div className="two-col locations-layout"><section className="panel"><h3>Add a monitoring location</h3><p className="muted">Tap Detect and fill from GPS or select a point on the map. FLOOD GATE fills the coordinates, Kenya county and available town or sub-county details for you. Your browser asks permission when you tap Detect.</p>
       <form className="search-row" onSubmit={searchLocations}><input value={searchText} onChange={(event) => setSearchText(event.target.value)} placeholder="Search a town or locality" minLength="3" /><button className="secondary" disabled={busy}>Search</button></form>
       {searchResults.map((result, index) => <button className="search-result" key={`${result.latitude}-${index}`} onClick={() => setLocationForm((old) => ({ ...old, name: result.locality || result.display_name.split(',')[0], county: result.county || '', sub_county: result.sub_county || '', locality: result.locality || '', country_code: result.country_code || 'KE', latitude: result.latitude, longitude: result.longitude }))}><MapPin size={16} /><span>{result.display_name}<small>{result.latitude.toFixed(5)}, {result.longitude.toFixed(5)} · {result.attribution}</small></span></button>)}
-      <div className="map-picker"><MapView locations={locations} selected={selectedId} onSelect={setSelectedId} onPick={(lat, lon) => pickCoordinates(lat, lon)} center={locationForm.latitude ? [Number(locationForm.latitude), Number(locationForm.longitude)] : undefined} alerts={alerts} /><span className="map-hint">Click the map to set coordinates · county boundaries and satellite imagery available</span></div>
+      <div className="map-picker"><MapView api={api} locations={locations} selected={selectedId} onSelect={setSelectedId} onPick={(lat, lon) => pickCoordinates(lat, lon)} center={locationForm.latitude ? [Number(locationForm.latitude), Number(locationForm.longitude)] : undefined} alerts={alerts} /><span className="map-hint">Click the map to set coordinates · county climate and NASA imagery available</span></div>
       <div className="button-row"><button className="secondary" type="button" onClick={() => useGps('location')}><LocateFixed size={15} /> Detect and fill from GPS</button><span className="muted">Browser permission is requested when you tap this button.</span></div>
       <p className="muted location-provider-note">FLOOD GATE sends the selected coordinates to its location provider to fill available locality details. Lookup requests are cached and rate-limited.</p>
       <form className="form-grid" onSubmit={saveLocation}>
@@ -846,13 +1009,31 @@ export default function App() {
     </article>) : <p className="muted">No locations saved.</p>}</section></div>
   </>;
   else if (page === 'Weather') content = <>
-    <SectionHeading eyebrow="ENVIRONMENTAL DATA" title="Weather provider forecasts" detail="Open-Meteo forecasts are model output; they do not represent a rain gauge or river station reading." right={locations.length > 0 && <select className="select" value={selectedLocation?.id || ''} onChange={(event) => setSelectedId(Number(event.target.value))}>{locations.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select>} />
-    {!selectedLocation ? <section className="panel"><Empty title="Choose a monitoring location" body="Save a location before requesting weather data." action={<button className="primary" onClick={() => setPage('Locations')}>Add location</button>} /></section> : <><div className="stats-grid weather-stats"><Stat icon={CloudRain} label="Current precipitation" value={weather?.current?.precipitation != null ? `${weather.current.precipitation} mm` : 'Unavailable'} foot="Provider model output" /><Stat icon={Droplets} label="Relative humidity" value={weather?.current?.relative_humidity_2m != null ? `${weather.current.relative_humidity_2m}%` : 'Unavailable'} foot="Current model value" /><Stat icon={Activity} label="Temperature" value={weather?.current?.temperature_2m != null ? `${weather.current.temperature_2m} °C` : 'Unavailable'} foot="Current model value" /><Stat icon={Gauge} label="Wind speed" value={weather?.current?.wind_speed_10m != null ? `${weather.current.wind_speed_10m} km/h` : 'Unavailable'} foot="Current model value" /></div>
-    <section className="panel"><SectionHeading eyebrow={weather?.provider || 'WEATHER'} title={`${selectedLocation.name} forecast`} detail={weather?.attribution || 'No stored provider forecast is available.'} right={<button className="primary" onClick={refreshWeather} disabled={busy}><RefreshCw size={15} /> {busy ? 'Refreshing…' : 'Refresh provider data'}</button>} />
-      {weather?.hourly?.length ? <><div className="source-line"><span className={`freshness ${weather.status}`}>{weather.status || 'fresh'}</span><span>Retrieved {formatDate(weather.retrieved_at)}</span><span>Forecast valid from {formatDate(weather.valid_at)}</span></div><WeatherChart rows={weather.hourly.slice(0, 72)} /><div className="table-wrap"><table><thead><tr><th>Valid at</th><th>Precipitation (mm)</th><th>Probability (%)</th><th>Temperature (°C)</th><th>Humidity (%)</th></tr></thead><tbody>{weather.hourly.slice(0, 24).map((row, index) => <tr key={`${row.valid_at}-${index}`}><td>{formatDate(row.valid_at)}</td><td>{display(row.precipitation_mm)}</td><td>{display(row.precipitation_probability)}</td><td>{display(row.temperature_c)}</td><td>{display(row.relative_humidity_pct)}</td></tr>)}</tbody></table></div><p className="notice-line"><ShieldAlert size={16} /> {weather.warning || 'Forecast model values are not local gauge observations and do not constitute flood warnings.'}</p></> : <Empty title="Provider data unavailable" body={weather?.message || 'Request a refresh. If the upstream provider is unavailable, no values will be fabricated.'} action={<button className="secondary" onClick={refreshWeather} disabled={busy}><RefreshCw size={15} /> Try provider refresh</button>} />}
-    </section><section className="panel"><SectionHeading eyebrow="RIVER DISCHARGE MODEL" title="Daily GloFAS series" detail="Modelled discharge context; it does not report river stage or a local gauge reading." right={<button className="secondary" onClick={refreshRiverDischarge} disabled={busy}><RefreshCw size={15} /> {busy ? 'Refreshing…' : 'Refresh river model'}</button>} />
-      {riverDischarge?.series?.length ? <><div className="source-line"><span className={`freshness ${riverDischarge.status}`}>{riverDischarge.status || 'fresh'}</span><span>{riverDischarge.model || riverDischarge.provider}</span><span>Retrieved {formatDate(riverDischarge.retrieved_at)}</span>{riverDischarge.model_coordinates?.latitude != null && <span>Model cell {riverDischarge.model_coordinates.latitude.toFixed(3)}, {riverDischarge.model_coordinates.longitude.toFixed(3)}</span>}</div><RiverDischargeChart rows={riverDischarge.series} /><div className="table-wrap"><table><thead><tr><th>Valid date (GMT)</th><th>Modelled discharge (m³/s)</th></tr></thead><tbody>{riverDischarge.series.slice(0, 14).map((row) => <tr key={row.valid_date}><td>{row.valid_date}</td><td>{display(row.discharge_m3s)}</td></tr>)}</tbody></table></div><p className="notice-line"><ShieldAlert size={16} /> {riverDischarge.warning}</p></> : <Empty title="No stored river-discharge model" body={riverDischarge?.message || 'Refresh the GloFAS model series for this saved location. The model may not cover a nearby river.'} action={<button className="secondary" onClick={refreshRiverDischarge} disabled={busy}><RefreshCw size={15} /> Fetch river model series</button>} />}
-    </section></>}
+    <SectionHeading eyebrow="ENVIRONMENTAL DATA" title="Weather provider forecasts" detail="Forecast model readings are refreshed automatically; they are not rain-gauge or river-station measurements." right={locations.length > 0 && <select className="select" value={selectedLocation?.id || ''} onChange={(event) => setSelectedId(Number(event.target.value))}>{locations.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select>} />
+    {selectedLocation ? <><div className="stats-grid weather-stats"><Stat icon={CloudRain} label="Current precipitation" value={weather?.current?.precipitation != null ? `${weather.current.precipitation} mm` : 'Unavailable'} foot="Provider model output" /><Stat icon={Droplets} label="Relative humidity" value={weather?.current?.relative_humidity_2m != null ? `${weather.current.relative_humidity_2m}%` : 'Unavailable'} foot="Current model value" /><Stat icon={Activity} label="Temperature" value={weather?.current?.temperature_2m != null ? `${weather.current.temperature_2m} °C` : 'Unavailable'} foot="Current model value" /><Stat icon={Gauge} label="Wind speed" value={weather?.current?.wind_speed_10m != null ? `${weather.current.wind_speed_10m} km/h` : 'Unavailable'} foot="Current model value" /></div>
+      <section className="panel"><SectionHeading eyebrow={weather?.provider || 'WEATHER'} title={`${selectedLocation.name} forecast`} detail={weather?.attribution || 'No stored provider forecast is available.'} right={<button className="primary" onClick={refreshWeather} disabled={busy}><RefreshCw size={15} /> Refresh provider data</button>} />
+        {weather?.hourly?.length ? <><div className="source-line"><span className={`freshness ${weather.status}`}>{weather.status || 'fresh'}</span><span>Retrieved {formatDate(weather.retrieved_at)}</span><span>Forecast valid from {formatDate(weather.valid_at)}</span></div><WeatherChart rows={weather.hourly.slice(0, 72)} /><div className="table-wrap"><table><thead><tr><th>Valid at</th><th>Precipitation (mm)</th><th>Probability (%)</th><th>Temperature (°C)</th><th>Humidity (%)</th></tr></thead><tbody>{weather.hourly.slice(0, 24).map((row, index) => <tr key={`${row.valid_at}-${index}`}><td>{formatDate(row.valid_at)}</td><td>{display(row.precipitation_mm)}</td><td>{display(row.precipitation_probability)}</td><td>{display(row.temperature_c)}</td><td>{display(row.relative_humidity_pct)}</td></tr>)}</tbody></table></div><p className="notice-line"><ShieldAlert size={16} /> {weather.warning || 'Forecast model values are not local gauge observations and do not constitute flood warnings.'}</p></> : <Empty title="Provider data unavailable" body={weather?.message || 'The page will request and refresh stored provider data automatically.'} action={<button className="secondary" onClick={refreshWeather} disabled={busy}><RefreshCw size={15} /> Try provider refresh</button>} />}
+      </section><section className="panel"><SectionHeading eyebrow="RIVER DISCHARGE MODEL" title="Daily GloFAS series" detail="Modelled discharge context; it does not report river stage or a local gauge reading." right={<button className="secondary" onClick={refreshRiverDischarge} disabled={busy}><RefreshCw size={15} /> Refresh river model</button>} />
+        {riverDischarge?.series?.length ? <><div className="source-line"><span className={`freshness ${riverDischarge.status}`}>{riverDischarge.status || 'fresh'}</span><span>{riverDischarge.model || riverDischarge.provider}</span><span>Retrieved {formatDate(riverDischarge.retrieved_at)}</span>{riverDischarge.model_coordinates?.latitude != null && <span>Model cell {riverDischarge.model_coordinates.latitude.toFixed(3)}, {riverDischarge.model_coordinates.longitude.toFixed(3)}</span>}</div><RiverDischargeChart rows={riverDischarge.series} /><div className="table-wrap"><table><thead><tr><th>Valid date (GMT)</th><th>Modelled discharge (m³/s)</th></tr></thead><tbody>{riverDischarge.series.slice(0, 14).map((row) => <tr key={row.valid_date}><td>{row.valid_date}</td><td>{display(row.discharge_m3s)}</td></tr>)}</tbody></table></div><p className="notice-line"><ShieldAlert size={16} /> {riverDischarge.warning}</p></> : <Empty title="No stored river-discharge model" body={riverDischarge?.message || 'The scheduled refresh will update this reading when a worker is online.'} action={<button className="secondary" onClick={refreshRiverDischarge} disabled={busy}><RefreshCw size={15} /> Fetch river model series</button>} />}
+      </section></> : <section className="panel"><Empty title="No monitoring location selected" body="You can still browse current forecast readings for all 47 counties below." action={<button className="secondary" onClick={() => setPage('Locations')}>Add a personal monitoring location</button>} /></section>}
+    <section className="panel county-readings-panel"><SectionHeading eyebrow="KENYA COUNTY OUTLOOK" title="Current readings across counties" detail="Choose a county to inspect its representative forecast point. Readings auto-refresh every 15 minutes while this page is open." right={<button className="secondary" onClick={refreshCountyReadings} disabled={countyReadingsBusy}><RefreshCw size={15} /> Refresh all counties</button>} />
+      {countyReadingsError && <p className="county-readings-error">{countyReadingsError}</p>}
+      {countyReadings?.counties?.length ? <>
+        <div className="county-readings-toolbar"><label className="field"><span>Selected county</span><select className="select" value={selectedCountyName} onChange={(event) => setSelectedCountyName(event.target.value)}>{countyReadings.counties.map((item) => <option value={item.county} key={item.county}>{item.county} County</option>)}</select></label><div className="county-readings-meta"><span>{countyReadings.provider}</span><span>Updated {formatDate(countyReadings.retrieved_at)}</span></div></div>
+        {(() => { const selectedCounty = countyReadings.counties.find((item) => item.county === selectedCountyName); return selectedCounty ? <div className="county-reading-focus"><div><small>SELECTED COUNTY</small><b>{selectedCounty.county} County</b><span>Forecast point {selectedCounty.latitude.toFixed(3)}, {selectedCounty.longitude.toFixed(3)}</span></div><div><small>NOW · RAIN</small><b>{display(selectedCounty.current.precipitation_mm)} mm</b></div><div><small>NEXT 24 HOURS</small><b>{display(selectedCounty.next_24h_precipitation_mm)} mm</b></div><button className="text-button" onClick={async () => {
+          const existing = locations.find((item) => String(item.county || '').toLowerCase() === selectedCounty.county.toLowerCase());
+          if (existing) { setSelectedId(existing.id); flash(`${selectedCounty.county} monitoring location selected.`); return; }
+          setBusy(true);
+          try {
+            const created = await api('/api/v1/locations', { method: 'POST', body: { name: `${selectedCounty.county} County forecast point`, country_code: 'KE', county: selectedCounty.county, latitude: selectedCounty.latitude, longitude: selectedCounty.longitude } });
+            setLocations((items) => [created, ...items]); setSelectedId(created.id); flash(`${selectedCounty.county} forecast point added to your monitoring locations.`);
+          } catch (reason) { showError(reason.message); }
+          finally { setBusy(false); }
+        }} disabled={busy}><MapPin size={14} /> Use this county as my monitoring point</button></div> : null; })()}
+        <div className="table-wrap"><table><thead><tr><th>County</th><th>Current rain (mm)</th><th>Temp (°C)</th><th>Humidity (%)</th><th>Next 24h rain (mm)</th><th>Rain chance max</th></tr></thead><tbody>{countyReadings.counties.map((item) => <tr className={item.county === selectedCountyName ? 'county-reading-selected' : ''} key={item.county}><td><button className="county-row-select" aria-pressed={item.county === selectedCountyName} onClick={() => setSelectedCountyName(item.county)}>{item.county}</button></td><td>{display(item.current.precipitation_mm)}</td><td>{display(item.current.temperature_c)}</td><td>{display(item.current.relative_humidity_pct)}</td><td>{display(item.next_24h_precipitation_mm)}</td><td>{display(item.max_precipitation_probability_pct)}%</td></tr>)}</tbody></table></div>
+        <p className="notice-line"><ShieldAlert size={16} /> {countyReadings.warning}</p>
+      </> : countyReadingsBusy ? <div className="county-loading-skeleton" aria-label="Loading county forecast readings"><span /><span /><span /><span /><span /><span /></div> : <Empty title="County readings not loaded" body={countyReadingsError || 'Refresh to request provider readings for all 47 counties.'} action={<button className="secondary" onClick={refreshCountyReadings}><RefreshCw size={15} /> Load county readings</button>} />}
+    </section>
   </>;
   else if (page === 'Community reports') content = <>
     <SectionHeading eyebrow="FIELD INFORMATION" title="Community observations" detail="Reports are stored as user-submitted information and are not treated as verified station measurements or predictions." />
@@ -863,6 +1044,7 @@ export default function App() {
   else if (page === 'My farms') content = <FarmWorkspace
     api={api}
     farms={farms}
+    onMonitorFarm={monitorFarmWeather}
     onFarmCreated={(farm) => setFarms((items) => [farm, ...items])}
     onFarmUpdated={(updated) => setFarms((items) => items.map((farm) => farm.id === updated.id ? updated : farm))}
     onFarmDeleted={(deleted) => setFarms((items) => items.filter((farm) => farm.id !== deleted.id))}
@@ -901,12 +1083,12 @@ export default function App() {
       <Field label="Anonymous request limit per IP per minute" type="number" min="5" max="300" value={guestSettings.requests_per_minute} onChange={(value) => setGuestSettings({ ...guestSettings, requests_per_minute: Number(value) })} required />
       <Field label="Guest Explore session expiry (minutes)" type="number" min="15" max="1440" value={guestSettings.session_minutes} onChange={(value) => setGuestSettings({ ...guestSettings, session_minutes: Number(value) })} required />
       <div className="full-span access-admin-note"><LockKeyhole size={17} /><span>Super Admin, administrator, research and personal APIs remain authenticated and role protected. Turning off guest browsing does not change signed-in permissions.</span></div>
-      <button className="primary form-submit" disabled={busy}>{busy ? 'Saving…' : 'Save access policy'}</button>
+      <button className="primary form-submit" disabled={busy}>{busy && <i className="button-spinner" />}Save access policy</button>
     </form></section>
   </> : <section className="panel"><Empty title="Access denied" body="Only the Super Admin can configure public guest access." /></section>;
   else if (page === 'Research') content = <>
     <SectionHeading eyebrow="RESEARCH WORKSPACE" title="Data and model evaluation" detail="The repository includes a provenance-gated research training pipeline. No sourced flood-event dataset or validated production model is currently configured." right={['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user.role) && <button className="secondary" onClick={loadResearch}><RefreshCw size={15} /> Refresh research</button>} />
-    <div className="stats-grid"><Stat icon={Gauge} label="Prediction model" value="Unavailable" foot="No validated model deployed" /><Stat icon={CloudRain} label="Stored forecast locations" value={locations.length} foot="User-owned subscriptions" /><Stat icon={Waves} label="Available community reports" value={observations.length} foot="Unverified reports, not flood labels" /><Stat icon={ShieldAlert} label="Operational prediction" value="Disabled" foot="Warnings require human approval" /></div>
+    <div className="stats-grid"><Stat icon={Gauge} label="Flood-event model" value="Not trained" foot="No sourced, labeled flood dataset registered" /><Stat icon={CloudRain} label="Stored forecast locations" value={locations.length} foot="User-owned subscriptions" /><Stat icon={Waves} label="Available community reports" value={observations.length} foot="Unverified reports, not flood labels" /><Stat icon={ShieldAlert} label="Operational prediction" value="Disabled" foot="Warnings require human approval" /></div>
     <div className="two-col"><section className="panel"><h3>Download sourced observations</h3><p className="muted">Researchers and administrators can export observation records to CSV. Exported community reports must retain their unverified source labels.</p><button className="secondary" onClick={downloadCsv}><Download size={15} /> Download observations CSV</button></section><section className="panel"><h3>Research training requirements</h3><ul className="plain-list"><li>Documented source, license, geographic and time coverage</li><li>Defined flood-event labels and sampling method</li><li>Chronological and event-group isolated evaluation</li><li>Geographic holdout and false-negative review</li><li>Independent review before any warning integration</li></ul></section></div>
     {['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user.role) && <section className="panel"><h3>Register a research dataset</h3><p className="muted">Upload CSVs with real labels and provenance. Files are capped at 20 MB and stored in PostgreSQL for the API and worker to share. Registering data does not independently verify it.</p><form className="form-grid" onSubmit={uploadDataset}>
       <label className="field full-span">CSV file<input type="file" accept=".csv,text/csv" onChange={(event) => setDatasetFile(event.target.files?.[0] || null)} required /></label>
@@ -919,11 +1101,11 @@ export default function App() {
   </>;
   else if (page === 'Administration') content = isMonitor ? <>
     <SectionHeading eyebrow="ROLE PROTECTED" title="Administration and monitoring" detail={`Actions are checked again by the API. Your role is ${user.role}.`} right={<button className="secondary" onClick={loadAdmin}><RefreshCw size={15} /> Refresh status</button>} />
-    {admin.overview && <><div className="stats-grid"><Stat icon={Activity} label="Registered users" value={admin.overview.users} foot={`${admin.overview.active_users} active`} /><Stat icon={MapPin} label="Monitored locations" value={admin.overview.monitored_locations} foot="Saved subscriptions" /><Stat icon={ShieldAlert} label="Active warnings" value={admin.overview.active_warnings} foot="Approved warning records" /><Stat icon={Gauge} label="Prediction engine" value="Unavailable" foot={admin.overview.prediction_engine} /></div>
+    {admin.overview && <><div className="stats-grid"><Stat icon={Activity} label="Registered users" value={admin.overview.users} foot={`${admin.overview.active_users} active`} /><Stat icon={MapPin} label="Monitored locations" value={admin.overview.monitored_locations} foot="Saved subscriptions" /><Stat icon={ShieldAlert} label="Active warnings" value={admin.overview.active_warnings} foot="Approved warning records" /><Stat icon={Gauge} label="Flood-event model" value="Not trained" foot={admin.overview.prediction_engine} /></div>
     <div className="two-col"><section className="panel"><h3>Provider status</h3>{admin.overview.provider_states?.length ? admin.overview.provider_states.map((provider) => <article className="provider-row" key={provider.name}><span className={`health-dot ${provider.state}`} /><div><b>{provider.name}</b><small>{provider.state} · Last success {provider.last_success_at ? formatDate(provider.last_success_at) : 'not recorded'}</small></div></article>) : <p className="muted">No provider jobs have reported status yet.</p>}<p className="notice-line"><ShieldAlert size={16} /> A connected weather provider does not mean flood predictions are available.</p></section>
     <section className="panel"><h3>Draft an official warning</h3><p className="muted">A draft is not public. An administrator must approve it. Use a sourced observation or official information reference.</p><form className="form-grid" onSubmit={saveDraft}><Field label="Affected area" value={draft.area_label} onChange={(value) => setDraft({ ...draft, area_label: value })} required /><label className="field">Severity<select value={draft.severity} onChange={(event) => setDraft({ ...draft, severity: event.target.value })}>{['LOW', 'MODERATE', 'HIGH', 'VERY HIGH', 'EXTREME'].map((item) => <option key={item}>{item}</option>)}</select></label><Field label="Title" value={draft.title} onChange={(value) => setDraft({ ...draft, title: value })} required /><Field label="Information source" value={draft.information_source} onChange={(value) => setDraft({ ...draft, information_source: value })} required /><label className="field full-span">Warning message<textarea rows="3" value={draft.message} onChange={(event) => setDraft({ ...draft, message: event.target.value })} required minLength="10" /></label><label className="field full-span">Recommended safety action<textarea rows="3" value={draft.safety_action} onChange={(event) => setDraft({ ...draft, safety_action: event.target.value })} required minLength="10" /></label><button className="primary form-submit" disabled={busy}>Save draft</button></form></section></div>
     <section className="panel"><h3>Warning review queue</h3>{admin.alerts.length ? admin.alerts.map((alert) => <article className="admin-alert" key={alert.id}><div><span className={`state-tag ${alert.state}`}>{alert.state}</span><b>{alert.title}</b><small>{alert.area_label} · {alert.severity} · {formatDate(alert.created_at)}</small><p>{alert.information_source}</p></div>{isAdmin && alert.state === 'draft' && <button className="primary small-button" onClick={() => approveAlert(alert)}>Approve and notify</button>}</article>) : <p className="muted">No warning records.</p>}</section>
-    {isAdmin && <><section className="panel"><h3>Account access and identity review</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email verified</th><th>Identity</th><th>Phone</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td>{target.full_name}<small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td><span className={`state-tag ${target.identity_status || 'not_submitted'}`}>{(target.identity_status || 'not submitted').replaceAll('_', ' ')}</span>{target.identity_status === 'verified' && <img className="identity-verified-badge identity-verified-badge-small" src="/brand/identity-verified.svg" alt="Identity verified" title="Identity verified" />}{target.identity_status && target.identity_status !== 'not_submitted' && <button className="text-button identity-review-link" disabled={identityBusy} onClick={() => openIdentityReview(target)}>Review documents</button>}</td><td>{target.phone_number ? `${target.phone_verified ? 'Verified' : 'Unverified'} · ${target.phone_number}` : 'Not added'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
+    {isAdmin && <><section className="panel"><h3>Account access and identity review</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email verified</th><th>Identity</th><th>Phone</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td><VerifiedName name={target.full_name} identityStatus={target.identity_status} /><small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td><span className={`state-tag ${target.identity_status || 'not_submitted'}`}>{(target.identity_status || 'not submitted').replaceAll('_', ' ')}</span>{target.identity_status && target.identity_status !== 'not_submitted' && <button className="text-button identity-review-link" disabled={identityBusy} onClick={() => openIdentityReview(target)}>Review documents</button>}</td><td>{target.phone_number ? `${target.phone_verified ? 'Verified' : 'Unverified'} · ${target.phone_number}` : 'Not added'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
     </>}</> : <section className="panel"><Empty title="Access denied" body="The administration workspace requires a monitoring officer or administrator role." /></section>;
 
   return <div className={`workspace theme-${theme} portal-${portalKey} ${navCollapsed ? 'nav-collapsed' : ''}`}>
@@ -936,13 +1118,13 @@ export default function App() {
       <nav className="portal-nav" aria-label={`${portalTitle} navigation`}>
         {administrationNav.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={`nav-item ${page === targetPage ? 'active' : ''}`} onClick={() => { setPage(targetPage); setMenuOpen(false); }}><Icon size={17} /><span>{label}</span>{targetPage === 'Alerts' && unreadCount > 0 && <span className="nav-count">{unreadCount}</span>}</button>)}
       </nav>
-      <div className="sidebar-bottom"><button className="user-mini profile-shortcut" onClick={() => { setPage('My profile'); setMenuOpen(false); }} aria-label="Open my profile"><div className="avatar">{pictureUrl ? <img src={pictureUrl} alt="" /> : user.full_name.slice(0, 1).toUpperCase()}</div><div><b>{user.full_name}</b><small>{user.role.replaceAll('_', ' ')}</small></div></button><button className="nav-item signout" onClick={signOut}><LogOut size={16} /><span>Sign out</span></button></div>
+      <div className="sidebar-bottom"><button className="user-mini profile-shortcut" onClick={() => { setPage('My profile'); setMenuOpen(false); }} aria-label="Open my profile"><div className="avatar">{pictureUrl ? <img src={pictureUrl} alt="" /> : user.full_name.slice(0, 1).toUpperCase()}</div><div><b><VerifiedName name={user.full_name} identityStatus={user.identity_status} /></b><small>{user.role.replaceAll('_', ' ')}</small></div></button><button className="nav-item signout" onClick={signOut}><LogOut size={16} /><span>Sign out</span></button></div>
     </aside>
     <main className="main-content"><header className="topbar"><button className="nav-menu-button" title="Open portal navigation" aria-label="Open portal navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><Menu size={19} /></button><div className="crumb"><small>FLOOD GATE</small><span>/</span><small>{activeNavItem?.label || page}</small></div><div className="workspace-command-search"><Search size={15} /><input aria-label="Search workspace features" placeholder="Search features…" value={commandQuery} onFocus={() => setCommandSearchOpen(true)} onBlur={() => window.setTimeout(() => setCommandSearchOpen(false), 150)} onChange={(event) => { setCommandQuery(event.target.value); setCommandSearchOpen(true); }} onKeyDown={(event) => { if (event.key === 'Escape') { setCommandSearchOpen(false); setCommandQuery(''); } else if (event.key === 'Enter' && commandMatches[0]) { setPage(commandMatches[0].page); setCommandSearchOpen(false); setCommandQuery(''); } }} />{commandSearchOpen && <div className="workspace-search-results" role="listbox">{commandMatches.map((item) => <button key={item.page} role="option" aria-selected="false" onMouseDown={(event) => event.preventDefault()} onClick={() => { setPage(item.page); setCommandSearchOpen(false); setCommandQuery(''); }}><item.icon size={15} /><span>{item.label}</span><small>Open</small></button>)}{!commandMatches.length && <p>No matching workspace feature.</p>}</div>}</div><div className="top-actions"><span className="role-pill">{portalTitle}</span><button className="theme-button" aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setTheme((old) => old === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>{portalKey === 'public' && <button className="profile-button" title="Open alerts and preferences" onClick={() => setPage('Alerts')}><Bell size={17} />{unreadCount > 0 && <i />}</button>}</div></header>
       <div className="page-container">{notice && <div className="toast success" role="status">{notice}<button onClick={() => setNotice('')}><X size={15} /></button></div>}{error && <div className="toast failure" role="alert">{error}<button onClick={() => setError('')}><X size={15} /></button></div>}{content}<footer className="app-footer">FLOOD GATE · Provider source and data freshness are shown with environmental information. Follow official emergency authority directions.</footer></div>
     </main>
     <nav className="mobile-module-nav" aria-label="Primary modules">{mobileNavItems.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={page === targetPage ? 'active' : ''} onClick={() => { setPage(targetPage); setMenuOpen(false); }} aria-current={page === targetPage ? 'page' : undefined}><Icon size={18} /><span>{targetPage === 'API Management' ? 'APIs' : label}</span></button>)}<button onClick={() => setMenuOpen(true)} aria-label="Open all modules"><MoreHorizontal size={19} /><span>More</span></button></nav>
-    {identityReview && <div className="identity-dialog-backdrop" role="presentation" onMouseDown={() => setIdentityReview(null)}><section className="identity-review-dialog" role="dialog" aria-modal="true" aria-labelledby="identity-dialog-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="profile-card-kicker">PRIVATE IDENTITY REVIEW</span><h2 id="identity-dialog-title">{identityReview.user.full_name}</h2><p>{identityReview.user.email} · ID {identityReview.documents.national_id_number}</p></div><button className="icon-button" aria-label="Close identity review" onClick={() => setIdentityReview(null)}><X size={17} /></button></header><div className="identity-review-images">{[['Front of national ID', identityReview.documents.front_image], ['Back of national ID', identityReview.documents.back_image]].map(([label, image]) => <figure key={label}><img src={`data:${image.mime_type};base64,${image.data_base64}`} alt={label} /><figcaption>{label}</figcaption></figure>)}</div><label className="field">Review note<textarea rows="2" maxLength="1000" value={identityNotes} onChange={(event) => setIdentityNotes(event.target.value)} placeholder="Required when rejecting; otherwise optional." /></label><footer><span>Document access and decision are recorded in the audit log.</span><div><button className="secondary" disabled={identityBusy || !identityNotes.trim()} onClick={() => submitIdentityReview('rejected')}>Reject</button><button className="primary" disabled={identityBusy} onClick={() => submitIdentityReview('verified')}>Mark verified</button></div></footer></section></div>}
+    {identityReview && <div className="identity-dialog-backdrop" role="presentation" onMouseDown={() => setIdentityReview(null)}><section className="identity-review-dialog" role="dialog" aria-modal="true" aria-labelledby="identity-dialog-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="profile-card-kicker">PRIVATE IDENTITY REVIEW</span><h2 id="identity-dialog-title"><VerifiedName name={identityReview.user.full_name} identityStatus={identityReview.user.identity_status} /></h2><p>{identityReview.user.email} · ID {identityReview.documents.national_id_number}</p></div><button className="icon-button" aria-label="Close identity review" onClick={() => setIdentityReview(null)}><X size={17} /></button></header><div className="identity-review-images">{[['Front of national ID', identityReview.documents.front_image], ['Back of national ID', identityReview.documents.back_image]].map(([label, image]) => <figure key={label}><img src={`data:${image.mime_type};base64,${image.data_base64}`} alt={label} /><figcaption>{label}</figcaption></figure>)}</div><label className="field">Review note<textarea rows="2" maxLength="1000" value={identityNotes} onChange={(event) => setIdentityNotes(event.target.value)} placeholder="Required when rejecting; otherwise optional." /></label><footer><span>Document access and decision are recorded in the audit log.</span><div><button className="secondary" disabled={identityBusy || !identityNotes.trim()} onClick={() => submitIdentityReview('rejected')}>Reject</button><button className="primary" disabled={identityBusy} onClick={() => submitIdentityReview('verified')}>Mark verified</button></div></footer></section></div>}
   </div>;
 }
 

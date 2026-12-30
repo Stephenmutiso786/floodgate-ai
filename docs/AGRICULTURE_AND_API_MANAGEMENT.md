@@ -4,7 +4,8 @@
 
 The public portal has Crop Disease Scanner, Livestock Health and Farm Predictions pages. They use the shared account and farm records, with owner-scoped API queries.
 
-- Crop scans accept JPEG, PNG or WebP images up to 5 MB and are limited to 10 submissions per account per day. Photos are stored privately in the database and can be deleted by their owner. The model receives a photo only after the farmer checks the consent box and an approved model is available.
+- A farmer can save a farm perimeter and private media, then choose **Monitor farm weather** to create a provider-forecast location at the farm's saved coordinates. This uses the normal location refresh and freshness path; county-map readings remain representative-point estimates.
+- Crop scans accept JPEG, PNG or WebP images up to 5 MB and are limited to 10 submissions per account per day. Photos are stored privately in the database and can be deleted by their owner. With explicit consent, a configured image-capable model can provide a preliminary screen before its formal farmer-service validation is complete. The farmer can re-run a saved photo with a deliberate action; list refresh does not send an image to a provider. Responses remain possible visible conditions, not diagnoses, and include referral and safe-use guidance.
 - Livestock records cover common farm species, symptom reports, optional photos, conservative red-flag triage, and vaccination or care history. Screening is limited to 10 reports per account per day. Medicines in care history are user-entered records, not FLOOD GATE prescriptions.
 - Farm predictions use the farmer's farm details and up to 72 stored nearby weather forecast points when available. Up to eight consented, administrator-reviewed cases for the same task are supplied as contextual examples. Requests are limited to 20 per account per day. The platform stores no estimate when a reviewed model is unavailable.
 
@@ -23,7 +24,7 @@ The current connected adapters are:
 - Open-Meteo forecast and Open-Meteo Flood API/GloFAS discharge, used by manual and scheduled refresh paths. The Flood API can use its public endpoint or a customer API key saved in the encrypted credentials field.
 - Olympus Contacts API, using a bearer token and contact-group UID for a read-only connection check. SMS sending remains unavailable until the Olympus send-message request and response contract is configured.
 - Meta WhatsApp Cloud API, after configuring its access token, phone number ID, approved template name and activation.
-- Administrator-configured crop screening, livestock triage and farm prediction model endpoints. These require HTTPS, a credential where applicable, farmer-data consent before sending, and a non-empty review reference before farmer-facing model output is enabled.
+- Administrator-configured crop screening, livestock triage and farm prediction model endpoints. These require HTTPS and a credential where applicable. Crop photo screens require explicit consent and are always preliminary. Livestock triage and farm prediction outputs remain blocked until an administrator records the required qualified review.
 
 AI model integrations support the documented FLOOD GATE task/input contract or an OpenAI-compatible chat-completions protocol. In OpenAI-compatible mode, enter the provider name, model ID, HTTPS base/chat-completions URL and bearer API key in the model's API Management form. The key is encrypted on the backend and never returned to the browser. This path requires chat completions, bearer auth, image URL data for image tasks, and JSON-object response formatting. Native provider APIs that do not implement that contract need their own adapter; a key alone does not create compatibility or train a model. Test uses the provider's read-only `/models` endpoint where available.
 
@@ -77,7 +78,7 @@ Example livestock response:
 
 ## API routes
 
-- `POST /api/v1/agriculture/crop-scans`, `GET /api/v1/agriculture/crop-scans`, `DELETE /api/v1/agriculture/crop-scans/{id}`
+- `POST /api/v1/agriculture/crop-scans`, `GET /api/v1/agriculture/crop-scans`, `POST /api/v1/agriculture/crop-scans/{id}/reanalyze` (body `{"consent_to_model":true}`), `DELETE /api/v1/agriculture/crop-scans/{id}`
 - `GET/POST /api/v1/livestock/animals`, `DELETE /api/v1/livestock/animals/{id}`
 - `POST /api/v1/livestock/assessments`, `GET /api/v1/livestock/assessments`
 - `GET/POST /api/v1/livestock/animals/{id}/care-records`
@@ -87,4 +88,4 @@ Example livestock response:
 - Super Admin only: `GET /api/v1/admin/agriculture/learning-cases/{id}/source-image` (audited, consented case review)
 - Super Admin only: `/api/v1/admin/api-integrations`, `/api/v1/admin/api-integrations/{key}`, `/test`, `/usage`, `/logs`, and `/custom`.
 
-Apply the Alembic migration before deploying these routes. Configure the model and provider endpoints in the Super Admin Centre; no crop, livestock, market or yield service is assumed to be present in a fresh installation.
+Apply the Alembic migration before deploying these routes. Configure an image-capable crop model in the Super Admin Centre for photo screening. A configured service can still fail because of provider credentials, quota, endpoint or image support; the scan is then stored as unavailable with no diagnosis. No livestock, market or yield service is assumed to be present in a fresh installation.

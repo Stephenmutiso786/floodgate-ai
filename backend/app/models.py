@@ -158,6 +158,20 @@ class WeatherForecast(Base):
     location: Mapped[MonitoredLocation] = relationship(back_populates="forecasts")
 
 
+class CountyWeatherSnapshot(Base):
+    __tablename__ = "county_weather_snapshots"
+    __table_args__ = (UniqueConstraint("county", name="uq_county_weather_snapshots_county"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    county: Mapped[str] = mapped_column(String(100), index=True)
+    latitude: Mapped[float] = mapped_column(Float)
+    longitude: Mapped[float] = mapped_column(Float)
+    provider: Mapped[str] = mapped_column(String(80), index=True)
+    valid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retrieved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    attribution: Mapped[str] = mapped_column(String(500))
+
+
 class RiverDischargeForecast(Base):
     __tablename__ = "river_discharge_forecasts"
     __table_args__ = (

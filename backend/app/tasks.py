@@ -10,14 +10,17 @@ from sqlalchemy import select
 from fastapi import HTTPException
 
 from app.celery_app import celery_app
+from app.county_points import KENYA_COUNTY_POINTS
+from app.county_weather import store_county_weather
 from app.core import SessionLocal
 from app.integrations import append_log, decrypt_secret, ensure_catalog, use_integration
 from app.email_service import send_alert_email
 from app.models import (Alert, ApiIntegration, ModelEvaluation, ModelTrainingJob, ModelVersion,
-                        MonitoredLocation, NotificationDelivery, ProviderState,
+                        CountyWeatherSnapshot, MonitoredLocation, NotificationDelivery, ProviderState,
                         ResearchDataset, RiverDischargeForecast, User,
                         WeatherForecast, WeatherSnapshot, utcnow)
-from app.providers.open_meteo import ATTRIBUTION, PROVIDER_NAME, ProviderUnavailable, fetch_forecast
+from app.providers.open_meteo import (ATTRIBUTION, PROVIDER_NAME, ProviderUnavailable,
+                                      fetch_county_forecasts, fetch_forecast)
 from app.providers.glofas import (ATTRIBUTION as RIVER_ATTRIBUTION,
                                   PROVIDER_NAME as RIVER_PROVIDER_NAME,
                                   RiverProviderUnavailable, fetch_river_discharge)
@@ -174,6 +177,40 @@ def refresh_river_discharge() -> dict[str, int]:
         db.add(state)
         db.commit()
         return {"requested": len(locations), "updated": updated, "failed": failed}
+
+
+@celery_app.task(name="app.tasks.refresh_county_weather", autoretry_for=(Exception,),
+                 retry_backoff=True, retry_kwargs={"max_retries": 3})
+def refresh_county_weather() -> dict[str, int]:
+    with SessionLocal() as db:
+        ensure_catalog(db)
+        integration = db.get(ApiIntegration, "open_meteo")
+        try:
+            use_integration(integration, "county_weather_readings")
+            readings = asyncio.run(fetch_county_forecasts(
+                KENYA_COUNTY_POINTS, endpoint_url=integration.endpoint_url))
+        except Exception as error:
+            append_log(db, integration, "county_weather_readings", "failure",
+                       detail={"message": f"County refresh failed ({type(error).__name__})."})
+            state = db.get(ProviderState, PROVIDER_NAME) or ProviderState(name=PROVIDER_NAME)
+            has_saved = bool(db.scalar(select(CountyWeatherSnapshot.id).limit(1)))
+            state.state = "degraded" if has_saved else "unavailable"
+            state.last_failure_at = utcnow()
+            state.last_error = "County forecast refresh failed; details withheld from status."
+            db.add(state)
+            db.commit()
+            return {"requested": len(KENYA_COUNTY_POINTS), "updated": 0,
+                    "failed": len(KENYA_COUNTY_POINTS)}
+        records = store_county_weather(db, readings)
+        append_log(db, integration, "county_weather_readings", "success", status_code=200,
+                   detail={"county_count": len(records)})
+        state = db.get(ProviderState, PROVIDER_NAME) or ProviderState(name=PROVIDER_NAME)
+        state.state = "healthy"
+        state.last_success_at = utcnow()
+        state.last_error = None
+        db.add(state)
+        db.commit()
+        return {"requested": len(KENYA_COUNTY_POINTS), "updated": len(records), "failed": 0}
 
 
 @celery_app.task(bind=True, name="app.tasks.deliver_alert_email", max_retries=3)

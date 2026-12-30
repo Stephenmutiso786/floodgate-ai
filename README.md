@@ -2,7 +2,7 @@
 
 FLOOD GATE is a national flood, agriculture and livestock intelligence platform built with React, FastAPI, PostgreSQL/PostGIS, Redis, and Celery. It stores user monitoring locations and farms, retrieves and persists weather model forecasts, records community observations, manages approval-gated public warnings, and provides provenance-gated flood research plus farmer crop, livestock and prediction workflows.
 
-The workspace contains account, location, weather, farm, crop scan, livestock health record, farm prediction, observation, alert, notification, administration, API management, and research paths. AI crop and livestock screening and farm estimates remain unavailable until an administrator connects and approves an appropriate model. FLOOD GATE does not diagnose animals, prescribe medicine or doses, or generate unsupported yield estimates. It is not ready to issue AI flood predictions: no sourced flood-event training dataset, river station feed, or independently validated model has been supplied.
+The workspace contains account, location, weather, farm, crop scan, livestock health record, farm prediction, observation, alert, notification, administration, API management, and research paths. A configured vision model can provide consented preliminary crop-photo screening; the output is not a diagnosis and still requires extension-officer review. Livestock screening and farm estimates stay behind their model-review gate. FLOOD GATE does not prescribe animal medicine or doses, or generate unsupported yield estimates. It is not ready to issue AI flood predictions: no sourced flood-event training dataset, river station feed, or independently validated model has been supplied.
 
 ## Run locally
 
@@ -36,9 +36,9 @@ The command only works when no super administrator exists and the target account
 
 - Short-lived bearer access tokens with rotating, hashed, HTTP-only refresh sessions; account verification and password reset through configured SMTP.
 - Private monitoring locations with manual coordinates, map selection, user-requested browser GPS, optional explicit-submit place search, and a 50-location account limit.
-- Open-Meteo current/hourly weather forecasts and daily GloFAS modelled river discharge, provenance labels, stored series, stale-data responses, and scheduled refresh jobs.
+- Open-Meteo current/hourly weather forecasts, stored readings for representative points in all 47 Kenyan counties, and daily GloFAS modelled river discharge, with provenance, stale-data responses, and scheduled refresh jobs.
 - Private farm records and account-scoped community observations. Community values remain unverified and receive no fabricated risk score.
-- Farmer crop photo submissions, conservative livestock symptom triage, private animal and care records, and farm prediction request/history pages. Farmer-facing model output remains off until a model endpoint is configured and reviewed.
+- Consent-based preliminary crop photo screening when an image-capable provider is configured, conservative livestock symptom triage, private animal and care records, and farm prediction request/history pages. Crop screening is not a diagnosis; livestock and farm prediction model output requires review.
 - Draft and administrator-approved warning lifecycle, in-app notifications, opt-in email/SMS/WhatsApp delivery for verified accounts, delivery records, retry handling, and audit entries.
 - Research CSV registration with a SHA-256 fingerprint and required provenance, asynchronous Random Forest/Gradient Boosting candidate evaluation, stored artifacts, and administrative review records.
 - Three role-routed responsive portals: public users/researchers, monitoring officers, and administrators/super administrators. Each has separate navigation and a tailored dashboard over the shared API; workspaces support light and dark themes, collapsible desktop navigation, and a mobile bottom module bar.
@@ -58,7 +58,7 @@ Text location search is disabled by default. `GEOCODER_PROVIDER=nominatim` enabl
 ## Scientific and operational limits
 
 - Open-Meteo values are forecast model output. They are not observations from a local rain gauge or river station. GloFAS discharge is modeled from an approximate river grid cell, not measured river stage.
-- No river stage/gauge, satellite, government station, historical flood-event, or crop disease model is connected by default. Satellite and other catalogue-only entries require an adapter and provider permission before use.
+- No river stage/gauge, government station, historical flood-event, satellite-derived flood extent, or vegetation product is connected by default. Maps can show public NASA browse imagery for visual context; this is not a live video stream or local farm measurement.
 - Model training requires at least 100 sourced, labeled rows, both classes, event/time/geography identifiers, and a provenance sidecar. A trained artifact remains a research candidate. No model approval path enables operational warning generation.
 - Public warnings are manually drafted by authorized monitoring staff and approved by an administrator. Alerts are not automatically generated by the current prediction engine.
 - Email delivery requires SMTP and opt-in. SMS and WhatsApp require provider credentials, phone verification by SMS, and channel opt-in. Provider acceptance is recorded as `accepted`; it does not prove inbox or handset delivery. No delivery-receipt webhook is configured. Live provider acceptance and delivery checks remain outstanding.

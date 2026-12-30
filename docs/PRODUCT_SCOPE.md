@@ -5,15 +5,17 @@ FLOOD GATE is a Kenya-first, location-aware environmental monitoring and flood r
 ## Working paths in this workspace
 
 - User accounts, private locations and farms, user-requested GPS, manual/map coordinates and provider weather forecasts.
+- County-boundary map overlays showing cached provider forecast-model rainfall and temperature for all 47 Kenyan representative points, plus satellite browse imagery for visual context.
 - Persisted hourly weather forecasts and daily GloFAS modelled river discharge with source/freshness display, plus user-submitted community observations.
+- Private farm perimeter capture and farm photo/video records. A configured image-capable model can return a consented preliminary crop photo screen; it is not a diagnosis.
 - Human-authored warning draft/approval, in-app notifications, verified email and phone opt-ins, queued email/SMS/WhatsApp delivery, admin controls and audit records.
 - Sourced research CSV registry, candidate training jobs, metrics, model registry and non-operational review states.
 
 ## Planned modules without a connected data/model workflow
 
-- Public risk map and county boundary overlays.
+- Public flood-risk polygons, gauge locations and authoritative warning geometry.
 - River stations, gauge readings and historical flood records.
-- Satellite flood extent, vegetation indices, seasonal crop guidance and crop disease image screening.
+- Satellite-derived flood extent, vegetation indices and seasonal crop guidance.
 - Automatic warning generation from a validated deployed model.
 - SMS and WhatsApp delivery receipts and escalation policies.
 - Dataset deletion/retention controls, production backups, external monitoring and end-to-end deployment acceptance.
