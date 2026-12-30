@@ -9,13 +9,14 @@ from tempfile import TemporaryDirectory
 from sqlalchemy import select
 from fastapi import HTTPException
 
+from app.agriculture_knowledge import refresh_knowledge_source
 from app.celery_app import celery_app
 from app.county_points import KENYA_COUNTY_POINTS
 from app.county_weather import store_county_weather
 from app.core import SessionLocal
 from app.integrations import append_log, decrypt_secret, ensure_catalog, use_integration
 from app.email_service import send_alert_email
-from app.models import (Alert, ApiIntegration, ModelEvaluation, ModelTrainingJob, ModelVersion,
+from app.models import (AgricultureKnowledgeSource, Alert, ApiIntegration, ModelEvaluation, ModelTrainingJob, ModelVersion,
                         CountyWeatherSnapshot, MonitoredLocation, NotificationDelivery, ProviderState,
                         ResearchDataset, RiverDischargeForecast, User,
                         WeatherForecast, WeatherSnapshot, utcnow)
@@ -211,6 +212,30 @@ def refresh_county_weather() -> dict[str, int]:
         db.add(state)
         db.commit()
         return {"requested": len(KENYA_COUNTY_POINTS), "updated": len(records), "failed": 0}
+
+
+@celery_app.task(name="app.tasks.refresh_agriculture_knowledge_sources",
+                 autoretry_for=(Exception,), retry_backoff=True, retry_kwargs={"max_retries": 3})
+def refresh_agriculture_knowledge_sources() -> dict[str, int]:
+    with SessionLocal() as db:
+        sources = db.scalars(select(AgricultureKnowledgeSource).where(
+            AgricultureKnowledgeSource.enabled.is_(True)).order_by(
+                AgricultureKnowledgeSource.last_fetched_at.asc().nulls_first(),
+                AgricultureKnowledgeSource.id.asc()).limit(100)).all()
+        async def refresh_batch():
+            semaphore = asyncio.Semaphore(5)
+
+            async def refresh_one(source):
+                async with semaphore:
+                    return await refresh_knowledge_source(db, source)
+
+            return await asyncio.gather(*(refresh_one(source) for source in sources))
+
+        results = asyncio.run(refresh_batch())
+        updated = sum(1 for result in results if result)
+        failed = len(results) - updated
+        db.commit()
+        return {"requested": len(sources), "updated": updated, "failed": failed}
 
 
 @celery_app.task(bind=True, name="app.tasks.deliver_alert_email", max_retries=3)

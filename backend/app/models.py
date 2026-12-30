@@ -351,6 +351,29 @@ class AgricultureLearningCase(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class AgricultureKnowledgeSource(Base):
+    __tablename__ = "agriculture_knowledge_sources"
+    __table_args__ = (
+        UniqueConstraint("url", name="uq_agri_knowledge_source_url"),
+        Index("ix_agri_knowledge_source_category_status", "category", "status", "enabled"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(200))
+    url: Mapped[str] = mapped_column(String(2000))
+    fetched_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    category: Mapped[str] = mapped_column(String(24), index=True)
+    text_content: Mapped[str] = mapped_column(Text, default="")
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class LivestockCareRecord(Base):
     __tablename__ = "livestock_care_records"
     __table_args__ = (Index("ix_livestock_care_owner_date", "owner_id", "event_date"),)

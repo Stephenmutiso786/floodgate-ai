@@ -25,5 +25,9 @@ celery_app.conf.update(
             "task": "app.tasks.refresh_river_discharge",
             "schedule": 86400.0,
         },
+        "refresh-agriculture-knowledge-sources-daily": {
+            "task": "app.tasks.refresh_agriculture_knowledge_sources",
+            "schedule": 86400.0,
+        },
     },
 )

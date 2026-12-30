@@ -26,6 +26,8 @@ from sqlalchemy.orm import Session, load_only
 from sqlalchemy import delete
 
 from app.core import Base, engine, get_db, settings
+from app.agriculture_knowledge import (knowledge_source_public, refresh_knowledge_source,
+                                       relevant_knowledge_sources)
 from app.county_points import KENYA_COUNTY_POINTS
 from app.county_weather import county_snapshot_is_fresh, county_weather_response, store_county_weather
 from app.email_service import send_account_link, smtp_configured
@@ -34,7 +36,7 @@ from app.integrations import (AI_PROVIDER_PRESETS, AUTH_TYPES, CATALOG, CATALOG_
                               decrypt_secret, encrypt_secret, ensure_catalog,
                               integration_public, run_model, test_connection,
                               request_auth, use_integration, validate_endpoint_url)
-from app.models import (AgricultureLearningCase, AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
+from app.models import (AgricultureKnowledgeSource, AgricultureLearningCase, AgriculturePrediction, Alert, ApiIntegration, ApiIntegrationLog,
                         CountyWeatherSnapshot,
                         AuditLog, CropScan, EmailActionToken, Farm, FloodPrediction, IdentityVerification,
                         GuestAccessPolicy,
@@ -55,7 +57,8 @@ from app.providers.glofas import (ATTRIBUTION as RIVER_ATTRIBUTION,
                                   RiverProviderUnavailable, fetch_river_discharge)
 from app.providers.notifications import (NotificationProviderError, send_sms,
                                          sms_configured, whatsapp_configured)
-from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
+from app.schemas import (AgricultureKnowledgeSourceCreate, AgricultureKnowledgeSourceUpdate,
+                         AgricultureLearningFeedback, AgricultureLearningReview,
                          AgriculturePredictionCreate, AgriculturePredictionPublic,
                          AlertCreate, AiProviderConnectionRequest, ApiIntegrationUpdate, ApiMessage, AuthResponse,
                          CropScanPublic, CropScanReanalyzeRequest, CustomApiCreate, EmailTokenRequest,
@@ -1882,6 +1885,83 @@ async def agriculture_admin_overview(actor: User = Depends(require_roles("SUPER_
     }
 
 
+@app.get("/api/v1/admin/agriculture/knowledge-sources")
+async def list_agriculture_knowledge_sources(actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                             db: Session = Depends(get_db)):
+    rows = db.scalars(select(AgricultureKnowledgeSource).order_by(
+        AgricultureKnowledgeSource.created_at.desc(), AgricultureKnowledgeSource.id.desc())).all()
+    return [knowledge_source_public(row) for row in rows]
+
+
+@app.post("/api/v1/admin/agriculture/knowledge-sources", status_code=status.HTTP_201_CREATED)
+async def add_agriculture_knowledge_source(payload: AgricultureKnowledgeSourceCreate,
+                                           actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                           db: Session = Depends(get_db)):
+    source_url = validate_endpoint_url(payload.url)
+    existing = db.scalar(select(AgricultureKnowledgeSource).where(AgricultureKnowledgeSource.url == source_url))
+    if existing:
+        raise HTTPException(status_code=409, detail="That URL is already in the agriculture source list.")
+    total = db.scalar(select(func.count(AgricultureKnowledgeSource.id))) or 0
+    if total >= 100:
+        raise HTTPException(status_code=409, detail="The source list is full. Remove an old source before adding another.")
+    source = AgricultureKnowledgeSource(title=source_url[:200], url=source_url,
+                                        category=payload.category, created_by_id=actor.id)
+    db.add(source)
+    db.flush()
+    await refresh_knowledge_source(db, source)
+    _audit(db, actor.id, "agriculture.knowledge_source_added", "agriculture_knowledge_source", source.id,
+           {"category": source.category, "status": source.status, "url": source.url})
+    db.commit()
+    db.refresh(source)
+    return knowledge_source_public(source)
+
+
+@app.post("/api/v1/admin/agriculture/knowledge-sources/{source_id}/refresh")
+async def refresh_agriculture_knowledge_source(source_id: int,
+                                              actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                              db: Session = Depends(get_db)):
+    source = db.get(AgricultureKnowledgeSource, source_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Agriculture source not found.")
+    refreshed = await refresh_knowledge_source(db, source)
+    _audit(db, actor.id, "agriculture.knowledge_source_refreshed", "agriculture_knowledge_source", source.id,
+           {"status": source.status, "refreshed": refreshed})
+    db.commit()
+    db.refresh(source)
+    return knowledge_source_public(source)
+
+
+@app.patch("/api/v1/admin/agriculture/knowledge-sources/{source_id}")
+async def update_agriculture_knowledge_source(source_id: int, payload: AgricultureKnowledgeSourceUpdate,
+                                              actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                              db: Session = Depends(get_db)):
+    source = db.get(AgricultureKnowledgeSource, source_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Agriculture source not found.")
+    source.enabled = payload.enabled
+    source.updated_at = utcnow()
+    _audit(db, actor.id, "agriculture.knowledge_source_enabled" if payload.enabled else
+           "agriculture.knowledge_source_disabled", "agriculture_knowledge_source", source.id,
+           {"category": source.category, "enabled": source.enabled})
+    db.commit()
+    db.refresh(source)
+    return knowledge_source_public(source)
+
+
+@app.delete("/api/v1/admin/agriculture/knowledge-sources/{source_id}", response_model=ApiMessage)
+async def delete_agriculture_knowledge_source(source_id: int,
+                                              actor: User = Depends(require_roles("SUPER_ADMIN")),
+                                              db: Session = Depends(get_db)):
+    source = db.get(AgricultureKnowledgeSource, source_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Agriculture source not found.")
+    _audit(db, actor.id, "agriculture.knowledge_source_deleted", "agriculture_knowledge_source", source.id,
+           {"category": source.category, "url": source.url})
+    db.delete(source)
+    db.commit()
+    return {"message": "Agriculture source removed."}
+
+
 def _learning_case_public(case: AgricultureLearningCase, source: Any | None,
                          db: Session) -> dict[str, Any]:
     return {
@@ -1955,6 +2035,12 @@ def _approved_learning_examples(db: Session, source_kind: str, limit: int = 8) -
                          "observed_outcome": _learning_redact(case.observed_outcome, owner),
                          "label_source": _learning_redact(case.label_source, owner)})
     return examples
+
+
+def _public_agriculture_reference_context(db: Session, category: str) -> tuple[list[dict[str, str]], list[str]]:
+    sources = relevant_knowledge_sources(db, category)
+    citations = [f"{item['title']} — {item['url']}" for item in sources]
+    return sources, citations
 
 
 def _learning_redact(value: str | None, owner: User | None) -> str | None:
@@ -2571,10 +2657,12 @@ async def submit_crop_scan(
     model = db.get(ApiIntegration, "crop_disease_ai")
     if consent_to_model and _crop_model_is_configured(model):
         try:
+            references, citations = _public_agriculture_reference_context(db, "crop")
             response, duration = await run_model(model, "crop_disease_scan",
                                                  {"crop_type": scan.crop_type, "notes": scan.notes,
                                                   "country_code": "KE",
-                                                  "reviewed_learning_examples": _approved_learning_examples(db, "crop_scan")},
+                                                  "reviewed_learning_examples": _approved_learning_examples(db, "crop_scan"),
+                                                  "public_reference_sources": references},
                                                  content, image_type,
                                                  allow_preliminary_crop_screen=True)
             conditions, version = _safe_model_conditions(response)
@@ -2583,6 +2671,8 @@ async def submit_crop_scan(
                            "guidance": ["This is an AI-assisted screening result, not a diagnosis.",
                                         "Ask an agricultural extension officer to review uncertain or worsening symptoms.",
                                         "Do not apply an unverified chemical or dosage based on this screen."]}
+            if citations:
+                scan.result["data_sources"] = citations
             scan.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             scan.model_version = version
             _integration_event(db, model, "crop_disease_scan", "success",
@@ -2632,10 +2722,12 @@ async def reanalyze_crop_scan(
         db.refresh(scan)
         return scan
     try:
+        references, citations = _public_agriculture_reference_context(db, "crop")
         response, duration = await run_model(
             model, "crop_disease_scan",
             {"crop_type": scan.crop_type, "notes": scan.notes, "country_code": "KE",
-             "reviewed_learning_examples": _approved_learning_examples(db, "crop_scan")},
+             "reviewed_learning_examples": _approved_learning_examples(db, "crop_scan"),
+             "public_reference_sources": references},
             scan.image_data, scan.image_mime_type, allow_preliminary_crop_screen=True)
         conditions, version = _safe_model_conditions(response)
         scan.status = "preliminary_model_screen" if conditions else "model_uncertain"
@@ -2646,6 +2738,8 @@ async def reanalyze_crop_scan(
                            "Ask a county agricultural extension officer to review uncertain or worsening symptoms.",
                            "Do not apply a pesticide or dosage based on this screen.",
                        ]}
+        if citations:
+            scan.result["data_sources"] = citations
         scan.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
         scan.model_version = version
         _integration_event(db, model, "crop_disease_scan", "success", {"scan_id": scan.id},
@@ -2777,12 +2871,14 @@ async def submit_livestock_assessment(
     model = db.get(ApiIntegration, "livestock_triage_ai")
     if consent_to_model and _model_is_configured(model):
         try:
+            references, citations = _public_agriculture_reference_context(db, "livestock")
             response, duration_ms = await run_model(
                 model, "livestock_health_triage",
                 {"species": assessment.species, "symptoms": assessment.symptoms,
                  "duration": assessment.duration, "country_code": "KE",
                  "preliminary_only": not model.validated_for_farmers,
-                 "reviewed_learning_examples": _approved_learning_examples(db, "livestock_assessment")},
+                 "reviewed_learning_examples": _approved_learning_examples(db, "livestock_assessment"),
+                 "public_reference_sources": references},
                 image_data, image_type, allow_preliminary_livestock_triage=True,
             )
             conditions, version = _safe_model_conditions(response)
@@ -2797,6 +2893,8 @@ async def submit_livestock_assessment(
                                  "guidance": assessment.result["guidance"],
                                  "review_required": True,
                                  "model_validation": "preliminary" if not model.validated_for_farmers else "reviewed"}
+            if citations:
+                assessment.result["data_sources"] = citations
             assessment.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             assessment.model_version = version
             _integration_event(db, model, "livestock_health_triage", "success",
@@ -2944,6 +3042,8 @@ async def create_agriculture_prediction(payload: AgriculturePredictionCreate,
                        "weather_source": weather_source,
                        "model_validated_for_farmers": bool(model.validated_for_farmers)}
         model_input["reviewed_learning_examples"] = _approved_learning_examples(db, "farm_prediction")
+        references, citations = _public_agriculture_reference_context(db, "farm")
+        model_input["public_reference_sources"] = references
         try:
             response, duration_ms = await run_model(
                 model, "farm_prediction", model_input, None, None,
@@ -2961,6 +3061,10 @@ async def create_agriculture_prediction(payload: AgriculturePredictionCreate,
             else:
                 prediction.result["weather_source"] = weather_source
                 prediction.result["model_validation"] = "preliminary; no yield estimate allowed" if not model.validated_for_farmers else "reviewed"
+                if citations:
+                    prediction.result["data_sources"] = citations
+                else:
+                    prediction.result.pop("data_sources", None)
             prediction.model_provider = str(model.extra_config.get("provider_name") or model.display_name)[:100]
             prediction.model_version = str(response.get("model_version", ""))[:120] or None
             _integration_event(db, model, "farm_prediction", "success",

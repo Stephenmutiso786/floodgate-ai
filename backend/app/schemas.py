@@ -380,6 +380,28 @@ class AgricultureLearningReview(BaseModel):
         return value
 
 
+class AgricultureKnowledgeSourceCreate(BaseModel):
+    url: str = Field(min_length=12, max_length=2000)
+    category: str = Field(min_length=3, max_length=24)
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def clean_source_url(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("category")
+    @classmethod
+    def valid_source_category(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"crop", "livestock", "farm", "general"}:
+            raise ValueError("Category must be crop, livestock, farm, or general.")
+        return value
+
+
+class AgricultureKnowledgeSourceUpdate(BaseModel):
+    enabled: bool
+
+
 class NotificationPreferences(BaseModel):
     email_alerts_enabled: bool
     sms_alerts_enabled: bool
