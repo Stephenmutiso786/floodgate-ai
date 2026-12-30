@@ -20,7 +20,7 @@ GPS and map-point reverse lookup fill county, sub-county and locality details wh
 
 ### Optional notification providers
 
-The supplied Olympus documentation covers contact management and a read-only contacts-in-group endpoint. It does not provide the outbound SMS request and response contract, so SMS alert delivery and phone verification are disabled. WhatsApp uses the [Meta Cloud API template message endpoint](https://www.postman.com/meta/whatsapp-business-platform/request/o65u5m5/send-message-template-text) and requires an operator-provided approved template with six body text parameters. Secrets are read by the API/worker processes and are not sent to the browser.
+Olympus OTS v3 uses a bearer token, a configured sender ID, and the documented `/api/v3/sms/send` JSON request for outbound SMS. The Contacts API health check is read-only and never sends a billable test message. SMS delivery is enabled only for verified recipients who opted in. WhatsApp uses the [Meta Cloud API template message endpoint](https://www.postman.com/meta/whatsapp-business-platform/request/o65u5m5/send-message-template-text) and requires an operator-provided approved template with six body text parameters. Secrets are read by the API/worker processes and are not sent to the browser.
 
 ## Not connected
 

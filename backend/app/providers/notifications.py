@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from app.core import settings
-from app.integrations import decrypt_secret
+from app.integrations import decrypt_secret, validate_endpoint_url
 from app.models import ApiIntegration
 
 
@@ -17,9 +18,9 @@ class NotificationProviderError(RuntimeError):
 
 
 def sms_configured(integration: ApiIntegration | None = None) -> bool:
-    # Olympus documents contact management in the supplied API material, but
-    # not the SMS send contract. A Contacts API token must never enable delivery.
-    return False
+    return bool(integration and integration.enabled and integration.auth_type == "bearer"
+                and integration.secret_ciphertext and integration.endpoint_url
+                and str(integration.extra_config.get("sender_id", "")).strip())
 
 
 def whatsapp_configured(integration: ApiIntegration | None = None) -> bool:
@@ -60,9 +61,58 @@ async def _post_with_retry(url: str, *, headers: dict[str, str], data: dict[str,
 
 async def send_sms(phone_number: str, message: str,
                    integration: ApiIntegration | None = None) -> str:
-    raise NotificationProviderError(
-        "Olympus SMS delivery is not configured. The current API documentation needs its send-message endpoint, request fields and response contract."
-    )
+    if not sms_configured(integration):
+        raise NotificationProviderError("Olympus SMS is not configured with a saved token and sender ID.")
+    parts = urlsplit(validate_endpoint_url(integration.endpoint_url))
+    if not parts.path.rstrip("/").endswith("/api/v3/contacts"):
+        raise NotificationProviderError("Olympus endpoint must use the OTS v3 contacts API base URL.")
+    send_path = parts.path.rstrip("/")[:-len("/contacts")] + "/sms/send"
+    url = validate_endpoint_url(urlunsplit((parts.scheme, parts.netloc, send_path, "", "")))
+    recipient = phone_number.strip().replace(" ", "").replace("-", "")
+    if recipient.startswith("+"):
+        recipient = recipient[1:]
+    if not recipient.isdigit() or not 8 <= len(recipient) <= 15:
+        raise NotificationProviderError("Olympus requires the recipient phone number with its country code.")
+    sender_id = str(integration.extra_config.get("sender_id", "")).strip()
+    if not sender_id or not sender_id.isalnum() or not (
+        (sender_id.isdigit() and 8 <= len(sender_id) <= 15) or
+        (not sender_id.isdigit() and len(sender_id) <= 11)
+    ):
+        raise NotificationProviderError("Configure an Olympus sender ID with 1–11 letters or an 8–15 digit sender number.")
+    secret = decrypt_secret(integration.secret_ciphertext)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=False) as client:
+            response = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {secret}",
+                         "Content-Type": "application/json", "Accept": "application/json"},
+                json={"recipient": recipient, "sender_id": sender_id,
+                      "type": "plain", "message": message[:1500]},
+            )
+    except httpx.HTTPError as error:
+        raise NotificationProviderError(
+            "Olympus SMS request did not return a confirmation. Check provider message history before retrying."
+        ) from error
+    if not response.is_success:
+        raise NotificationProviderError(
+            f"Olympus returned HTTP {response.status_code}; check provider message history before retrying."
+        )
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise NotificationProviderError("Olympus returned an invalid SMS response.") from error
+    if not isinstance(payload, dict) or str(payload.get("status", "")).casefold() != "success":
+        provider_message = str(payload.get("message", ""))[:220] if isinstance(payload, dict) else ""
+        raise NotificationProviderError(
+            f"Olympus did not accept the SMS request: {provider_message or 'invalid provider response'}"
+        )
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise NotificationProviderError("Olympus accepted the request without returning an SMS reference.")
+    reference = data.get("uid") or data.get("id")
+    if not reference:
+        raise NotificationProviderError("Olympus accepted the request without returning an SMS reference.")
+    return str(reference)
 
 
 async def send_whatsapp_warning(phone_number: str, *, severity: str, area: str,

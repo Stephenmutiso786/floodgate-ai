@@ -1771,6 +1771,24 @@ async def _fetch_ai_provider_models(endpoint_url: str, api_key: str, provider: s
     return models[:250]
 
 
+def _recommended_ai_model(models: list[str], provider: str) -> str:
+    """Prefer a generative, image-capable model for the shared agriculture adapters."""
+    excluded = ("embedding", "whisper", "tts", "speech", "moderation", "rerank",
+                "dall-e", "davinci", "babbage", "transcribe", "audio")
+    usable = [model for model in models if not any(term in model.casefold() for term in excluded)]
+    candidates = usable or models
+    if provider == "gemini":
+        return min(candidates, key=lambda model: (
+            0 if "flash" in model.casefold() and "preview" not in model.casefold() else
+            1 if "flash" in model.casefold() else 2, model.casefold()))
+    def rank(model: str) -> tuple[int, int, str]:
+        value = model.casefold()
+        vision = any(term in value for term in ("vision", "-vl", "_vl", "gpt-4o", "gpt-4.1", "llama-4", "gemini"))
+        chat = any(term in value for term in ("chat", "instruct", "gpt-", "llama", "qwen", "deepseek", "mistral"))
+        return (0 if vision else 1, 0 if chat else 1, value)
+    return min(candidates, key=rank)
+
+
 @app.post("/api/v1/admin/api-integrations/ai-provider/models")
 async def discover_ai_provider_models(payload: AiProviderConnectionRequest, request: Request,
                                       actor: User = Depends(require_roles("SUPER_ADMIN")),
@@ -1781,7 +1799,9 @@ async def discover_ai_provider_models(payload: AiProviderConnectionRequest, requ
     _audit(db, actor.id, "api_integration.ai_models_discovered", "api_integration", payload.provider,
            {"provider": provider_name, "model_count": len(models)})
     db.commit()
-    return {"provider": provider_name, "models": models, "endpoint_url": endpoint_url}
+    return {"provider": provider_name, "models": models,
+            "recommended_model_id": _recommended_ai_model(models, payload.provider),
+            "endpoint_url": endpoint_url}
 
 
 @app.post("/api/v1/admin/api-integrations/ai-provider")
@@ -1791,7 +1811,7 @@ async def save_ai_provider(payload: AiProviderConnectionRequest, request: Reques
     await enforce_rate_limit(request, f"ai-provider-save:{actor.id}", limit=5, window_seconds=60)
     provider_name, endpoint_url = _ai_provider_endpoint(payload)
     models = await _fetch_ai_provider_models(endpoint_url, payload.api_key, payload.provider)
-    model_id = (payload.model_id or "").strip() or models[0]
+    model_id = (payload.model_id or "").strip() or _recommended_ai_model(models, payload.provider)
     if model_id not in models:
         raise HTTPException(status_code=422, detail="The selected model was not returned by this provider key. Load models again and choose an available model.")
     ensure_catalog(db)
@@ -2257,6 +2277,9 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
             raise HTTPException(status_code=422, detail="Enter the Olympus Contact Groups UID before enabling the documented Contacts API.")
         if payload.auth_type != "bearer":
             raise HTTPException(status_code=422, detail="Olympus API uses a bearer token.")
+        sender_id = str(payload.extra_config.get("sender_id", "")).strip()
+        if not re.fullmatch(r"(?:[A-Za-z0-9]{1,11}|[0-9]{8,15})", sender_id):
+            raise HTTPException(status_code=422, detail="Enter the Olympus sender ID: 1–11 letters or digits, or an 8–15 digit phone sender.")
     if payload.auth_type not in AUTH_TYPES:
         raise HTTPException(status_code=422, detail="Unsupported authentication method.")
     secret_keys = {"secret", "token", "password", "api_key", "apikey", "access_token", "client_secret"}

@@ -4,6 +4,8 @@ import httpx
 from pydantic import SecretStr
 
 from app.core import settings
+from app.integrations import encrypt_secret
+from app.models import ApiIntegration
 from app.providers.notifications import (NotificationProviderError, send_sms,
                                         send_whatsapp_warning, sms_configured)
 
@@ -17,14 +19,31 @@ class FakeResponse:
         return self.payload
 
 
-def test_olympus_contacts_credentials_do_not_enable_sms_delivery():
-    assert sms_configured() is False
-    try:
-        asyncio.run(send_sms("+254712345678", "Test warning"))
-    except NotificationProviderError as error:
-        assert "Olympus SMS delivery is not configured" in str(error)
-    else:
-        raise AssertionError("SMS delivery must remain disabled until Olympus documents its send contract.")
+def test_olympus_sms_uses_ots_v3_contract(monkeypatch):
+    monkeypatch.setattr(settings, "integration_encryption_key", SecretStr("test-integration-encryption-key-0123456789"))
+    integration = ApiIntegration(
+        key="olympus_sms", display_name="Olympus SMS", category="SMS notifications",
+        enabled=True, auth_type="bearer", endpoint_url="https://sms.ots.co.ke/api/v3/contacts",
+        secret_ciphertext=encrypt_secret("test-only-token"),
+        extra_config={"sender_id": "FLOODGATE"},
+    )
+    captured = {}
+
+    async def fake_post(self, url, *, headers, data=None, json=None):
+        captured.update(url=url, headers=headers, data=data, json=json)
+        return FakeResponse({"status": "success", "data": {"uid": "sms-test-1"}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr("app.providers.notifications.validate_endpoint_url", lambda value: value)
+    assert sms_configured(integration) is True
+    reference = asyncio.run(send_sms("+254712345678", "Test warning", integration))
+    assert reference == "sms-test-1"
+    assert captured["url"] == "https://sms.ots.co.ke/api/v3/sms/send"
+    assert captured["headers"]["Authorization"] == "Bearer test-only-token"
+    assert captured["json"] == {
+        "recipient": "254712345678", "sender_id": "FLOODGATE",
+        "type": "plain", "message": "Test warning",
+    }
 
 
 def test_whatsapp_uses_approved_template_and_records_provider_reference(monkeypatch):

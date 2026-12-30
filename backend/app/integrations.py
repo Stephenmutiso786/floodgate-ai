@@ -51,10 +51,10 @@ CATALOG: tuple[dict[str, Any], ...] = (
      "test_url": None, "auth_type": "bearer", "secret_label": "OAuth access token", "default_enabled": False,
      "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
     {"key": "olympus_sms", "name": "Olympus SMS", "category": "SMS notifications",
-     "description": "Enables the documented Olympus Contacts API with a read-only group check. SMS sending and phone verification stay off until the provider's send-message request and response contract are configured.",
+     "description": "Olympus OTS v3 contacts and outbound SMS. Configure the group UID and sender ID; live alerts are sent only to opted-in, verified recipients.",
      "docs_url": "https://sms.ots.co.ke/api/v3/contacts", "endpoint_url": "https://sms.ots.co.ke/api/v3/contacts",
      "test_url": None, "auth_type": "bearer", "secret_label": "Olympus API token", "default_enabled": False,
-     "modules": ["Read-only Contacts API check"], "integration_kind": "olympus_contacts"},
+     "modules": ["SMS alerts", "Read-only Contacts API check"], "integration_kind": "olympus_contacts"},
     {"key": "whatsapp_cloud", "name": "WhatsApp Cloud API", "category": "WhatsApp notifications",
      "description": "Meta WhatsApp Business Cloud API. Requires business approval and approved templates for production messaging.",
      "docs_url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/overview", "endpoint_url": "https://graph.facebook.com/v27.0/",
@@ -356,13 +356,28 @@ async def test_connection(record: ApiIntegration, catalog_item: dict[str, Any]) 
             response = await client.post(url, headers=headers, auth=auth)
         duration_ms = int((time.perf_counter() - started) * 1000)
         if not response.is_success:
-            raise HTTPException(status_code=502, detail=f"Olympus Contacts API returned HTTP {response.status_code}.")
+            if response.status_code in {401, 403}:
+                detail = "Olympus rejected the saved API token. Check the token and try again."
+            elif response.status_code == 404:
+                detail = "Olympus could not find this contact group. Check the group UID and endpoint URL."
+            elif response.status_code == 429:
+                detail = "Olympus rate-limited the Contacts API check. Try again shortly."
+            else:
+                detail = f"Olympus Contacts API returned HTTP {response.status_code}. Check the token, group UID and endpoint URL."
+            raise HTTPException(status_code=502, detail=detail)
         try:
             payload = response.json()
         except ValueError as error:
             raise HTTPException(status_code=502, detail="Olympus Contacts API returned an invalid JSON response.") from error
         if not isinstance(payload, dict) or str(payload.get("status", "")).casefold() != "success":
-            raise HTTPException(status_code=502, detail="Olympus did not confirm the read-only Contacts API request.")
+            provider_message = str(payload.get("message", ""))[:220] if isinstance(payload, dict) else ""
+            if provider_message.casefold() in {"unauthenticated", "unauthorized", "invalid token", "invalid api token"}:
+                detail = "Olympus rejected the API token. Check the saved token and try the read-only check again."
+            elif provider_message:
+                detail = f"Olympus rejected the read-only Contacts API request: {provider_message}"
+            else:
+                detail = "Olympus did not confirm the read-only Contacts API request. Check the group UID and saved token."
+            raise HTTPException(status_code=502, detail=detail)
         return response.status_code, duration_ms
     if (catalog_item.get("integration_kind") == "model" and
             record.extra_config.get("provider_mode") == "openai_compatible"):
@@ -508,7 +523,17 @@ async def run_model(record: ApiIntegration, task: str, fields: dict[str, Any], i
             raise HTTPException(status_code=502, detail="Configured AI provider could not be reached.") from error
         duration_ms = int((time.perf_counter() - started) * 1000)
         if not response.is_success:
-            raise HTTPException(status_code=502, detail=f"Configured AI provider returned HTTP {response.status_code}.")
+            if response.status_code in {401, 403}:
+                detail = "The AI provider rejected this API key or the selected model is not available to this account."
+            elif response.status_code == 404:
+                detail = "The AI provider could not find this model or inference endpoint. Choose a listed chat and image-capable model."
+            elif response.status_code == 400:
+                detail = "The selected model rejected the request format. Choose a chat model that accepts JSON output and, for crop photos, image input."
+            elif response.status_code == 429:
+                detail = "The AI provider rate limit or account quota was reached. Check provider billing and retry later."
+            else:
+                detail = f"Configured AI provider returned HTTP {response.status_code}. Check the selected model and provider account."
+            raise HTTPException(status_code=502, detail=detail)
         try:
             envelope = response.json()
             if provider_mode == "gemini":
