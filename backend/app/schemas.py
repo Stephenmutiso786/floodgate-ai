@@ -26,6 +26,24 @@ class UserPublic(BaseModel):
     created_at: datetime
 
 
+class ProfileUpdate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=160)
+    phone_number: str | None = Field(default=None, max_length=16)
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def clean_full_name(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("phone_number", mode="before")
+    @classmethod
+    def clean_phone_number(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.strip()
+            return value or None
+        return value
+
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)

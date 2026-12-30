@@ -64,7 +64,7 @@ from app.schemas import (AgricultureLearningFeedback, AgricultureLearningReview,
                          LivestockAssessmentCreate, LivestockAssessmentPublic,
                          LivestockCareRecordCreate, LivestockCareRecordPublic,
                          LocationCreate, LocationPublic, LoginRequest,
-                         ModelReview, NotificationPreferences,
+                         ModelReview, NotificationPreferences, ProfileUpdate,
                          NotificationPreferencesUpdate, ObservationCreate, PasswordResetComplete,
                          PhoneVerificationConfirm, PhoneVerificationRequest,
                          PasswordResetRequest, RefreshResponse, RoleUpdate, IdentityReviewUpdate, GuestAccessSettingsUpdate,
@@ -166,6 +166,19 @@ app.add_middleware(SecurityHeadersMiddleware)
 def _audit(db: Session, actor_id: int | None, action: str, resource: str, resource_id: str | int | None = None, detail: dict[str, Any] | None = None) -> None:
     db.add(AuditLog(actor_id=actor_id, action=action, resource_type=resource,
                     resource_id=str(resource_id) if resource_id is not None else None, detail=detail or {}))
+
+
+def _apply_super_admin_profile_policy(db: Session, user: User) -> bool:
+    """Treat the privileged platform role as verified without collecting ID documents."""
+    if user.role != "SUPER_ADMIN":
+        return False
+    changed = not user.profile_complete or user.identity_status != "verified"
+    user.profile_complete = True
+    user.identity_status = "verified"
+    if changed:
+        _audit(db, user.id, "account.super_admin_identity_exempt", "user", user.id,
+               {"identity_documents_required": False, "verification_basis": "super_admin_role"})
+    return changed
 
 
 def _set_refresh_cookie(response: Response, token: str) -> None:
@@ -276,6 +289,7 @@ async def login(payload: LoginRequest, request: Request, response: Response, db:
         raise HTTPException(status_code=401, detail="Email or password is incorrect.")
     if settings.require_email_verification and not user.is_verified:
         raise HTTPException(status_code=403, detail="Verify your email before signing in.")
+    _apply_super_admin_profile_policy(db, user)
     access_token = create_access_token(user)
     refresh_token = create_refresh_session(db, user, request)
     _audit(db, user.id, "account.login", "user", user.id)
@@ -293,7 +307,9 @@ async def refresh(request: Request, response: Response, db: Session = Depends(ge
         _clear_refresh_cookie(response)
         raise HTTPException(status_code=401, detail="Refresh session is invalid or expired.")
     user, replacement = result
+    _apply_super_admin_profile_policy(db, user)
     _set_refresh_cookie(response, replacement)
+    db.commit()
     return RefreshResponse(access_token=create_access_token(user), user=user)
 
 
@@ -306,7 +322,10 @@ async def logout(request: Request, response: Response, db: Session = Depends(get
 
 
 @app.get("/api/v1/auth/me", response_model=UserPublic)
-async def me(user: User = Depends(get_authenticated_user)):
+async def me(user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
+    if _apply_super_admin_profile_policy(db, user):
+        db.commit()
+        db.refresh(user)
     return user
 
 
@@ -353,9 +372,9 @@ async def _read_verified_image(upload: UploadFile, label: str, maximum_bytes: in
 async def complete_profile(
     request: Request,
     phone_number: str = Form(..., min_length=9, max_length=16),
-    national_id_number: str = Form(..., min_length=5, max_length=20),
-    id_front: UploadFile = File(...),
-    id_back: UploadFile = File(...),
+    national_id_number: str | None = Form(default=None, max_length=20),
+    id_front: UploadFile | None = File(default=None),
+    id_back: UploadFile | None = File(default=None),
     profile_picture: UploadFile | None = File(default=None),
     user: User = Depends(get_authenticated_user),
     db: Session = Depends(get_db),
@@ -364,13 +383,20 @@ async def complete_profile(
     phone_number = phone_number.strip()
     if not re.fullmatch(r"\+[1-9]\d{7,14}", phone_number):
         raise HTTPException(status_code=422, detail="Enter a phone number in international format, for example +2547XXXXXXXX.")
-    national_id_number = re.sub(r"[\s-]", "", national_id_number)
-    if not re.fullmatch(r"[A-Za-z0-9]{5,20}", national_id_number):
-        raise HTTPException(status_code=422, detail="Enter a valid national ID number.")
+    is_super_admin = user.role == "SUPER_ADMIN"
+    if not is_super_admin and (not national_id_number or not id_front or not id_back):
+        raise HTTPException(status_code=422, detail="Submit your national ID number and clear front and back images for identity review.")
     if db.scalar(select(User.id).where(User.phone_number == phone_number, User.id != user.id)):
         raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
-    front_data, front_mime = await _read_verified_image(id_front, "Front of national ID", 5 * 1024 * 1024)
-    back_data, back_mime = await _read_verified_image(id_back, "Back of national ID", 5 * 1024 * 1024)
+    if not is_super_admin:
+        national_id_number = re.sub(r"[\s-]", "", national_id_number or "")
+        if not re.fullmatch(r"[A-Za-z0-9]{5,20}", national_id_number):
+            raise HTTPException(status_code=422, detail="Enter a valid national ID number.")
+        front_data, front_mime = await _read_verified_image(id_front, "Front of national ID", 5 * 1024 * 1024)
+        back_data, back_mime = await _read_verified_image(id_back, "Back of national ID", 5 * 1024 * 1024)
+    else:
+        front_data = back_data = b""
+        front_mime = back_mime = ""
     if profile_picture is not None and profile_picture.filename:
         picture_data, picture_mime = await _read_verified_image(profile_picture, "Profile picture", 2 * 1024 * 1024)
         stored_picture = db.get(UserProfileImage, user.id)
@@ -382,31 +408,65 @@ async def complete_profile(
             stored_picture.mime_type = picture_mime
         user.has_profile_picture = True
 
-    identity = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user.id))
-    if identity is None:
-        identity = IdentityVerification(user_id=user.id, national_id_ciphertext="", front_image_ciphertext="",
-                                        front_image_mime_type=front_mime, back_image_ciphertext="",
-                                        back_image_mime_type=back_mime)
-        db.add(identity)
-    identity.national_id_ciphertext = encrypt_secret(national_id_number)
-    identity.front_image_ciphertext = encrypt_secret(base64.b64encode(front_data).decode("ascii"))
-    identity.front_image_mime_type = front_mime
-    identity.back_image_ciphertext = encrypt_secret(base64.b64encode(back_data).decode("ascii"))
-    identity.back_image_mime_type = back_mime
-    identity.status = "pending"
-    identity.reviewer_notes = None
-    identity.reviewed_by_id = None
-    identity.reviewed_at = None
+    if not is_super_admin:
+        identity = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user.id))
+        if identity is None:
+            identity = IdentityVerification(user_id=user.id, national_id_ciphertext="", front_image_ciphertext="",
+                                            front_image_mime_type=front_mime, back_image_ciphertext="",
+                                            back_image_mime_type=back_mime)
+            db.add(identity)
+        identity.national_id_ciphertext = encrypt_secret(national_id_number)
+        identity.front_image_ciphertext = encrypt_secret(base64.b64encode(front_data).decode("ascii"))
+        identity.front_image_mime_type = front_mime
+        identity.back_image_ciphertext = encrypt_secret(base64.b64encode(back_data).decode("ascii"))
+        identity.back_image_mime_type = back_mime
+        identity.status = "pending"
+        identity.reviewer_notes = None
+        identity.reviewed_by_id = None
+        identity.reviewed_at = None
     if user.phone_number != phone_number:
         user.phone_number = phone_number
         user.phone_verified = False
         user.sms_alerts_enabled = False
         user.whatsapp_alerts_enabled = False
-    user.identity_status = "pending"
+    user.identity_status = "verified" if is_super_admin else "pending"
     user.profile_complete = True
     _audit(db, user.id, "account.profile_completed", "user", user.id,
-           {"identity_review": "pending", "phone_number_present": True,
+           {"identity_review": "role_verified" if is_super_admin else "pending",
+            "identity_documents_required": not is_super_admin, "phone_number_present": True,
             "profile_picture_present": user.has_profile_picture})
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
+    db.refresh(user)
+    return user
+
+
+@app.patch("/api/v1/auth/profile", response_model=UserPublic)
+async def update_profile(payload: ProfileUpdate, request: Request,
+                         user: User = Depends(get_authenticated_user),
+                         db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, f"profile-update:{user.id}", limit=20, window_seconds=3600)
+    full_name = payload.full_name.strip()
+    if len(full_name) < 2:
+        raise HTTPException(status_code=422, detail="Enter a name with at least two characters.")
+    phone_number = payload.phone_number
+    if phone_number and not re.fullmatch(r"\+[1-9]\d{7,14}", phone_number):
+        raise HTTPException(status_code=422, detail="Enter a phone number in international format, for example +2547XXXXXXXX.")
+    if phone_number and db.scalar(select(User.id).where(User.phone_number == phone_number, User.id != user.id)):
+        raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
+    old_phone_number = user.phone_number
+    user.full_name = full_name
+    if phone_number != old_phone_number:
+        user.phone_number = phone_number
+        user.phone_verified = False
+        user.sms_alerts_enabled = False
+        user.whatsapp_alerts_enabled = False
+    _audit(db, user.id, "account.profile_updated", "user", user.id,
+           {"phone_changed": phone_number != old_phone_number,
+            "phone_number_present": bool(phone_number)})
     try:
         db.commit()
     except IntegrityError:
@@ -1418,7 +1478,13 @@ async def admin_overview(user: User = Depends(require_roles(*ADMIN_ROLES + ("MON
 
 @app.get("/api/v1/admin/users", response_model=list[UserPublic])
 async def admin_users(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
-    return list(db.scalars(select(User).order_by(User.created_at.desc()).limit(limit)).all())
+    users = list(db.scalars(select(User).order_by(User.created_at.desc()).limit(limit)).all())
+    changed = False
+    for target in users:
+        changed = _apply_super_admin_profile_policy(db, target) or changed
+    if changed:
+        db.commit()
+    return users
 
 
 @app.get("/api/v1/admin/users/{user_id}/identity-documents")
@@ -1482,14 +1548,26 @@ async def update_user(user_id: int, payload: RoleUpdate, actor: User = Depends(r
         raise HTTPException(status_code=409, detail="You cannot remove your own super administrator role.")
     if actor.id == target.id and payload.is_active is False:
         raise HTTPException(status_code=409, detail="You cannot suspend your own active session account.")
+    previous_role = target.role
     target.role = payload.role
+    if target.role == "SUPER_ADMIN":
+        _apply_super_admin_profile_policy(db, target)
+    elif previous_role == "SUPER_ADMIN" and target.identity_status == "verified":
+        prior_identity = db.scalar(
+            select(IdentityVerification).where(IdentityVerification.user_id == target.id)
+        )
+        target.identity_status = prior_identity.status if prior_identity else "not_submitted"
+        _audit(db, actor.id, "account.super_admin_identity_exemption_removed", "user", target.id,
+               {"identity_documents_required": False, "restored_document_status": target.identity_status,
+                "reason": "role_changed"})
     if payload.is_active is not None:
         target.is_active = payload.is_active
         if not payload.is_active:
             db.query(RefreshSession).filter(RefreshSession.user_id == target.id,
                                             RefreshSession.revoked_at.is_(None)).update({"revoked_at": utcnow()})
     _audit(db, actor.id, "user.updated", "user", target.id,
-           {"role": target.role, "is_active": target.is_active})
+           {"role": target.role, "is_active": target.is_active,
+            "super_admin_identity_exempt": target.role == "SUPER_ADMIN"})
     db.commit()
     db.refresh(target)
     return target

@@ -109,3 +109,79 @@ def test_identity_documents_require_admin_and_review_is_audited(api_app):
             )
             assert rejected_without_reason.status_code == 422
     asyncio.run(scenario())
+
+
+def test_super_admin_profile_is_verified_by_role_without_id_upload(api_app):
+    async def scenario():
+        async with client_for(api_app) as client:
+            created = await client.post("/api/v1/auth/register", json={
+                "email": "super-profile@example.org", "full_name": "Platform Steward",
+                "password": "A-long-test-password-392!",
+            })
+            assert created.status_code == 201, created.text
+            token = created.json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+            user_id = created.json()["user"]["id"]
+            with api_app.state.test_session_factory() as db:
+                user = db.get(User, user_id)
+                user.role = "SUPER_ADMIN"
+                user.profile_complete = False
+                user.identity_status = "not_submitted"
+                db.commit()
+
+            profile = await client.get("/api/v1/auth/me", headers=headers)
+            assert profile.status_code == 200, profile.text
+            assert profile.json()["profile_complete"] is True
+            assert profile.json()["identity_status"] == "verified"
+
+            completed = await client.post(
+                "/api/v1/auth/profile/complete", headers=headers,
+                data={"phone_number": "+254733445566"},
+            )
+            assert completed.status_code == 200, completed.text
+            assert completed.json()["identity_status"] == "verified"
+            with api_app.state.test_session_factory() as db:
+                assert db.scalar(select(IdentityVerification).where(
+                    IdentityVerification.user_id == user_id
+                )) is None
+
+    asyncio.run(scenario())
+
+
+def test_profile_can_be_edited_and_phone_change_requires_reverification(api_app):
+    async def scenario():
+        async with client_for(api_app) as client:
+            created = await client.post("/api/v1/auth/register", json={
+                "email": "profile-edit@example.org", "full_name": "Editable Profile",
+                "password": "A-long-test-password-392!",
+            })
+            token = created.json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+            submitted = await client.post(
+                "/api/v1/auth/profile/complete", headers=headers,
+                data={"phone_number": "+254744556677", "national_id_number": "A12345678"},
+                files={"id_front": ("front.png", png_bytes("red"), "image/png"),
+                       "id_back": ("back.png", png_bytes("blue"), "image/png")},
+            )
+            assert submitted.status_code == 200, submitted.text
+            user_id = submitted.json()["id"]
+            with api_app.state.test_session_factory() as db:
+                user = db.get(User, user_id)
+                user.phone_verified = True
+                user.sms_alerts_enabled = True
+                user.whatsapp_alerts_enabled = True
+                db.commit()
+
+            updated = await client.patch("/api/v1/auth/profile", headers=headers, json={
+                "full_name": "Updated Profile Name", "phone_number": "+254755667788",
+            })
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["full_name"] == "Updated Profile Name"
+            assert updated.json()["phone_number"] == "+254755667788"
+            assert updated.json()["phone_verified"] is False
+            with api_app.state.test_session_factory() as db:
+                user = db.get(User, user_id)
+                assert user.sms_alerts_enabled is False
+                assert user.whatsapp_alerts_enabled is False
+
+    asyncio.run(scenario())
