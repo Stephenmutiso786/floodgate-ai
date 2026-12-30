@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import codecs
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -14,7 +15,7 @@ from app.integrations import validate_endpoint_url
 from app.models import AgricultureKnowledgeSource, utcnow
 
 
-MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_SOURCE_BYTES = 1024 * 1024 * 1024
 MAX_SOURCE_TEXT = 40_000
 MAX_CONTEXT_SOURCES = 4
 MAX_CONTEXT_CHARS = 1_800
@@ -31,6 +32,15 @@ class _VisiblePageText(HTMLParser):
         self.in_title = False
         self.title_parts: list[str] = []
         self.text_parts: list[str] = []
+        self.text_length = 0
+        self.title_length = 0
+
+    def _append_visible_text(self, data: str) -> None:
+        remaining = MAX_SOURCE_TEXT - self.text_length
+        if remaining > 0 and data:
+            clipped = data[:remaining]
+            self.text_parts.append(clipped)
+            self.text_length += len(clipped)
 
     def handle_starttag(self, tag: str, attrs) -> None:
         tag = tag.lower()
@@ -46,13 +56,17 @@ class _VisiblePageText(HTMLParser):
         elif tag == "title":
             self.in_title = False
         elif tag in {"p", "div", "li", "article", "section", "br", "h1", "h2", "h3", "tr"}:
-            self.text_parts.append("\n")
+            self._append_visible_text("\n")
 
     def handle_data(self, data: str) -> None:
         if self.in_title:
-            self.title_parts.append(data)
+            remaining = 200 - self.title_length
+            if remaining > 0:
+                clipped = data[:remaining]
+                self.title_parts.append(clipped)
+                self.title_length += len(clipped)
         if not self.skip_depth:
-            self.text_parts.append(data)
+            self._append_visible_text(data)
 
 
 def _safe_error_message(error: Exception) -> str:
@@ -77,7 +91,7 @@ async def fetch_public_source(url: str) -> dict[str, str]:
         "User-Agent": "FLOOD-GATE agricultural knowledge fetcher/1.0",
     }
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(18.0), follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0), follow_redirects=False) as client:
         for redirect_count in range(4):
             validate_endpoint_url(current_url)
             async with client.stream("GET", current_url, headers=headers) as response:
@@ -93,20 +107,44 @@ async def fetch_public_source(url: str) -> dict[str, str]:
                     raise HTTPException(status_code=415, detail="Only public HTML and plain-text pages are supported.")
                 content_length = response.headers.get("content-length")
                 if content_length and content_length.isdigit() and int(content_length) > MAX_SOURCE_BYTES:
-                    raise HTTPException(status_code=413, detail="The source page is larger than the 2 MB limit.")
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > MAX_SOURCE_BYTES:
-                        raise HTTPException(status_code=413, detail="The source page is larger than the 2 MB limit.")
+                    raise HTTPException(status_code=413, detail="The source page is larger than the 1 GB limit.")
                 encoding = response.encoding or "utf-8"
-                raw_text = bytes(body).decode(encoding, errors="replace")
+                try:
+                    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+                except LookupError:
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                page_bytes = 0
+                plain_parts: list[str] = []
+                plain_length = 0
+                parser = _VisiblePageText() if content_type != "text/plain" else None
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    page_bytes += len(chunk)
+                    if page_bytes > MAX_SOURCE_BYTES:
+                        raise HTTPException(status_code=413, detail="The source page is larger than the 1 GB limit.")
+                    decoded = decoder.decode(chunk)
+                    if parser is not None:
+                        if parser.text_length < MAX_SOURCE_TEXT:
+                            parser.feed(decoded)
+                    else:
+                        remaining = MAX_SOURCE_TEXT - plain_length
+                        if remaining > 0:
+                            clipped = decoded[:remaining]
+                            plain_parts.append(clipped)
+                            plain_length += len(clipped)
+                tail = decoder.decode(b"", final=True)
+                if parser is not None:
+                    if parser.text_length < MAX_SOURCE_TEXT:
+                        parser.feed(tail)
+                    parser.close()
+                else:
+                    remaining = MAX_SOURCE_TEXT - plain_length
+                    if remaining > 0 and tail:
+                        plain_parts.append(tail[:remaining])
+                    raw_text = "".join(plain_parts)
                 if content_type == "text/plain":
                     title = urlsplit(current_url).hostname or "Public source"
                     extracted = raw_text
                 else:
-                    parser = _VisiblePageText()
-                    parser.feed(raw_text)
                     title = " ".join(" ".join(parser.title_parts).split())[:200]
                     extracted = "\n".join(line.strip() for line in "".join(parser.text_parts).splitlines()
                                            if line.strip())
