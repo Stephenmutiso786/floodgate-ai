@@ -23,7 +23,7 @@ Create these services in one Railway project/environment:
 | PostgreSQL | Railway database service | Managed database | Must allow the `postgis` extension used by the initial migration. Verify extension support before the first API deploy. |
 | Redis | Railway Redis-compatible service | Managed or approved service | Provide its private connection URL to the API, worker and scheduler. |
 
-The web image needs `VITE_API_BASE_URL` at build time. Set the public HTTPS API origin in the web service variables; the frontend Dockerfile declares it as a build argument. Set `CORS_ORIGINS` to the exact HTTPS web origin and `FRONTEND_BASE_URL` to that same public URL. Do not use a wildcard for credentialed browser requests.
+The web image needs `VITE_API_BASE_URL` at build time. Set the public HTTPS API origin in the web service variables; the frontend Dockerfile declares it as a build argument. A runtime-only variable does not change the already-built JavaScript bundle. Set `CORS_ORIGINS` to the exact HTTPS web origin and `FRONTEND_BASE_URL` to that same public URL. Do not use a wildcard for credentialed browser requests. The Nginx `/api/` fallback resolves a Docker service named `api` at request time, so a missing private service name no longer prevents the web container from starting; on Railway's separate services, the build-time API origin is required for browser API requests.
 
 ### Keep saved API keys across deployments
 

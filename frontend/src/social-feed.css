@@ -96,6 +96,7 @@
 .fg-tools-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;max-width:900px;margin:0 auto}
 .fg-tools-grid>button{display:grid;grid-template-columns:40px minmax(0,1fr);grid-template-rows:auto auto auto;align-items:center;gap:4px 11px;min-height:130px;padding:15px;border:1px solid #292e31;border-radius:11px;background:linear-gradient(145deg,#15191b,#101314);color:#fff;text-align:left;cursor:pointer;transition:border-color .15s,transform .15s,background .15s}
 .fg-tools-grid>button:hover{transform:translateY(-2px);border-color:#258b86;background:#171e1f}
+.fg-tools-grid>button.selected{border-color:#37d9d0;background:linear-gradient(145deg,#15302f,#111819);box-shadow:0 0 0 1px #37d9d044}
 .fg-tools-grid>button>span{grid-row:1 / span 2;display:grid;place-items:center;width:38px;height:38px;border:1px solid #254a48;border-radius:10px;background:#112423;color:#46ded6}
 .fg-tools-grid>button>b{align-self:end;font-size:12px}
 .fg-tools-grid>button>small{align-self:start;color:#9ca6aa;font-size:10px;line-height:1.45}

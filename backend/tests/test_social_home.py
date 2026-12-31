@@ -1,4 +1,6 @@
 import asyncio
+import shutil
+import subprocess
 
 import httpx
 from sqlalchemy import select
@@ -78,6 +80,54 @@ def test_public_feed_watermarked_upload_anon_likes_and_mutual_follow_chat(api_ap
             blocked_chat = await client.get(f"/api/v1/social/conversations/{conversation_id}/messages",
                                            headers=auth(bob))
             assert blocked_chat.status_code == 403
+
+    asyncio.run(scenario())
+
+
+def test_video_post_streams_ranges_and_downloads_processed_watermarked_file(api_app, tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        import pytest
+        pytest.skip("ffmpeg is required to exercise the video upload pipeline")
+    source = tmp_path / "source.mp4"
+    subprocess.run([
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+        "-i", "color=c=navy:s=320x480:d=1:r=24", "-an", "-c:v", "libx264",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(source),
+    ], check=True, timeout=30)
+    clip = source.read_bytes()
+
+    async def scenario():
+        async with client_for(api_app) as client:
+            creator = await register(client, "video-creator@example.org", "Video Creator")
+            created = await client.post("/api/v1/social/posts", headers=auth(creator),
+                data={"caption": "Video buffering check", "media_kind": "video"},
+                files={"media": ("source.mp4", clip, "video/mp4")})
+            assert created.status_code == 201, created.text
+            post = created.json()
+            assert post["media_mime_type"] == "video/mp4"
+            assert post["media_bytes"] > 0
+
+            first_part = await client.get(post["media_url"], headers={"Range": "bytes=0-63"})
+            assert first_part.status_code == 206
+            assert first_part.headers["content-range"] == f"bytes 0-63/{post['media_bytes']}"
+            assert len(first_part.content) == 64
+            assert first_part.content[4:8] == b"ftyp"
+
+            last_part = await client.get(post["media_url"], headers={"Range": "bytes=-64"})
+            assert last_part.status_code == 206
+            assert last_part.headers["content-range"] == f"bytes {post['media_bytes'] - 64}-{post['media_bytes'] - 1}/{post['media_bytes']}"
+            assert len(last_part.content) == 64
+
+            full_media = await client.get(post["media_url"])
+            assert full_media.status_code == 200
+            assert len(full_media.content) == post["media_bytes"]
+            assert full_media.content != clip
+
+            download = await client.get(f"/api/v1/social/posts/{post['id']}/download")
+            assert download.status_code == 200
+            assert download.content == full_media.content
+            assert "attachment; filename=\"flood-gate-post-" in download.headers["content-disposition"]
 
     asyncio.run(scenario())
 

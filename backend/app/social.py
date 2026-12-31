@@ -300,15 +300,28 @@ async def social_post_media(post_id: int, request: Request, viewer: User | None 
     headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-store",
                "X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"}
     range_header = request.headers.get("range")
-    if range_header and range_header.startswith("bytes="):
+    if range_header:
         try:
-            start_text, end_text = range_header[6:].split("-", 1)
-            start = int(start_text or 0)
-            end = min(int(end_text) if end_text else len(data) - 1, len(data) - 1)
-            if start > end or start >= len(data):
+            unit, separator, spec = range_header.partition("=")
+            if unit.strip().lower() != "bytes" or not separator or "," in spec:
+                raise ValueError("unsupported range")
+            start_text, dash, end_text = spec.strip().partition("-")
+            if not dash or (not start_text and not end_text):
+                raise ValueError("empty range")
+            if not start_text:
+                suffix_length = int(end_text)
+                if suffix_length <= 0:
+                    raise ValueError("invalid suffix length")
+                start = max(0, len(data) - suffix_length)
+                end = len(data) - 1
+            else:
+                start = int(start_text)
+                end = min(int(end_text) if end_text else len(data) - 1, len(data) - 1)
+            if start < 0 or start > end or start >= len(data):
                 raise ValueError("invalid range")
         except ValueError as error:
-            raise HTTPException(status_code=416, detail="Requested media range is invalid.") from error
+            raise HTTPException(status_code=416, detail="Requested media range is invalid.",
+                                headers={"Content-Range": f"bytes */{len(data)}"}) from error
         headers.update({"Content-Range": f"bytes {start}-{end}/{len(data)}", "Content-Length": str(end - start + 1)})
         return Response(data[start:end + 1], status_code=206, media_type=post.media_mime_type, headers=headers)
     headers["Content-Length"] = str(len(data))
