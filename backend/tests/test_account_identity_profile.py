@@ -63,6 +63,12 @@ def test_new_account_is_gated_until_private_profile_submission(api_app):
             assert picture.status_code == 200
             assert picture.headers["cache-control"] == "private, no-store"
             assert picture.content.startswith(b"\x89PNG\r\n\x1a\n")
+            social_picture = await client.get(
+                "/api/v1/social/profiles/profile_first/picture", headers=headers,
+            )
+            assert social_picture.status_code == 200
+            assert social_picture.headers["cache-control"] == "private, no-store"
+            assert social_picture.content == picture.content
             with api_app.state.test_session_factory() as db:
                 record = db.scalar(select(IdentityVerification))
                 assert record.status == "pending"

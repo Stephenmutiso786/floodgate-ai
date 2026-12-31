@@ -76,7 +76,7 @@ function Avatar({ author, size = 'normal', api = null, publicOnly = false, refre
     }).catch(() => { if (alive) setSrc(''); });
     return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [author?.profile_picture_url, author?.updated_at, author?.has_profile_picture, author?.username, publicOnly, refreshKey]);
-  return <span className={`social-avatar ${size}`}>{src ? <img src={src} alt="" loading="lazy" /> : (author?.username || author?.full_name || 'F').slice(0, 1).toUpperCase()}</span>;
+  return <span className={`social-avatar ${size}`}>{src ? <img src={src} alt="" loading="lazy" onError={() => setSrc('')} /> : (author?.username || author?.full_name || 'F').slice(0, 1).toUpperCase()}</span>;
 }
 
 function VerifiedLabel({ author, children }) {
