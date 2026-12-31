@@ -4,7 +4,7 @@
 # hostless value such as ":8000". Never render those as an Nginx upstream.
 case "${API_PROXY_UPSTREAM:-}" in
     ""|:*)
-        API_PROXY_UPSTREAM="flood-gate-api.railway.internal:8080"
+        API_PROXY_UPSTREAM="floodgate-ai.railway.internal:8080"
         export API_PROXY_UPSTREAM
         ;;
 esac
