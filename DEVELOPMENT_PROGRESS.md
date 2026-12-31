@@ -24,12 +24,21 @@ The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/
 - [x] Research CSV upload with size/provenance/hash checks, PostgreSQL storage, admin training queue, chronological/event/geography evaluation, candidate artifact storage, metrics and review records that cannot enable warnings.
 - [x] Responsive React frontend for registration, sign-in, reset/verification links, monitoring, weather chart/table, farms, community reports, alert inbox/preferences including phone verification, research datasets and role-protected administration.
 - [x] Screenshot-guided map-first monitoring command center with account-backed location markers, current provider conditions, approved warnings, hourly rainfall forecast and modelled discharge panels. Missing risk layers are labeled unavailable instead of showing inferred or sample risk values.
-- [x] Role-routed Public, Operations and System Administration portal experiences with separate navigation, responsive mobile drawer, dark navigation and light data workspace. Operations and administration screens use API-backed counts and provider/model states; community submissions remain labeled unverified.
+- [x] Role-routed Public, Operations and System Administration portal experiences with separate navigation, responsive mobile drawer, dark navigation and light data workspace. Operations and administration screens use API-backed counts and provider/model states; community reports show their human review state while remaining distinct from gauge data.
 - [x] Farmer crop photo scan, livestock animal/health/care records and farm prediction pages with private owner-scoped endpoints, image validation, usage caps, model consent and conservative clinical safety language.
-- [x] Super Admin API Management Centre with automatically seeded providers, encrypted credentials, enablement and monthly limits, read-only health tests, usage, logs and audited configuration changes. Open-Meteo, its Flood API, Africa's Talking, WhatsApp Cloud and configurable farmer-facing model endpoints have backend adapters; other catalogue entries remain clearly marked as pending adapter work.
+- [x] Super Admin API Management Centre with automatically seeded providers, encrypted credentials, enablement and monthly limits, read-only health tests, usage, logs and audited configuration changes. Open-Meteo, its Flood API, Mobile Sasa SMS, WhatsApp Cloud and configurable farmer-facing model endpoints have backend adapters; other catalogue entries remain clearly marked as pending adapter work.
+- [x] Mobile Sasa SMS adapter for phone verification, identity-review updates, opted-in alert delivery and Super Admin custom/fixed batch messages to active accounts with verified phone numbers. API token and sender ID are configured in API Management; provider acceptance is recorded separately from handset delivery.
+- [x] Public social Home with unique usernames, watermarked/compressed photo and video posts, stories, follows, likes, comments, blocking, private accounts, direct messages, community rules, content reports, account restrictions, appeals and deactivation. Live streaming is not included.
+- [x] Human review queue for community flood observations with evidence notes, reviewer identity/time, status filters and audit entries. Review does not turn reports into gauge observations, risk scores or warning triggers.
+- [x] Admin-managed county assignment for monitoring officers. The API scopes their report feed and draft-warning access to assigned counties; user role changes remove stale assignments.
 - [x] Docker Compose and Railway multi-service deployment runbook; setup, data, database, API, security, deployment and testing documentation.
 
 ## Validation completed locally
+
+- [x] December 31, 2026: 41 backend tests passed when excluding `tests/test_ml.py` (scikit-learn is unavailable in this environment); Python compilation passed.
+- [x] December 31, 2026: fresh SQLite Alembic upgrade, downgrade to `0013_social_home_and_messaging` and re-upgrade through `0015_county_scoped_operations` completed.
+- [x] December 31, 2026: focused community-review and county-scope API tests passed (5 tests), including cross-county and location mismatch rejection; Python compilation passed.
+- [x] December 31, 2026: Vite production build completed with the community report review and county assignment UI.
 
 - [x] Frontend production build completed with Vite after the river-discharge UI was added.
 - [x] Frontend production build completed with Vite after the screenshot-guided command-center update.
@@ -47,12 +56,13 @@ The supplied ZIP contained a React/Vite JavaScript frontend and a small FastAPI/
 ## Outstanding product and integration work
 
 - No sourced, geographically representative flood-event dataset or independently validated operational model exists. The prediction API deliberately says no validated model is deployed.
+- There is no checkout, order or payment-confirmation flow in this application, so no purchase-confirmation SMS event exists to connect. Mobile Sasa admin messages and identity/alert SMS are implemented independently.
 - Weather and GloFAS modelled discharge are connected. Local rain/river gauges, water-stage observations, historical weather/event feeds and satellite products are not connected. GloFAS river selection and local representativeness need field/provider review.
 - Text location search is optional and disabled until an operator deliberately enables/configures it. Public Nominatim use must follow its current application-wide policy.
 - Public risk-map layers and public warning geometry are not implemented because there is no non-private spatial warning dataset.
-- SMS and WhatsApp adapters now read credentials from the Super Admin API centre; provider registration, approved WhatsApp template setup, real provider acceptance, handset delivery receipts and escalation rules remain unverified or unimplemented.
+- SMS and WhatsApp adapters read credentials from the Super Admin API centre. Mobile Sasa credentials and sender registration, live provider acceptance, webhook-based handset delivery receipts, approved WhatsApp template setup and escalation rules still require production configuration and acceptance checks.
 - Crop disease, livestock and farm prediction model services require administrator-supplied endpoints and independent local evaluation. No such model, Kenyan disease dataset, verified veterinary knowledge base, expert network or specialist portal is shipped.
-- There is no privacy deletion/retention UI, managed backup/restore procedure, MFA, external monitoring, CSP policy, load test, penetration test or live Railway deployment.
+- There is no user-facing privacy export/retention policy workflow, managed backup/restore status, MFA, external monitoring, CSP policy, load test, penetration test or live Railway deployment.
 - The API currently calls synchronous SQLAlchemy from async handlers, and scheduled weather refresh is sequential. Address these before high-volume use.
 
 ## Known constraints

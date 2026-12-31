@@ -603,6 +603,28 @@ class ObservationCreate(BaseModel):
     observed_at: datetime | None = None
 
 
+class ObservationReview(BaseModel):
+    status: Literal["verified", "rejected"]
+    review_notes: str = Field(min_length=20, max_length=2000)
+
+    @field_validator("review_notes", mode="before")
+    @classmethod
+    def clean_review_notes(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class CountyAssignmentsUpdate(BaseModel):
+    counties: list[str] = Field(max_length=47)
+
+    @field_validator("counties")
+    @classmethod
+    def clean_counties(cls, value: list[str]) -> list[str]:
+        cleaned = [county.strip() for county in value if isinstance(county, str) and county.strip()]
+        if len({county.casefold() for county in cleaned}) != len(cleaned):
+            raise ValueError("County assignments must be unique.")
+        return cleaned
+
+
 class AlertCreate(BaseModel):
     location_id: int | None = None
     area_label: str = Field(min_length=2, max_length=200)
@@ -648,7 +670,6 @@ class RoleUpdate(BaseModel):
         if value not in allowed:
             raise ValueError("Unsupported role.")
         return value
-
 
 class EmailTokenRequest(BaseModel):
     token: str = Field(min_length=20, max_length=256)

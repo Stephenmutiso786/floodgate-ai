@@ -7,6 +7,7 @@ PostgreSQL is the production database. Alembic runs the initial metadata migrati
 | Table | Purpose and main relationships |
 | --- | --- |
 | `users` | Account identity, password hash, role, verification, active state, and email/SMS/WhatsApp warning opt-ins. |
+| `user_county_assignments` | Admin-assigned Kenya county scopes for monitoring officers, with assigning administrator and timestamp. |
 | `refresh_sessions` | Rotating opaque sessions; stores token hashes, expiry, revoke time, client metadata. |
 | `email_action_tokens` | Single-use, hashed email verification and password reset tokens. |
 | `phone_verifications` | Short-lived phone ownership challenges, HMAC code hashes, attempts, expiry, and consumption state. |
@@ -15,7 +16,7 @@ PostgreSQL is the production database. Alembic runs the initial metadata migrati
 | `weather_forecasts` | Unique location/provider/valid-time forecast rows with hourly variables and provider payload marker. |
 | `river_discharge_forecasts` | Daily location/provider rows for modelled GloFAS discharge, including retrieval time and selected model grid coordinates. |
 | `farms` | Account-owned agricultural points and basic crop/area metadata. |
-| `observations` | Community reports with source, coordinates, reported values, and observed time. Risk fields remain null unless a future validated workflow writes them. |
+| `observations` | Community reports with source, coordinates, reported values, observed time, and an audited human review disposition. Review status does not populate operational risk fields. |
 | `flood_predictions` | Reserved model-output history, version, horizon, factors, status, and data timestamp. No operational model currently writes rows. |
 | `alerts` | Draft and approved warnings with area, severity, source, approval identities, validity window, and dedupe key. |
 | `in_app_notifications` | Per-user warning inbox and read timestamp, unique by alert/user. |
@@ -43,4 +44,4 @@ Roles are stored on the user record and enforced by FastAPI dependencies. This k
 
 Uploaded CSVs are capped at 20 MiB by the API and stored as PostgreSQL binary values so workers can read them without a shared filesystem. Model artifacts are stored the same way. This simplifies the current deployment topology but uses database storage for binary research material; operators must monitor database size and configure backups before accepting large or sensitive datasets. No deletion/retention policy UI exists yet.
 
-River stations, satellite scenes and historical flood events are not modeled as connected data flows yet. Provider secrets remain in service environment configuration, not the database. Delivery receipt webhooks are not connected.
+River stations, satellite scenes and historical flood events are not modeled as connected data flows yet. Provider API tokens are encrypted in the database. Mobile Sasa SMS acceptance is recorded, but delivery-receipt webhooks are not connected.

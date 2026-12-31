@@ -19,7 +19,7 @@ The browser keeps the short-lived access token in React state and uses an HTTP-o
 
 1. **Account:** register or sign in; the API returns a bearer access token and rotates an opaque refresh session stored as a hash. When verification is enabled, email links go through SMTP.
 2. **Monitoring:** a user submits a place search, selects a map point, uses GPS after a button press, or enters coordinates. A saved location is owned by that account. Weather refresh calls Open-Meteo and stores a snapshot and hourly rows with retrieval and validity timestamps.
-3. **Community report:** the API stores user-submitted rainfall/river observations with a source label and no model risk score.
+3. **Community report:** the API stores user-submitted rainfall/river observations with a source label and no model risk score. Administrators can record a reviewed/rejected decision with evidence notes; the reviewed report stays distinct from instrument data and forecast output. Monitoring officers see only assigned-county reports and can draft warnings only within their assigned area.
 4. **Warning:** a monitoring officer or administrator saves a draft. An administrator approves it; the API publishes it, creates recipient in-app notifications and delivery records, and queues email for verified users who opted in. Notifications are not derived from an unvalidated model.
 5. **Research:** a researcher uploads a CSV and provenance metadata. An administrator queues a Celery job. The worker evaluates labeled data and stores an artifact and metrics as a research candidate. A super administrator can record external-review or rejection decisions. Neither decision activates predictions.
 

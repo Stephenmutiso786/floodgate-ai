@@ -10,9 +10,9 @@ Available user workflows include personal monitoring locations, provider weather
 
 ## Operations Portal
 
-`MONITORING_OFFICER` accounts enter the Operations Portal. Its command centre shows recent community reports on a map, provider status, active approved warnings and the prediction-engine status. Report markers are explicitly labeled as unverified submissions. The operations console supports drafting warnings; approval remains restricted to administrators.
+`MONITORING_OFFICER` accounts enter the Operations Portal. Its command centre shows recent community reports on a map, provider status, active approved warnings and the prediction-engine status. Report markers remain labeled as community submissions, with human review status tracked separately. The operations console supports drafting warnings; approval remains restricted to administrators.
 
-The current user model has no assigned-county or assigned-station records. Monitoring officers therefore do not yet have county-scoped access. The report feed is currently visible to monitoring officers across the system, and the map shows submitted report coordinates. County assignment and backend-enforced geographic filtering are required before this portal should be used by operational teams across multiple regions.
+Administrators can assign monitoring officers to one or more of Kenya's 47 counties. The API filters their community report feed and draft-warning queue, and rejects warning drafts outside the assigned counties. Published warnings remain visible across regions as public safety information. An officer with no assigned county sees no private draft queue and cannot draft warnings.
 
 ## Administration and Super Admin Portal
 
@@ -24,11 +24,11 @@ The Super Admin also has an API Management Centre for the provider catalogue, en
 
 - The public page exposes approved warnings and safety information without login, but no public flood-risk map is available because no validated spatial risk layer is connected.
 - Monitored-location totals are account subscriptions, not sensor-station counts. No station registry or station-online metric exists yet.
-- Community reports have no review state or incident-verification workflow yet. They must not be treated as confirmed incidents or sensor measurements.
+- Community reports now have an admin review queue with evidence notes and an audited verified/rejected disposition. Review documents a human assessment only; reports remain community submissions and are not turned into gauge measurements, flood predictions or automatic warnings.
 - No validated operational flood-prediction model is deployed. Research model candidates cannot create public warnings.
 - Crop, livestock and farm prediction pages are implemented, but no disease model or yield model is shipped. Farmer-facing inference stays disabled until an administrator configures and reviews a suitable model. Model output is preliminary; animal treatment and medicine decisions require a qualified veterinarian.
-- Farmer and veterinary specialist roles, county-level agricultural officer assignment, national disease outbreak review, expert directory and verified knowledge base are not implemented yet.
-- System uptime, backup status, database health, county assignments, MFA enrollment and several system-configuration controls are not exposed by the current backend.
+- Farmer and veterinary specialist roles, county agricultural officer assignment, national disease outbreak review, expert directory and verified knowledge base are not implemented yet.
+- API/database readiness is available at the health endpoint, but managed backup status, MFA enrollment and several deployment configuration controls are not exposed in the portal.
 
 ## Permission enforcement
 

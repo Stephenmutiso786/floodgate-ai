@@ -21,7 +21,7 @@ import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 from sqlalchemy import delete
@@ -49,7 +49,7 @@ from app.models import (AgricultureKnowledgeSource, AgricultureLearningCase, Agr
                         PhoneVerification,
                         RiverDischargeForecast,
                         ResearchDataset,
-                        ProviderState, RefreshSession, User, WeatherForecast,
+                        ProviderState, RefreshSession, User, UserCountyAssignment, WeatherForecast,
                         WeatherSnapshot, utcnow)
 from app.providers.open_meteo import (ATTRIBUTION, PROVIDER_NAME, ProviderUnavailable,
                                       fetch_county_forecasts, fetch_forecast)
@@ -70,7 +70,8 @@ from app.schemas import (AdminSmsSend, AgricultureKnowledgeSourceCreate, Agricul
                          LivestockCareRecordCreate, LivestockCareRecordPublic,
                          LocationCreate, LocationPublic, LoginRequest,
                          ModelReview, NotificationPreferences, ProfileUpdate,
-                         NotificationPreferencesUpdate, ObservationCreate, PasswordResetComplete,
+                         NotificationPreferencesUpdate, ObservationCreate, ObservationReview, PasswordResetComplete,
+                         CountyAssignmentsUpdate,
                          PhoneVerificationConfirm, PhoneVerificationRequest,
                          PasswordResetRequest, RefreshResponse, RoleUpdate, IdentityReviewUpdate, GuestAccessSettingsUpdate,
                          ResearchDatasetPublic, TrainingJobCreate, UserCreate, UserPublic, UsernameUpdate,
@@ -241,6 +242,25 @@ def _username_suggestions(db: Session, requested: str, limit: int = 5) -> list[s
         if len(candidates) >= limit:
             break
     return candidates
+
+
+def _county_key(value: str | None) -> str:
+    normalized = re.sub(r"\s+", " ", (value or "").strip().casefold())
+    return re.sub(r"\s+county$", "", normalized)
+
+
+def _county_column_key(column):
+    return func.trim(func.replace(func.lower(func.trim(column)), " county", ""))
+
+
+def _counties_named_in_text(value: str | None) -> set[str]:
+    text_value = re.sub(r"\s+", " ", (value or "").strip().casefold())
+    matches = set()
+    for item in KENYA_COUNTY_POINTS:
+        county = _county_key(str(item["county"]))
+        if re.search(rf"\b{re.escape(county)}(?:\s+county)?\b", text_value):
+            matches.add(county)
+    return matches
 
 
 @app.get("/api/v1/health/live")
@@ -1379,7 +1399,13 @@ async def get_river_discharge(location_id: int, limit: int = Query(default=60, g
 @app.get("/api/v1/observations")
 async def list_observations(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     query = select(Observation).order_by(Observation.observed_at.desc()).limit(limit)
-    if user.role not in ADMIN_ROLES + ("MONITORING_OFFICER", "RESEARCHER"):
+    if user.role == "MONITORING_OFFICER":
+        assigned = db.scalars(select(UserCountyAssignment.county).where(
+            UserCountyAssignment.user_id == user.id)).all()
+        if not assigned:
+            return []
+        query = query.where(_county_column_key(Observation.county).in_([_county_key(county) for county in assigned]))
+    elif user.role not in ADMIN_ROLES + ("RESEARCHER",):
         query = query.where(Observation.user_id == user.id)
     return list(db.scalars(query).all())
 
@@ -1396,6 +1422,58 @@ async def create_observation(payload: ObservationCreate, request: Request, user:
     db.refresh(item)
     return {"observation": item, "risk_assessment": None,
             "message": "Community report stored. User-submitted values are not verified measurements or an official risk assessment."}
+
+
+@app.get("/api/v1/admin/observations")
+async def observation_review_queue(
+        review_status: str = Query(default="pending", pattern="^(pending|verified|rejected|all)$"),
+        limit: int = Query(default=100, ge=1, le=500),
+        actor: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
+    query = select(Observation).order_by(Observation.observed_at.desc()).limit(limit)
+    if review_status != "all":
+        query = query.where(Observation.review_status == review_status)
+    rows = db.scalars(query).all()
+    result = []
+    for item in rows:
+        reporter = db.get(User, item.user_id) if item.user_id else None
+        reviewer = db.get(User, item.reviewed_by_id) if item.reviewed_by_id else None
+        result.append({
+            "id": item.id, "location_name": item.location_name, "county": item.county,
+            "latitude": item.latitude, "longitude": item.longitude,
+            "rainfall_mm": item.rainfall_mm, "river_level_m": item.river_level_m,
+            "notes": item.notes, "observed_at": item.observed_at, "source": item.source,
+            "review_status": item.review_status, "review_notes": item.review_notes,
+            "reviewed_at": item.reviewed_at,
+            "reporter": {"id": reporter.id, "username": reporter.username,
+                         "full_name": reporter.full_name} if reporter else None,
+            "reviewer": {"id": reviewer.id, "username": reviewer.username,
+                         "full_name": reviewer.full_name} if reviewer else None,
+            "risk_assessment": None,
+            "data_notice": "Administrative review records the stated evidence; it does not turn this community report into a gauge measurement or flood forecast.",
+        })
+    return {"reports": result, "review_status": review_status, "limit": limit}
+
+
+@app.patch("/api/v1/admin/observations/{observation_id}/review")
+async def review_community_observation(observation_id: int, payload: ObservationReview,
+                                       actor: User = Depends(require_roles(*ADMIN_ROLES)),
+                                       db: Session = Depends(get_db)):
+    item = db.get(Observation, observation_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Community report not found.")
+    item.review_status = payload.status
+    item.reviewed_by_id = actor.id
+    item.reviewed_at = utcnow()
+    item.review_notes = payload.review_notes
+    _audit(db, actor.id, f"observation.{payload.status}", "observation", item.id,
+           {"county": item.county, "source": item.source,
+            "review_notes_present": bool(item.review_notes)})
+    db.commit()
+    db.refresh(item)
+    return {"id": item.id, "review_status": item.review_status,
+            "reviewed_at": item.reviewed_at, "reviewed_by_id": item.reviewed_by_id,
+            "review_notes": item.review_notes,
+            "message": "Review recorded. The report remains user-submitted data and does not create a flood prediction or official warning."}
 
 
 @app.get("/api/v1/locations/{location_id}/predictions")
@@ -1459,6 +1537,26 @@ async def mark_notification_read(notification_id: int, user: User = Depends(get_
 async def create_alert(payload: AlertCreate, user: User = Depends(require_roles(*ALERT_AUTHOR_ROLES)), db: Session = Depends(get_db)):
     if payload.location_id and not db.get(MonitoredLocation, payload.location_id):
         raise HTTPException(status_code=404, detail="Monitored location not found.")
+    if user.role == "MONITORING_OFFICER":
+        assigned = db.scalars(select(UserCountyAssignment.county).where(
+            UserCountyAssignment.user_id == user.id)).all()
+        if not assigned:
+            raise HTTPException(status_code=403, detail="A system administrator must assign your account to one or more counties before you can draft warnings.")
+        assigned_folded = {_county_key(county) for county in assigned}
+        named_counties = _counties_named_in_text(payload.area_label)
+        outside_counties = named_counties - assigned_folded
+        if outside_counties:
+            raise HTTPException(status_code=403, detail="A warning draft cannot name counties outside your assigned scope.")
+        if payload.location_id:
+            location = db.get(MonitoredLocation, payload.location_id)
+            location_county = _county_key(location.county) if location else ""
+            if not location or location_county not in assigned_folded:
+                raise HTTPException(status_code=403, detail="Monitoring officers can draft warnings only for an assigned county.")
+            if named_counties and location_county not in named_counties:
+                raise HTTPException(status_code=403, detail="The warning area does not match the selected monitored location county.")
+        else:
+            if not (named_counties & assigned_folded):
+                raise HTTPException(status_code=403, detail="Include one of your assigned county names in the warning area, or select a monitored location in that county.")
     dedupe_date = (payload.starts_at or utcnow()).date().isoformat()
     dedupe_key = sha256("|".join([
         str(payload.location_id or ""), payload.area_label.strip().casefold(),
@@ -1596,7 +1694,10 @@ async def download_operations_report(actor: User = Depends(require_roles(*ADMIN_
         "active monitored locations": db.scalar(select(func.count(MonitoredLocation.id)).where(MonitoredLocation.is_active.is_(True))) or 0,
         "stored weather forecast rows": db.scalar(select(func.count(WeatherForecast.id))) or 0,
         "stored GloFAS discharge rows": db.scalar(select(func.count(RiverDischargeForecast.id))) or 0,
-        "community observations (unverified)": db.scalar(select(func.count(Observation.id))) or 0,
+        "community reports total": db.scalar(select(func.count(Observation.id))) or 0,
+        "community reports pending review": db.scalar(select(func.count(Observation.id)).where(Observation.review_status == "pending")) or 0,
+        "community reports verified by admin review": db.scalar(select(func.count(Observation.id)).where(Observation.review_status == "verified")) or 0,
+        "community reports rejected by admin review": db.scalar(select(func.count(Observation.id)).where(Observation.review_status == "rejected")) or 0,
         "active warnings": db.scalar(select(func.count(Alert.id)).where(Alert.state == "active")) or 0,
         "draft warnings": db.scalar(select(func.count(Alert.id)).where(Alert.state == "draft")) or 0,
         "registered research datasets": db.scalar(select(func.count(ResearchDataset.id))) or 0,
@@ -1623,7 +1724,7 @@ async def download_operations_report(actor: User = Depends(require_roles(*ADMIN_
         "MODEL AND WARNING LIMITS",
         "No validated flood-event prediction model is deployed. No flood probability is generated by this report.",
         "Open-Meteo values are weather forecasts. GloFAS values are modelled river discharge, not a local gauge reading.",
-        "Community observations are user-submitted and remain unverified unless separately reviewed.",
+        "Community reports remain user-submitted information. Human review status does not make a report a gauge reading or flood prediction.",
         "Draft warning records are not public alerts. Follow official county and national emergency instructions.",
         "",
         "RECENT WARNING RECORDS",
@@ -1662,6 +1763,45 @@ async def admin_users(limit: int = Query(default=100, ge=1, le=500), user: User 
     if changed:
         db.commit()
     return users
+
+
+@app.get("/api/v1/admin/kenya-counties")
+async def admin_kenya_counties(actor: User = Depends(require_roles(*ADMIN_ROLES))):
+    return {"counties": sorted(str(item["county"]) for item in KENYA_COUNTY_POINTS)}
+
+
+@app.get("/api/v1/admin/county-assignments")
+async def admin_county_assignments(actor: User = Depends(require_roles(*ADMIN_ROLES)),
+                                   db: Session = Depends(get_db)):
+    rows = db.scalars(select(UserCountyAssignment).order_by(
+        UserCountyAssignment.user_id, UserCountyAssignment.county)).all()
+    result: dict[str, list[str]] = {}
+    for row in rows:
+        result.setdefault(str(row.user_id), []).append(row.county)
+    return result
+
+
+@app.put("/api/v1/admin/users/{user_id}/county-assignments")
+async def update_county_assignments(user_id: int, payload: CountyAssignmentsUpdate,
+                                    actor: User = Depends(require_roles(*ADMIN_ROLES)),
+                                    db: Session = Depends(get_db)):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if target.role != "MONITORING_OFFICER":
+        raise HTTPException(status_code=409, detail="County assignments are available only for monitoring officer accounts.")
+    available = {str(item["county"]).casefold(): str(item["county"]) for item in KENYA_COUNTY_POINTS}
+    if any(county.casefold() not in available for county in payload.counties):
+        raise HTTPException(status_code=422, detail="Choose counties from the supported Kenya county list.")
+    counties = sorted({available[county.casefold()] for county in payload.counties})
+    db.query(UserCountyAssignment).filter(UserCountyAssignment.user_id == target.id).delete()
+    db.add_all([UserCountyAssignment(user_id=target.id, county=county, assigned_by_id=actor.id)
+                for county in counties])
+    _audit(db, actor.id, "user.county_assignments_updated", "user", target.id,
+           {"county_count": len(counties), "counties": counties})
+    db.commit()
+    return {"user_id": target.id, "counties": counties,
+            "message": "County scope saved. Monitoring report access and warning drafts are enforced by the API."}
 
 
 @app.get("/api/v1/admin/users/{user_id}/identity-documents")
@@ -1804,6 +1944,8 @@ async def update_user(user_id: int, payload: RoleUpdate, actor: User = Depends(r
         raise HTTPException(status_code=409, detail="You cannot suspend your own active session account.")
     previous_role = target.role
     target.role = payload.role
+    if previous_role == "MONITORING_OFFICER" and target.role != "MONITORING_OFFICER":
+        db.query(UserCountyAssignment).filter(UserCountyAssignment.user_id == target.id).delete()
     if target.role == "SUPER_ADMIN":
         _apply_super_admin_profile_policy(db, target)
     elif previous_role == "SUPER_ADMIN" and target.identity_status == "verified":
@@ -1829,7 +1971,40 @@ async def update_user(user_id: int, payload: RoleUpdate, actor: User = Depends(r
 
 @app.get("/api/v1/admin/alerts")
 async def admin_alerts(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(require_roles(*ADMIN_ROLES + ("MONITORING_OFFICER",))), db: Session = Depends(get_db)):
-    return list(db.scalars(select(Alert).order_by(Alert.created_at.desc()).limit(limit)).all())
+    query = select(Alert).order_by(Alert.created_at.desc()).limit(limit)
+    if user.role == "MONITORING_OFFICER":
+        assigned = db.scalars(select(UserCountyAssignment.county).where(
+            UserCountyAssignment.user_id == user.id)).all()
+        if not assigned:
+            return list(db.scalars(query.where(Alert.state != "draft")).all())
+        county_values = [county.casefold() for county in assigned]
+        assigned_locations = select(MonitoredLocation.id).where(
+            _county_column_key(MonitoredLocation.county).in_(county_values))
+        area_matches = [func.lower(Alert.area_label).like(f"%{county.casefold()}%")
+                        for county in assigned]
+        draft_scope = or_(Alert.location_id.in_(assigned_locations),
+                          and_(Alert.location_id.is_(None), or_(*area_matches)))
+        query = query.where(or_(Alert.state != "draft", draft_scope))
+        rows = list(db.scalars(query).all())
+        assigned_folded = {_county_key(county) for county in assigned}
+        scoped_rows = []
+        for alert in rows:
+            if alert.state != "draft":
+                scoped_rows.append(alert)
+                continue
+            named_counties = _counties_named_in_text(alert.area_label)
+            if named_counties - assigned_folded:
+                continue
+            if alert.location_id:
+                location = db.get(MonitoredLocation, alert.location_id)
+                location_county = _county_key(location.county) if location else ""
+                if location_county not in assigned_folded or (named_counties and location_county not in named_counties):
+                    continue
+            elif not (named_counties & assigned_folded):
+                continue
+            scoped_rows.append(alert)
+        return scoped_rows
+    return list(db.scalars(query).all())
 
 
 @app.get("/api/v1/admin/audit-logs")

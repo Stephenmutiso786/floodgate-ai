@@ -21,7 +21,7 @@ None of those sources is bundled as labeled model-training data in this reposito
 
 ## Portal modules already wired to real workflows
 
-The current portal includes dashboard/command centre, locations and maps, weather, county outlook, community incident reports, warning review and notifications, farm records, crop scans, livestock health records, farm advisories, agriculture knowledge and feedback, research dataset registration/training/model review, API integrations, identity/access administration, and security audit activity. The system now also has an audited operations PDF report and consented camera-selfie identity submission.
+The current portal includes dashboard/command centre, locations and maps, weather, county outlook, community incident reporting and admin review, county-scoped operations access, warning review and notifications, farm records, crop scans, livestock health records, farm advisories, agriculture knowledge and feedback, research dataset registration/training/model review, API integrations including Mobile Sasa SMS, identity/access administration, and security audit activity. The system also has an audited operations PDF report, consented camera-selfie identity submission and social Home. Live streaming is excluded.
 
 ## Identity photo limits
 

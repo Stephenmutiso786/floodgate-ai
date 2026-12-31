@@ -3,7 +3,7 @@ import asyncio
 import httpx
 from sqlalchemy import select
 
-from app.models import SocialPost, User
+from app.models import AuditLog, MonitoredLocation, Observation, SocialPost, User
 from tests.conftest import register, test_png_bytes as png_bytes
 
 
@@ -72,6 +72,110 @@ def test_public_feed_watermarked_upload_anon_likes_and_mutual_follow_chat(api_ap
             blocked_chat = await client.get(f"/api/v1/social/conversations/{conversation_id}/messages",
                                            headers=auth(bob))
             assert blocked_chat.status_code == 403
+
+    asyncio.run(scenario())
+
+
+def test_community_observation_human_review_is_authorized_audited_and_stays_non_predictive(api_app):
+    async def scenario():
+        async with client_for(api_app) as client:
+            reporter = await register(client, "field-reporter@example.org", "Field Reporter")
+            admin = await register(client, "report-reviewer@example.org", "Report Reviewer")
+            headers = auth(reporter)
+            created = await client.post("/api/v1/observations", headers=headers, json={
+                "location_name": "River bridge", "county": "Tana River",
+                "latitude": -1.2, "longitude": 40.1, "river_level_m": 2.4,
+                "notes": "Water approached the bridge marker at 08:00.",
+            })
+            assert created.status_code == 201, created.text
+            report_id = created.json()["observation"]["id"]
+            assert created.json()["observation"]["review_status"] == "pending"
+            assert created.json()["risk_assessment"] is None
+
+            denied = await client.get("/api/v1/admin/observations", headers=headers)
+            assert denied.status_code == 403
+            with api_app.state.test_session_factory() as db:
+                db.get(User, admin["user"]["id"]).role = "ADMIN"
+                db.commit()
+
+            queue = await client.get("/api/v1/admin/observations?review_status=pending", headers=auth(admin))
+            assert queue.status_code == 200, queue.text
+            assert queue.json()["reports"][0]["id"] == report_id
+            reviewed = await client.patch(f"/api/v1/admin/observations/{report_id}/review",
+                headers=auth(admin), json={"status": "verified",
+                    "review_notes": "Checked the county field log reference TANA-OBS-31 and confirmed location and observed time."})
+            assert reviewed.status_code == 200, reviewed.text
+            assert reviewed.json()["review_status"] == "verified"
+            assert "does not create a flood prediction" in reviewed.json()["message"]
+
+            verified = await client.get("/api/v1/admin/observations?review_status=verified", headers=auth(admin))
+            assert verified.status_code == 200
+            assert verified.json()["reports"][0]["reviewer"]["id"] == admin["user"]["id"]
+            with api_app.state.test_session_factory() as db:
+                assert db.scalar(select(AuditLog.id).where(
+                    AuditLog.actor_id == admin["user"]["id"], AuditLog.action == "observation.verified",
+                    AuditLog.resource_id == str(report_id)))
+            my_reports = await client.get("/api/v1/observations", headers=headers)
+            assert my_reports.status_code == 200
+            assert my_reports.json()[0]["review_status"] == "verified"
+
+    asyncio.run(scenario())
+
+
+def test_monitoring_officer_county_scope_limits_reports_and_warning_drafts(api_app):
+    async def scenario():
+        async with client_for(api_app) as client:
+            reporter = await register(client, "county-reporter@example.org", "County Reporter")
+            officer = await register(client, "county-officer@example.org", "County Officer")
+            admin = await register(client, "county-admin@example.org", "County Admin")
+            with api_app.state.test_session_factory() as db:
+                db.get(User, officer["user"]["id"]).role = "MONITORING_OFFICER"
+                db.get(User, admin["user"]["id"]).role = "ADMIN"
+                db.add_all([
+                    Observation(user_id=reporter["user"]["id"], location_name="Hola bridge", county="Tana River County",
+                                latitude=-1.5, longitude=40.0, source="community_report"),
+                    Observation(user_id=reporter["user"]["id"], location_name="Kilifi crossing", county="Kilifi",
+                                latitude=-3.6, longitude=39.8, source="community_report"),
+                ])
+                tracked_location = MonitoredLocation(owner_id=reporter["user"]["id"], name="Hola bridge",
+                    county="Tana River", latitude=-1.5, longitude=40.0)
+                db.add(tracked_location)
+                db.commit()
+                tracked_location_id = tracked_location.id
+
+            officer_headers = auth(officer)
+            assert (await client.get("/api/v1/observations", headers=officer_headers)).json() == []
+            assignment = await client.put(f"/api/v1/admin/users/{officer['user']['id']}/county-assignments",
+                headers=auth(admin), json={"counties": ["tana river"]})
+            assert assignment.status_code == 200, assignment.text
+            assert assignment.json()["counties"] == ["Tana River"]
+            scoped = await client.get("/api/v1/observations", headers=officer_headers)
+            assert scoped.status_code == 200
+            assert [row["county"] for row in scoped.json()] == ["Tana River County"]
+
+            payload = {"area_label": "Kilifi County", "severity": "HIGH", "title": "Kilifi river rise",
+                       "message": "A local report describes water rising near the crossing.",
+                       "safety_action": "Avoid the crossing and follow county emergency instructions.",
+                       "information_source": "Community report submitted today"}
+            outside = await client.post("/api/v1/admin/alerts", headers=officer_headers, json=payload)
+            assert outside.status_code == 403
+            payload["area_label"] = "Tana River County and Kilifi County"
+            mixed = await client.post("/api/v1/admin/alerts", headers=officer_headers, json=payload)
+            assert mixed.status_code == 403
+            payload["location_id"] = tracked_location_id
+            payload["area_label"] = "Kilifi County"
+            mismatched_location = await client.post("/api/v1/admin/alerts", headers=officer_headers, json=payload)
+            assert mismatched_location.status_code == 403
+            payload.pop("location_id")
+            payload["area_label"] = "Hola, Tana River County"
+            inside = await client.post("/api/v1/admin/alerts", headers=officer_headers, json=payload)
+            assert inside.status_code == 201, inside.text
+            payload["area_label"] = "Nairobi County"
+            national_draft = await client.post("/api/v1/admin/alerts", headers=auth(admin), json=payload)
+            assert national_draft.status_code == 201, national_draft.text
+            officer_alerts = await client.get("/api/v1/admin/alerts", headers=officer_headers)
+            assert officer_alerts.status_code == 200
+            assert [row["id"] for row in officer_alerts.json()] == [inside.json()["id"]]
 
     asyncio.run(scenario())
 

@@ -44,6 +44,17 @@ class User(Base):
     locations: Mapped[list["MonitoredLocation"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
 
 
+class UserCountyAssignment(Base):
+    __tablename__ = "user_county_assignments"
+    __table_args__ = (UniqueConstraint("user_id", "county", name="uq_user_county_assignment"),
+                      Index("ix_user_county_assignment_county", "county"))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    county: Mapped[str] = mapped_column(String(100))
+    assigned_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 
 class UserProfileImage(Base):
     __tablename__ = "user_profile_images"
@@ -68,7 +79,8 @@ class IdentityVerification(Base):
     selfie_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
     reviewer_notes: Mapped[str | None] = mapped_column(String(1000), nullable=True)
-    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", name="fk_observations_reviewed_by_id_users", ondelete="SET NULL"), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -415,6 +427,10 @@ class Observation(Base):
     risk_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     risk_level: Mapped[str | None] = mapped_column(String(20), nullable=True)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    review_status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class FloodPrediction(Base):
