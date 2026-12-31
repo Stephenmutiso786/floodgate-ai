@@ -555,6 +555,7 @@ async def complete_profile(
     if user.phone_number != phone_number:
         user.phone_number = phone_number
         user.phone_verified = False
+        user.phone_alerts_enabled = False
         user.sms_alerts_enabled = False
         user.whatsapp_alerts_enabled = False
     user.identity_status = "verified" if is_super_admin else "pending"
@@ -591,6 +592,7 @@ async def update_profile(payload: ProfileUpdate, request: Request,
     if phone_number != old_phone_number:
         user.phone_number = phone_number
         user.phone_verified = False
+        user.phone_alerts_enabled = False
         user.sms_alerts_enabled = False
         user.whatsapp_alerts_enabled = False
     _audit(db, user.id, "account.profile_updated", "user", user.id,
@@ -738,16 +740,18 @@ async def reverse_location_details(request: Request,
 def _notification_preferences(user: User, db: Session) -> NotificationPreferences:
     sms_integration = _api_record(db, "mobilesasa_sms")
     whatsapp_integration = _api_record(db, "whatsapp_cloud")
+    sms_available = sms_configured(sms_integration)
+    whatsapp_available = whatsapp_configured(whatsapp_integration)
     return NotificationPreferences(
         email_alerts_enabled=user.email_alerts_enabled,
-        sms_alerts_enabled=user.sms_alerts_enabled,
-        whatsapp_alerts_enabled=user.whatsapp_alerts_enabled,
+        phone_alerts_enabled=user.phone_alerts_enabled,
+        phone_delivery_channel="sms" if sms_available else "whatsapp" if whatsapp_available else None,
         phone_verified=user.phone_verified,
         phone_number=user.phone_number,
         channels_available={
             "email": smtp_configured(),
-            "sms": sms_configured(sms_integration),
-            "whatsapp": whatsapp_configured(whatsapp_integration),
+            "sms": sms_available,
+            "whatsapp": whatsapp_available,
         },
     )
 
@@ -828,6 +832,7 @@ async def confirm_phone_verification(payload: PhoneVerificationConfirm,
     user.phone_number = challenge.phone_number
     user.phone_verified = True
     if changed:
+        user.phone_alerts_enabled = False
         user.sms_alerts_enabled = False
         user.whatsapp_alerts_enabled = False
     challenge.consumed_at = now
@@ -854,18 +859,16 @@ async def get_notification_preferences(user: User = Depends(get_current_user), d
 async def update_notification_preferences(payload: NotificationPreferencesUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     sms_integration = _api_record(db, "mobilesasa_sms")
     whatsapp_integration = _api_record(db, "whatsapp_cloud")
+    sms_available = sms_configured(sms_integration)
+    whatsapp_available = whatsapp_configured(whatsapp_integration)
     if payload.email_alerts_enabled is True and not user.is_verified:
         raise HTTPException(status_code=409, detail="Verify the account email before enabling email warnings.")
     if payload.email_alerts_enabled is True and not smtp_configured():
         raise HTTPException(status_code=503, detail="Email warning delivery is not configured by the platform operator.")
-    if payload.sms_alerts_enabled is True and (not user.phone_verified or not user.phone_number):
-        raise HTTPException(status_code=409, detail="Verify a phone number before enabling SMS warnings.")
-    if payload.sms_alerts_enabled is True and not sms_configured(sms_integration):
-        raise HTTPException(status_code=503, detail="SMS warning delivery is not configured by the platform operator.")
-    if payload.whatsapp_alerts_enabled is True and (not user.phone_verified or not user.phone_number):
-        raise HTTPException(status_code=409, detail="Verify a phone number before enabling WhatsApp warnings.")
-    if payload.whatsapp_alerts_enabled is True and not whatsapp_configured(whatsapp_integration):
-        raise HTTPException(status_code=503, detail="WhatsApp warning delivery is not configured by the platform operator.")
+    if payload.phone_alerts_enabled is True and (not user.phone_verified or not user.phone_number):
+        raise HTTPException(status_code=409, detail="Verify a phone number before enabling phone warnings.")
+    if payload.phone_alerts_enabled is True and not (sms_available or whatsapp_available):
+        raise HTTPException(status_code=503, detail="Phone warning delivery is unavailable until an administrator configures Mobile Sasa or WhatsApp.")
     changes = payload.model_dump(exclude_none=True)
     for key, value in changes.items():
         setattr(user, key, value)
@@ -1593,6 +1596,9 @@ async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN
     alert.state = "active"
     alert.approved_by_id = user.id
     alert.starts_at = alert.starts_at or now
+    sms_ready = sms_configured(_api_record(db, "mobilesasa_sms"))
+    whatsapp_ready = whatsapp_configured(_api_record(db, "whatsapp_cloud"))
+    phone_channel = "sms" if sms_ready else "whatsapp" if whatsapp_ready else None
     target_users: set[int] = set()
     scheduled: dict[str, list[int]] = {"email": [], "sms": [], "whatsapp": []}
     if alert.location_id:
@@ -1619,23 +1625,17 @@ async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN
             db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
                                         channel="email", status="queued", attempts=0))
             scheduled["email"].append(user_id)
-        if recipient and recipient.is_active and recipient.phone_verified and recipient.phone_number:
-            if recipient.sms_alerts_enabled:
-                db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
-                                            channel="sms", status="queued", attempts=0))
-                scheduled["sms"].append(user_id)
-            if recipient.whatsapp_alerts_enabled:
-                db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
-                                            channel="whatsapp", status="queued", attempts=0))
-                scheduled["whatsapp"].append(user_id)
+        if (recipient and recipient.is_active and recipient.phone_verified and recipient.phone_number
+                and recipient.phone_alerts_enabled and phone_channel):
+            db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
+                                        channel=phone_channel, status="queued", attempts=0))
+            scheduled[phone_channel].append(user_id)
     _audit(db, user.id, "alert.approved", "alert", alert.id,
            {"recipient_count": len(target_users), "severity": alert.severity})
     db.commit()
     db.refresh(alert)
     from app.tasks import deliver_alert_email, deliver_alert_sms, deliver_alert_whatsapp
-    providers = {"email": smtp_configured(),
-                 "sms": sms_configured(_api_record(db, "mobilesasa_sms")),
-                 "whatsapp": whatsapp_configured(_api_record(db, "whatsapp_cloud"))}
+    providers = {"email": smtp_configured(), "sms": sms_ready, "whatsapp": whatsapp_ready}
     tasks = {"email": deliver_alert_email, "sms": deliver_alert_sms,
              "whatsapp": deliver_alert_whatsapp}
     for channel, user_ids in scheduled.items():

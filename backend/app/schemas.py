@@ -500,17 +500,17 @@ class AgricultureKnowledgeSourceUpdate(BaseModel):
 
 class NotificationPreferences(BaseModel):
     email_alerts_enabled: bool
-    sms_alerts_enabled: bool
-    whatsapp_alerts_enabled: bool
+    phone_alerts_enabled: bool
+    phone_delivery_channel: str | None
     phone_verified: bool
     phone_number: str | None
     channels_available: dict[str, bool]
 
 
 class NotificationPreferencesUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     email_alerts_enabled: bool | None = None
-    sms_alerts_enabled: bool | None = None
-    whatsapp_alerts_enabled: bool | None = None
+    phone_alerts_enabled: bool | None = None
 
 
 class PhoneVerificationRequest(BaseModel):

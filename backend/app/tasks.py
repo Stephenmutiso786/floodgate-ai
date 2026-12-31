@@ -294,9 +294,9 @@ def _eligible_for_alert_channel(alert, user, channel: str) -> bool:
         if expiry <= utcnow():
             return False
     if channel == "sms":
-        return bool(user.phone_verified and user.phone_number and user.sms_alerts_enabled)
+        return bool(user.phone_verified and user.phone_number and user.phone_alerts_enabled)
     if channel == "whatsapp":
-        return bool(user.phone_verified and user.phone_number and user.whatsapp_alerts_enabled)
+        return bool(user.phone_verified and user.phone_number and user.phone_alerts_enabled)
     return False
 
 

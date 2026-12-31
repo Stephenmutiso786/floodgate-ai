@@ -106,9 +106,14 @@ def _post_public(db: Session, post: SocialPost, viewer: User | None,
             AnonymousSocialLike.post_id == post.id,
             AnonymousSocialLike.visitor_hash == opaque_hash(visitor_token)).limit(1)))
     comments = db.scalar(select(func.count(SocialComment.id)).where(SocialComment.post_id == post.id)) or 0
+    relationship = db.scalar(select(SocialFollow).where(
+        SocialFollow.follower_id == viewer.id, SocialFollow.followed_id == author.id)) if viewer and viewer.id != author.id else None
+    author_card = _user_card(author)
+    author_card["following_me"] = bool(relationship and relationship.status == "active")
+    author_card["follow_pending"] = bool(relationship and relationship.status == "pending")
     return {"id": post.id, "caption": post.caption, "media_kind": post.media_kind,
             "media_mime_type": post.media_mime_type, "media_bytes": post.media_bytes,
-            "author": _user_card(author), "likes": likes, "comments": comments,
+            "author": author_card, "likes": likes, "comments": comments,
             "liked_by_me": liked, "created_at": post.created_at,
             "media_url": f"/api/v1/social/posts/{post.id}/media"}
 
@@ -196,6 +201,13 @@ async def create_social_post(request: Request, caption: str = Form(default=""), 
     db.commit()
     db.refresh(post)
     return _post_public(db, post, user)
+
+
+@router.get("/posts/{post_id}")
+async def get_social_post(post_id: int, request: Request,
+                          viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    post = _visible_post_or_404(db, post_id, viewer)
+    return _post_public(db, post, viewer, request.cookies.get("fg_social_visitor"))
 
 
 @router.get("/posts/{post_id}/media")
@@ -395,6 +407,8 @@ async def get_profile(username: str, viewer: User | None = Depends(optional_user
     result["follow_pending"] = bool(viewer and db.scalar(select(SocialFollow.id).where(
         SocialFollow.follower_id == viewer.id, SocialFollow.followed_id == target.id,
         SocialFollow.status == "pending").limit(1)))
+    result["post_count"] = db.scalar(select(func.count(SocialPost.id)).where(
+        SocialPost.author_id == target.id, SocialPost.is_hidden.is_(False))) or 0 if visible else 0
     if visible:
         posts = db.scalars(select(SocialPost).where(SocialPost.author_id == target.id,
                                                    SocialPost.is_hidden.is_(False))

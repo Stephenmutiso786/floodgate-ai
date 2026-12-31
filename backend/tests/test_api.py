@@ -218,7 +218,7 @@ def test_email_warning_preferences_require_configured_provider(api_app, monkeypa
     asyncio.run(scenario())
 
 
-def test_phone_verification_and_sms_preferences_are_persisted(api_app, monkeypatch):
+def test_phone_verification_and_system_selected_phone_preferences_are_persisted(api_app, monkeypatch):
     import app.main as main_module
     sent_messages = []
 
@@ -248,9 +248,13 @@ def test_phone_verification_and_sms_preferences_are_persisted(api_app, monkeypat
             assert confirmed.json()["phone_verified"] is True
             assert confirmed.json()["phone_number"] == "+254712345678"
             enabled = await client.patch("/api/v1/auth/notification-preferences", headers=headers,
-                                         json={"sms_alerts_enabled": True})
+                                         json={"phone_alerts_enabled": True})
             assert enabled.status_code == 200, enabled.text
-            assert enabled.json()["sms_alerts_enabled"] is True
+            assert enabled.json()["phone_alerts_enabled"] is True
+            assert enabled.json()["phone_delivery_channel"] == "sms"
+            rejected_channel_choice = await client.patch("/api/v1/auth/notification-preferences", headers=headers,
+                                                        json={"sms_alerts_enabled": False})
+            assert rejected_channel_choice.status_code == 422
     asyncio.run(scenario())
 
 
@@ -308,7 +312,7 @@ def test_alert_approval_queues_sms_for_verified_opted_in_recipient(api_app, monk
                 user.role = "ADMIN"
                 user.phone_number = "+254712345678"
                 user.phone_verified = True
-                user.sms_alerts_enabled = True
+                user.phone_alerts_enabled = True
                 db.commit()
             payload = {
                 "location_id": location["id"], "area_label": "Hola, Tana River", "severity": "HIGH",
@@ -327,6 +331,53 @@ def test_alert_approval_queues_sms_for_verified_opted_in_recipient(api_app, monk
                     NotificationDelivery.alert_id == draft.json()["id"],
                     NotificationDelivery.channel == "sms"))
                 assert delivery.status == "queued"
+    asyncio.run(scenario())
+
+
+def test_alert_approval_selects_whatsapp_when_mobile_sasa_is_not_enabled(api_app, monkeypatch):
+    import app.main as main_module
+    import app.tasks as task_module
+
+    queued = []
+    monkeypatch.setattr(main_module, "sms_configured", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(main_module, "whatsapp_configured", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(task_module.deliver_alert_whatsapp, "delay",
+                        lambda alert_id, user_id: queued.append((alert_id, user_id)))
+
+    async def scenario():
+        async with client_for(api_app) as client:
+            resident = await register(client, "phone-fallback@example.org", "Phone Fallback")
+            headers = {"Authorization": f"Bearer {resident['access_token']}"}
+            location = (await client.post("/api/v1/locations", headers=headers, json={
+                "name": "Fallback location", "country_code": "KE", "county": "Tana River",
+                "locality": "Hola", "latitude": -1.5, "longitude": 40.0,
+            })).json()
+            with api_app.state.test_session_factory() as db:
+                recipient = db.get(User, resident["user"]["id"])
+                recipient.role = "ADMIN"
+                recipient.phone_number = "+254712345680"
+                recipient.phone_verified = True
+                recipient.phone_alerts_enabled = True
+                db.commit()
+            payload = {
+                "location_id": location["id"], "area_label": "Hola, Tana River", "severity": "HIGH",
+                "title": "River warning", "message": "The river is rising.",
+                "safety_action": "Avoid the crossing.", "information_source": "County monitoring station",
+            }
+            draft = await client.post("/api/v1/admin/alerts", headers=headers, json=payload)
+            assert draft.status_code == 201, draft.text
+            approved = await client.post(f"/api/v1/admin/alerts/{draft.json()['id']}/approve", headers=headers)
+            assert approved.status_code == 200, approved.text
+            assert approved.json()["sms_eligible_count"] == 0
+            assert approved.json()["whatsapp_eligible_count"] == 1
+            assert queued == [(draft.json()["id"], resident["user"]["id"])]
+            with api_app.state.test_session_factory() as db:
+                deliveries = db.scalars(select(NotificationDelivery).where(
+                    NotificationDelivery.alert_id == draft.json()["id"],
+                    NotificationDelivery.user_id == resident["user"]["id"],
+                    NotificationDelivery.channel.in_(["sms", "whatsapp"]))).all()
+                assert len(deliveries) == 1
+                assert deliveries[0].channel == "whatsapp"
     asyncio.run(scenario())
 
 

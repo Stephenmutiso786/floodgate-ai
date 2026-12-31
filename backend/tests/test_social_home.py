@@ -33,6 +33,12 @@ def test_public_feed_watermarked_upload_anon_likes_and_mutual_follow_chat(api_ap
             feed = await client.get("/api/v1/social/feed")
             assert feed.status_code == 200, feed.text
             assert any(row["id"] == post["id"] for row in feed.json()["posts"])
+            permalink = await client.get(f"/api/v1/social/posts/{post['id']}")
+            assert permalink.status_code == 200, permalink.text
+            assert permalink.json()["author"]["username"] == "alice_social"
+            profile = await client.get("/api/v1/social/profiles/alice_social")
+            assert profile.status_code == 200, profile.text
+            assert profile.json()["post_count"] == 1
             media = await client.get(post["media_url"])
             assert media.status_code == 200
             assert media.headers["content-type"].startswith("image/jpeg")

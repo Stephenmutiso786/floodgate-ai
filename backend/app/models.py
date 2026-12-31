@@ -36,6 +36,8 @@ class User(Base):
     email_alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     phone_number: Mapped[str | None] = mapped_column(String(16), nullable=True)
     phone_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    phone_alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Kept temporarily for legacy installations; current preferences use one system-routed phone opt-in.
     sms_alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     whatsapp_alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
