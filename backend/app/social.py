@@ -46,14 +46,47 @@ def _audit_impersonated_social_changes(db: Session) -> None:
         ))
 
 
-GUIDELINES = [
-    "Treat people with dignity. Do not post threats, targeted harassment, hate, or private information about another person.",
-    "Do not post sexual exploitation, graphic violence, or content that endangers children.",
-    "Do not impersonate people, create spam, manipulate engagement, or share malware and scams.",
-    "Only upload photos and videos you have permission to share. FLOOD GATE does not provide a licensed music library.",
-    "Do not publish another person’s phone number, national ID, home address, or other private data without their permission.",
-    "Reports are reviewed by authorized moderators. Warnings, timed suspensions, account closure, and appeals are recorded.",
+GUIDELINE_SECTIONS = [
+    {"title": "Respect people and keep the community safe", "rules": [
+        "Treat people with dignity. Do not post threats, targeted harassment, bullying, hateful attacks, or content intended to intimidate someone.",
+        "Do not encourage violence, self-harm, dangerous stunts, or actions that could put another person or community at risk.",
+        "Do not post sexual exploitation, non-consensual intimate imagery, or graphic violence. Any sexual content involving a child, grooming, or child exploitation is prohibited and may be escalated to the appropriate authorities.",
+    ]},
+    {"title": "Protect privacy and personal information", "rules": [
+        "Do not publish another person’s phone number, national ID, home address, financial details, private messages, or precise live location without their clear permission.",
+        "Only share photos, recordings, and identifying details of other people when you have permission and sharing does not put them at risk. Do not expose identity documents or verification evidence.",
+    ]},
+    {"title": "Be authentic and protect accounts", "rules": [
+        "Do not impersonate another person, public official, emergency service, organization, or FLOOD GATE staff. Clearly label parody or fan accounts.",
+        "Do not run scams, phishing, malware, spam, fake giveaways, coordinated fake engagement, or attempts to steal accounts or money.",
+        "Do not evade a block, suspension, or account restriction by using another account to contact or target someone.",
+    ]},
+    {"title": "Share content you are allowed to use", "rules": [
+        "Upload photos, videos, text, and audio that you created or have permission to share. Do not copy or repost someone else’s work in a way that violates their rights.",
+        "FLOOD GATE does not provide a licensed music library. Use audio you own or are authorized to use.",
+        "YouTube videos are shown through YouTube’s embedded player. Their availability and use remain subject to YouTube’s terms and the rights holder’s settings.",
+    ]},
+    {"title": "Keep flood and public-safety information honest", "rules": [
+        "Do not knowingly submit false flood reports, fabricate damage, or present an unverified post as an official warning.",
+        "Forecasts, model output, and community posts are not local gauge measurements or official emergency instructions. Attribute sources and direct people to the relevant official authorities for urgent directions.",
+        "Do not obstruct emergency response or share instructions that could expose responders or residents to danger.",
+    ]},
+    {"title": "Use follows, comments, and messages responsibly", "rules": [
+        "Respect other people’s boundaries in comments and private messages. Do not repeatedly send unwanted, threatening, or sexually explicit messages.",
+        "Do not use comments or messages to advertise scams, distribute malware, solicit sensitive personal information, or coordinate harassment.",
+    ]},
+    {"title": "How reporting and moderation work", "rules": [
+        "Use the report control on a post or account when content may break these rules. Include enough context for a moderator to review it; do not retaliate against the person you report.",
+        "Authorized moderators review reports and may remove content, issue a warning, limit features, suspend an account for a set period, or close an account for severe or repeated violations.",
+        "A user may appeal an account action from the FLOOD GATE appeal flow. Moderation actions and appeal outcomes are recorded for review.",
+    ]},
 ]
+GUIDELINES = [rule for section in GUIDELINE_SECTIONS for rule in section["rules"]]
+GUIDELINES_UPDATED_AT = "2026-12-31"
+GUIDELINES_MODERATION_NOTE = (
+    "Reports are reviewed by people. This release does not claim automated nudity or copyright detection. "
+    "Community posts and model forecasts are not official emergency alerts."
+)
 
 
 async def _social_user_from_token(credentials: HTTPAuthorizationCredentials | None,
@@ -209,8 +242,9 @@ async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
 
 @router.get("/guidelines")
 async def community_guidelines():
-    return {"title": "FLOOD GATE Community Guidelines", "updated_at": "2026-12-31", "guidelines": GUIDELINES,
-            "moderation_note": "Reports are reviewed by people. This release does not claim automated nudity or copyright detection."}
+    return {"title": "FLOOD GATE Community Guidelines", "updated_at": GUIDELINES_UPDATED_AT,
+            "sections": GUIDELINE_SECTIONS, "guidelines": GUIDELINES,
+            "moderation_note": GUIDELINES_MODERATION_NOTE}
 
 
 @router.get("/feed")

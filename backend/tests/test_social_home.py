@@ -18,6 +18,20 @@ def auth(account):
     return {"Authorization": f"Bearer {account['access_token']}"}
 
 
+def test_community_guidelines_are_available_as_readable_sections(api_app):
+    async def scenario():
+        async with client_for(api_app) as client:
+            response = await client.get("/api/v1/social/guidelines")
+            assert response.status_code == 200
+            data = response.json()
+            assert data["title"] == "FLOOD GATE Community Guidelines"
+            assert len(data["sections"]) >= 6
+            assert all(section["title"] and section["rules"] for section in data["sections"])
+            assert "does not claim automated" in data["moderation_note"].lower()
+
+    asyncio.run(scenario())
+
+
 def test_public_feed_watermarked_upload_anon_likes_and_mutual_follow_chat(api_app):
     async def scenario():
         async with client_for(api_app) as client:

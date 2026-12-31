@@ -19,10 +19,8 @@ import CountyAssignmentEditor from './CountyAssignmentEditor.jsx';
 import KenyaCountyLayer from './KenyaCountyLayer.jsx';
 import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
 import ExpandableMapFrame from './ExpandableMapFrame.jsx';
+import API from './apiBase.js';
 
-// Use the current origin by default. Vite proxies /api during development; a
-// hosted split frontend/API deployment can set VITE_API_BASE_URL at build time.
-const API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
 const MONITOR_ROLES = [...ADMIN_ROLES, 'MONITORING_OFFICER'];
 const PORTAL_NAV = {
