@@ -82,6 +82,7 @@ from app.security import (create_access_token, create_refresh_session,
                           rotate_refresh_session, verify_password,
                           DUMMY_PASSWORD_HASH, get_authenticated_user)
 from app.social import router as social_router
+from app.videos import router as videos_router
 
 ADMIN_ROLES = ("SUPER_ADMIN", "ADMIN")
 ALERT_AUTHOR_ROLES = ("SUPER_ADMIN", "ADMIN", "MONITORING_OFFICER")
@@ -589,6 +590,8 @@ async def update_profile(payload: ProfileUpdate, request: Request,
         raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
     old_phone_number = user.phone_number
     user.full_name = full_name
+    if payload.bio is not None:
+        user.bio = payload.bio or None
     if phone_number != old_phone_number:
         user.phone_number = phone_number
         user.phone_verified = False
@@ -597,7 +600,8 @@ async def update_profile(payload: ProfileUpdate, request: Request,
         user.whatsapp_alerts_enabled = False
     _audit(db, user.id, "account.profile_updated", "user", user.id,
            {"phone_changed": phone_number != old_phone_number,
-            "phone_number_present": bool(phone_number)})
+            "phone_number_present": bool(phone_number),
+            "bio_updated": payload.bio is not None})
     try:
         db.commit()
     except IntegrityError:
@@ -632,6 +636,7 @@ async def update_profile_picture(
         stored_picture.image_data = data
         stored_picture.mime_type = mime_type
     user.has_profile_picture = True
+    user.updated_at = utcnow()
     _audit(db, user.id, "account.profile_picture_updated", "user", user.id)
     db.commit()
     return {"message": "Profile picture updated."}
@@ -1448,9 +1453,11 @@ async def observation_review_queue(
             "review_status": item.review_status, "review_notes": item.review_notes,
             "reviewed_at": item.reviewed_at,
             "reporter": {"id": reporter.id, "username": reporter.username,
-                         "full_name": reporter.full_name} if reporter else None,
+                         "full_name": reporter.full_name,
+                         "identity_status": reporter.identity_status} if reporter else None,
             "reviewer": {"id": reviewer.id, "username": reviewer.username,
-                         "full_name": reviewer.full_name} if reviewer else None,
+                         "full_name": reviewer.full_name,
+                         "identity_status": reviewer.identity_status} if reviewer else None,
             "risk_assessment": None,
             "data_notice": "Administrative review records the stated evidence; it does not turn this community report into a gauge measurement or flood forecast.",
         })
@@ -2706,6 +2713,16 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
         sender_id = str(payload.extra_config.get("sender_id", "")).strip()
         if payload.enabled and not re.fullmatch(r"(?:[A-Za-z0-9]{1,11}|[0-9]{8,15})", sender_id):
             raise HTTPException(status_code=422, detail="Enter the Mobile Sasa sender ID registered on your account: up to 11 letters/digits or an 8–15 digit sender number.")
+    if integration_key == "youtube_data_api":
+        if payload.auth_type != "api_key_header" or (payload.auth_field or "").casefold() != "x-goog-api-key":
+            raise HTTPException(status_code=422, detail="YouTube API keys must be sent in the x-goog-api-key request header.")
+        if payload.endpoint_url != "https://www.googleapis.com/youtube/v3/videos":
+            raise HTTPException(status_code=422, detail="Use the official YouTube videos.list API endpoint.")
+        region_code = str(payload.extra_config.get("region_code", "KE")).strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", region_code):
+            raise HTTPException(status_code=422, detail="Enter a two-letter ISO country code such as KE.")
+        payload.extra_config = {**payload.extra_config, "region_code": region_code}
+        payload.extra_config.pop("playlist_id", None)
     if integration_key == "olympus_sms":
         raise HTTPException(status_code=409, detail="Olympus SMS has been retired. Configure Mobile Sasa instead.")
     if payload.auth_type not in AUTH_TYPES:
@@ -3722,3 +3739,4 @@ async def list_notification_deliveries(limit: int = Query(default=200, ge=1, le=
 
 
 app.include_router(social_router)
+app.include_router(videos_router)

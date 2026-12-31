@@ -35,11 +35,13 @@ class UserPublic(BaseModel):
     phone_verified: bool = False
     has_profile_picture: bool = False
     created_at: datetime
+    updated_at: datetime | None = None
 
 
 class ProfileUpdate(BaseModel):
     full_name: str = Field(min_length=2, max_length=160)
     phone_number: str | None = Field(default=None, max_length=16)
+    bio: str | None = Field(default=None, max_length=240)
 
     @field_validator("full_name", mode="before")
     @classmethod
@@ -53,6 +55,11 @@ class ProfileUpdate(BaseModel):
             value = value.strip()
             return value or None
         return value
+
+    @field_validator("bio", mode="before")
+    @classmethod
+    def clean_profile_bio(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
 
 
 class UsernameUpdate(BaseModel):
@@ -106,6 +113,16 @@ class SocialMessageCreate(BaseModel):
     @classmethod
     def clean_message(cls, value: Any) -> Any:
         return value.strip() if isinstance(value, str) else value
+
+
+class SocialAdminFollowUpdate(BaseModel):
+    follower_id: int = Field(gt=0)
+    followed_id: int = Field(gt=0)
+    status: Literal["active", "pending", "removed"]
+
+
+class SocialImpersonationCreate(BaseModel):
+    target_user_id: int = Field(gt=0)
 
 
 class SocialModerationActionCreate(BaseModel):

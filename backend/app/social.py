@@ -4,9 +4,11 @@ import secrets
 from datetime import timedelta, timezone
 from typing import Any
 
+import jwt
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import func, or_, select
+from sqlalchemy import event, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,14 +17,35 @@ from app.limiter import enforce_rate_limit
 from app.models import (AnonymousSocialLike, AuditLog, SocialBlock, SocialComment,
                         SocialContentReport, SocialConversation, SocialFollow, SocialLike,
                         SocialMessage, SocialModerationAction, SocialModerationAppeal,
-                        SocialPost, SocialStory, User, utcnow)
+                        SocialImpersonationSession, SocialPost, SocialStory,
+                        User, UserProfileImage, utcnow)
 from app.schemas import (SocialAppealReview, SocialCommentCreate, SocialMessageCreate,
                          SocialModerationActionCreate, SocialModerationAppealCreate,
-                         SocialReportCreate, PrivacyUpdate)
-from app.security import bearer, get_current_user, get_authenticated_user, opaque_hash, require_roles
+                         SocialReportCreate, PrivacyUpdate, SocialAdminFollowUpdate,
+                         SocialImpersonationCreate)
+from app.security import (bearer, get_current_user as platform_current_user,
+                          get_authenticated_user, opaque_hash, require_roles)
 from app.social_media import (MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, prepare_social_media)
 
 router = APIRouter(prefix="/api/v1/social", tags=["community-home"])
+
+
+@event.listens_for(Session, "before_commit")
+def _audit_impersonated_social_changes(db: Session) -> None:
+    context = db.info.get("social_impersonation")
+    if not context:
+        return
+    changed = [item for item in (*db.new, *db.dirty, *db.deleted)
+               if not isinstance(item, (AuditLog, SocialImpersonationSession))]
+    if changed:
+        db.add(AuditLog(
+            actor_id=context["admin_id"], action="social.impersonation_action",
+            resource_type="user", resource_id=str(context["target_user_id"]),
+            detail={"session_id": context["session_id"],
+                    "changed_records": sorted({item.__class__.__name__ for item in changed})},
+        ))
+
+
 GUIDELINES = [
     "Treat people with dignity. Do not post threats, targeted harassment, hate, or private information about another person.",
     "Do not post sexual exploitation, graphic violence, or content that endangers children.",
@@ -33,20 +56,57 @@ GUIDELINES = [
 ]
 
 
-async def optional_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-                        db: Session = Depends(get_db)) -> User | None:
+async def _social_user_from_token(credentials: HTTPAuthorizationCredentials | None,
+                                  db: Session) -> User | None:
     if not credentials:
         return None
-    import jwt
-
     try:
         claims = jwt.decode(credentials.credentials, settings.jwt_secret.get_secret_value(), algorithms=["HS256"])
         if claims.get("type") != "access":
-            return None
-        user = db.get(User, int(claims["sub"]))
-        return user if user and user.is_active and user.account_status == "active" else None
+            raise HTTPException(status_code=401, detail="Invalid or expired access token.")
+        if claims.get("scope") == "social_impersonation":
+            session_id = claims.get("impersonation_session")
+            session = db.get(SocialImpersonationSession, session_id) if session_id else None
+            now = utcnow()
+            expires = session.expires_at if session else None
+            if expires and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            admin = db.get(User, session.admin_id) if session else None
+            if (not session or session.ended_at or not expires or expires <= now or
+                    claims.get("impersonated_by") != session.admin_id or not admin or
+                    admin.role != "SUPER_ADMIN" or not admin.is_active or
+                    admin.account_status != "active"):
+                raise HTTPException(status_code=401, detail="This social impersonation session has ended.")
+            user = db.get(User, session.target_user_id)
+            if not user or not user.is_active or user.account_status != "active":
+                raise HTTPException(status_code=401, detail="The target account is unavailable.")
+            db.info["social_impersonation"] = {
+                "session_id": session.id, "admin_id": admin.id, "target_user_id": user.id,
+            }
+            return user
+        if claims.get("scope"):
+            raise HTTPException(status_code=401, detail="This token cannot be used in the community.")
+        user = await get_authenticated_user(credentials, db)
+        return await platform_current_user(user)
     except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid or expired access token.")
+
+
+async def optional_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+                        db: Session = Depends(get_db)) -> User | None:
+    try:
+        return await _social_user_from_token(credentials, db)
+    except HTTPException:
         return None
+
+
+async def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+                           db: Session = Depends(get_db)) -> User:
+    user = await _social_user_from_token(credentials, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required.",
+                            headers={"WWW-Authenticate": "Bearer"})
+    return user
 
 
 def _assert_origin(request: Request) -> None:
@@ -56,9 +116,12 @@ def _assert_origin(request: Request) -> None:
 
 
 def _user_card(user: User) -> dict[str, Any]:
+    picture_version = int(user.updated_at.timestamp()) if user.updated_at else 0
     return {"id": user.id, "username": user.username, "full_name": user.full_name,
             "bio": user.bio, "is_private": user.is_private,
-            "identity_status": user.identity_status}
+            "identity_status": user.identity_status,
+            "profile_picture_url": f"/api/v1/social/profiles/{user.username}/picture?v={picture_version}"
+            if user.has_profile_picture and user.username else None}
 
 
 def _blocked_between(db: Session, first_id: int, second_id: int) -> bool:
@@ -213,6 +276,18 @@ async def get_social_post(post_id: int, request: Request,
 @router.get("/posts/{post_id}/media")
 async def social_post_media(post_id: int, request: Request, viewer: User | None = Depends(optional_user),
                             db: Session = Depends(get_db)):
+    stream_token = request.query_params.get("stream_token")
+    if stream_token:
+        try:
+            claims = jwt.decode(stream_token, settings.jwt_secret.get_secret_value(), algorithms=["HS256"])
+            if claims.get("scope") != "social_media_stream" or claims.get("post_id") != post_id:
+                raise HTTPException(status_code=401, detail="Media stream link is invalid or expired.")
+            stream_user = db.get(User, int(claims["sub"]))
+            if not stream_user or not stream_user.is_active or stream_user.account_status != "active":
+                raise HTTPException(status_code=401, detail="Media stream account is unavailable.")
+            viewer = stream_user
+        except (jwt.InvalidTokenError, KeyError, TypeError, ValueError) as error:
+            raise HTTPException(status_code=401, detail="Media stream link is invalid or expired.") from error
     post = db.get(SocialPost, post_id)
     if not post or post.is_hidden:
         raise HTTPException(status_code=404, detail="Post media not found.")
@@ -238,6 +313,31 @@ async def social_post_media(post_id: int, request: Request, viewer: User | None 
         return Response(data[start:end + 1], status_code=206, media_type=post.media_mime_type, headers=headers)
     headers["Content-Length"] = str(len(data))
     return Response(data, media_type=post.media_mime_type, headers=headers)
+
+
+@router.post("/posts/{post_id}/media-token")
+async def create_social_media_stream_token(post_id: int, user: User = Depends(get_current_user),
+                                           db: Session = Depends(get_db)):
+    _visible_post_or_404(db, post_id, user)
+    expires = utcnow() + timedelta(minutes=10)
+    token = jwt.encode({"sub": str(user.id), "scope": "social_media_stream",
+                        "post_id": post_id, "exp": expires},
+                       settings.jwt_secret.get_secret_value(), algorithm="HS256")
+    return {"stream_token": token, "expires_at": expires.isoformat()}
+
+
+@router.get("/posts/{post_id}/download")
+async def download_social_post(post_id: int, viewer: User | None = Depends(optional_user),
+                               db: Session = Depends(get_db)):
+    post = _visible_post_or_404(db, post_id, viewer)
+    extension = "mp4" if post.media_kind == "video" else "jpg"
+    return Response(
+        post.media_data,
+        media_type=post.media_mime_type,
+        headers={"Cache-Control": "private, no-store",
+                 "Content-Disposition": f'attachment; filename="flood-gate-post-{post.id}.{extension}"',
+                 "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.delete("/posts/{post_id}")
@@ -377,14 +477,34 @@ async def story_media(story_id: int, viewer: User | None = Depends(optional_user
 
 
 @router.get("/profiles/search")
-async def search_profiles(q: str = Query(min_length=2, max_length=24),
+async def search_profiles(q: str = Query(min_length=2, max_length=80),
                           viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
     term = q.strip().lower().lstrip("@")
-    rows = list(db.scalars(select(User).where(User.is_active.is_(True), User.account_status == "active",
-                                               User.username.like(f"{term}%"))
+    search_term = f"%{term}%"
+    conditions = [User.is_active.is_(True), User.account_status == "active",
+                  or_(User.username.ilike(search_term), User.full_name.ilike(search_term))]
+    if viewer:
+        conditions.append(User.id != viewer.id)
+    rows = list(db.scalars(select(User).where(*conditions)
                             .order_by(User.username.asc()).limit(15)).all())
     return {"users": [_user_card(user) for user in rows
                       if not viewer or not _blocked_between(db, viewer.id, user.id)]}
+
+
+@router.get("/profiles/{username}/picture")
+async def social_profile_picture(username: str, viewer: User | None = Depends(optional_user),
+                                 db: Session = Depends(get_db)):
+    target = db.scalar(select(User).where(User.username == username.lower(),
+                                          User.is_active.is_(True), User.account_status == "active"))
+    if (not target or (viewer and _blocked_between(db, viewer.id, target.id)) or
+            not _can_view_private(db, target, viewer)):
+        raise HTTPException(status_code=404, detail="Profile picture not found.")
+    picture = db.get(UserProfileImage, target.id)
+    if not picture:
+        raise HTTPException(status_code=404, detail="Profile picture not found.")
+    return Response(picture.image_data, media_type=picture.mime_type,
+                    headers={"Cache-Control": "private, no-store",
+                             "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/profiles/{username}")
@@ -657,6 +777,115 @@ async def submit_appeal(payload: SocialModerationAppealCreate, request: Request,
     _audit(db, user.id, "social.moderation_appeal_submitted", "social_moderation_appeal", appeal.id)
     db.commit()
     return {"id": appeal.id, "status": appeal.status}
+
+
+@router.get("/admin/users")
+async def admin_social_users(q: str = Query(default="", max_length=80),
+                             user: User = Depends(require_roles("SUPER_ADMIN")),
+                             db: Session = Depends(get_db)):
+    query = select(User).where(User.is_active.is_(True), User.account_status == "active")
+    term = q.strip().lstrip("@").lower()
+    if term:
+        query = query.where(or_(User.username.ilike(f"%{term}%"), User.full_name.ilike(f"%{term}%")))
+    users = db.scalars(query.order_by(User.username.asc()).limit(50)).all()
+    return [{**_user_card(target), "role": target.role} for target in users]
+
+
+@router.get("/admin/follows")
+async def admin_social_follows(user_id: int | None = Query(default=None, ge=1),
+                               direction: str = Query(default="both", pattern="^(both|followers|following)$"),
+                               user: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    query = select(SocialFollow)
+    if user_id and direction == "followers":
+        query = query.where(SocialFollow.followed_id == user_id)
+    elif user_id and direction == "following":
+        query = query.where(SocialFollow.follower_id == user_id)
+    elif user_id:
+        query = query.where(or_(SocialFollow.follower_id == user_id,
+                                SocialFollow.followed_id == user_id))
+    rows = db.scalars(query.order_by(SocialFollow.created_at.desc()).limit(100)).all()
+    return [{"id": row.id, "status": row.status, "created_at": row.created_at,
+             "follower": _user_card(db.get(User, row.follower_id)),
+             "followed": _user_card(db.get(User, row.followed_id))} for row in rows]
+
+
+@router.put("/admin/follows")
+async def update_social_follow(payload: SocialAdminFollowUpdate,
+                               user: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    if payload.follower_id == payload.followed_id:
+        raise HTTPException(status_code=422, detail="An account cannot follow itself.")
+    follower = db.get(User, payload.follower_id)
+    followed = db.get(User, payload.followed_id)
+    if not follower or not followed or not follower.is_active or not followed.is_active:
+        raise HTTPException(status_code=404, detail="Both accounts must be active.")
+    relationship = db.scalar(select(SocialFollow).where(
+        SocialFollow.follower_id == follower.id,
+        SocialFollow.followed_id == followed.id,
+    ))
+    if payload.status != "removed" and _blocked_between(db, follower.id, followed.id):
+        raise HTTPException(status_code=409, detail="A block is active between these accounts; remove the block before enabling a follow.")
+    if payload.status == "removed":
+        if relationship:
+            db.delete(relationship)
+    elif relationship:
+        relationship.status = payload.status
+    else:
+        relationship = SocialFollow(follower_id=follower.id, followed_id=followed.id,
+                                    status=payload.status)
+        db.add(relationship)
+    _audit(db, user.id, "social.admin_follow_updated", "social_follow",
+           relationship.id if relationship else None,
+           {"follower_id": follower.id, "followed_id": followed.id,
+            "status": payload.status})
+    db.commit()
+    return {"status": payload.status, "follower": _user_card(follower),
+            "followed": _user_card(followed)}
+
+
+@router.post("/admin/impersonations")
+async def start_social_impersonation(payload: SocialImpersonationCreate,
+                                     user: User = Depends(require_roles("SUPER_ADMIN")),
+                                     db: Session = Depends(get_db)):
+    target = db.get(User, payload.target_user_id)
+    if not target or not target.is_active or target.account_status != "active":
+        raise HTTPException(status_code=404, detail="Choose an active account to view as.")
+    if target.id == user.id or target.role in {"SUPER_ADMIN", "ADMIN"}:
+        raise HTTPException(status_code=403, detail="Social impersonation is limited to active non-admin accounts.")
+    now = utcnow()
+    expires = now + timedelta(minutes=15)
+    session_id = secrets.token_urlsafe(24)
+    session = SocialImpersonationSession(id=session_id, admin_id=user.id,
+                                         target_user_id=target.id, started_at=now,
+                                         expires_at=expires)
+    db.add(session)
+    _audit(db, user.id, "social.impersonation_started", "social_impersonation",
+           session_id, {"target_user_id": target.id, "expires_at": expires.isoformat()})
+    db.commit()
+    access_token = jwt.encode({
+        "sub": str(target.id), "role": target.role, "type": "access",
+        "scope": "social_impersonation", "impersonated_by": user.id,
+        "impersonation_session": session_id, "iat": now, "exp": expires,
+        "jti": secrets.token_urlsafe(16),
+    }, settings.jwt_secret.get_secret_value(), algorithm="HS256")
+    return {"session_id": session_id, "access_token": access_token,
+            "expires_at": expires, "user": _user_card(target)}
+
+
+@router.post("/admin/impersonations/{session_id}/stop")
+async def stop_social_impersonation(session_id: str,
+                                    user: User = Depends(require_roles("SUPER_ADMIN")),
+                                    db: Session = Depends(get_db)):
+    session = db.get(SocialImpersonationSession, session_id)
+    if not session or session.admin_id != user.id:
+        raise HTTPException(status_code=404, detail="Impersonation session not found.")
+    if not session.ended_at:
+        session.ended_at = utcnow()
+        _audit(db, user.id, "social.impersonation_stopped", "social_impersonation",
+               session_id, {"target_user_id": session.target_user_id})
+        db.commit()
+    return {"status": "stopped"}
 
 
 @router.get("/admin/reports")

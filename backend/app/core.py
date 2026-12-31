@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     whatsapp_graph_api_version: str = "v27.0"
     whatsapp_template_name: str | None = None
     whatsapp_template_language: str = "en"
+    youtube_api_key: SecretStr | None = None
+    youtube_region_code: str = "KE"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
 
     @cached_property

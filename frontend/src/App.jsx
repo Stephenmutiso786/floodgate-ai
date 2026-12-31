@@ -414,12 +414,20 @@ export default function App() {
   async function api(path, options = {}) {
     const { responseType, noRefresh = false, ...requestOptions } = options;
     const isFormData = typeof FormData !== 'undefined' && requestOptions.body instanceof FormData;
-    const makeRequest = (bearer) => fetch(`${API}${path}`, {
-      ...requestOptions,
-      credentials: 'include',
-      headers: { ...(requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? { 'Content-Type': 'application/json' } : {}), 'X-FG-Request': 'web', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...requestOptions.headers },
-      body: requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? JSON.stringify(requestOptions.body) : requestOptions.body
-    });
+    const makeRequest = async (bearer) => {
+      try {
+        return await fetch(`${API}${path}`, {
+          ...requestOptions,
+          credentials: 'include',
+          headers: { ...(requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? { 'Content-Type': 'application/json' } : {}), 'X-FG-Request': 'web', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...requestOptions.headers },
+          body: requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? JSON.stringify(requestOptions.body) : requestOptions.body
+        });
+      } catch (cause) {
+        const error = new Error(`FLOOD GATE could not reach the API at ${API || window.location.origin}. Check the backend service and the frontend /api proxy.`);
+        error.cause = cause;
+        throw error;
+      }
+    };
     let response = await makeRequest(tokenRef.current);
     if (response.status === 401 && !noRefresh && tokenRef.current) {
       try {
@@ -518,7 +526,7 @@ export default function App() {
         setPictureUrl(objectUrl);
       }).catch(() => {});
     return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [token, user?.has_profile_picture]);
+  }, [token, user?.has_profile_picture, user?.updated_at]);
   useEffect(() => {
     if (!selectedLocation || !tokenRef.current) { setWeather(null); setRiverDischarge(null); return undefined; }
     let active = true;
@@ -916,7 +924,7 @@ export default function App() {
     const body = new FormData(); body.append('picture', file);
     try {
       await api('/api/v1/auth/profile-picture', { method: 'PUT', body });
-      setUser((value) => ({ ...value, has_profile_picture: true }));
+      setUser(await api('/api/v1/auth/me'));
       flash('Profile picture updated.');
     } catch (err) { showError(err.message); }
   }
@@ -980,9 +988,9 @@ export default function App() {
   if (workspaceLoading) return <div className={`loading-screen theme-${theme}`} aria-label="Loading FLOOD GATE records"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><div className="loading-skeleton-shell"><span /><span /><span /></div><div className="loading-skeleton-grid"><span /><span /><span /></div></div>;
 
   let content;
-  if (page === 'Home') content = <SocialHome api={api} user={user} flash={flash} showError={showError} onRequestAuth={requestGuestAuth} onOpenWorkspace={() => setPage('Dashboard')} />;
+  if (page === 'Home') content = <SocialHome api={api} user={user} flash={flash} showError={showError} onRequestAuth={requestGuestAuth} onUserUpdated={setUser} onDeactivate={deactivateAccount} onOpenWorkspace={(target = 'Dashboard') => setPage(target)} toolItems={administrationNav.filter((item) => !['Home', 'My profile'].includes(item.page))} />;
   else if (page === 'Community safety') content = user.role === 'SUPER_ADMIN'
-    ? <CommunitySafety api={api} flash={flash} showError={showError} />
+    ? <CommunitySafety api={api} user={user} flash={flash} showError={showError} />
     : <section className="panel"><Empty title="Access denied" body="Community moderation is restricted to Super Admins." /></section>;
   else if (page === 'My profile') {
     const roleVerified = user.role === 'SUPER_ADMIN';

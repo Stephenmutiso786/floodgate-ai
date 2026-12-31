@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ExternalLink, RefreshCw, ShieldAlert, X } from 'lucide-react';
+import { BadgeCheck, Check, ExternalLink, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import './community-report-review.css';
+
+function VerifiedUserLabel({ user, children }) {
+  return <span className="community-verified-user">{children}{user?.identity_status === 'verified' && <BadgeCheck aria-label="Identity verified" title="Identity verified" />}</span>;
+}
 
 export default function CommunityReportReview({ api, flash, showError }) {
   const [status, setStatus] = useState('pending');
@@ -62,10 +66,10 @@ export default function CommunityReportReview({ api, flash, showError }) {
     {!loading && loadError && <div className="community-review-state error" role="alert">{loadError} <button type="button" onClick={load}>Retry</button></div>}
     {!loading && !loadError && reports.length === 0 && <p className="community-review-state">No {status === 'all' ? '' : `${status} `}community reports in this view.</p>}
     {!loading && !loadError && reports.map((report) => <article className="community-review-row" key={report.id}>
-      <div className="community-review-row-head"><div><span className={`state-tag ${report.review_status}`}>{report.review_status}</span><h4>{report.location_name}, {report.county}</h4><small>{new Date(report.observed_at).toLocaleString()} · {report.reporter?.username ? `@${report.reporter.username}` : 'Reporter unavailable'}</small></div><a href={`https://www.openstreetmap.org/?mlat=${report.latitude}&mlon=${report.longitude}#map=14/${report.latitude}/${report.longitude}`} target="_blank" rel="noreferrer">View reported point <ExternalLink size={13} /></a></div>
+      <div className="community-review-row-head"><div><span className={`state-tag ${report.review_status}`}>{report.review_status}</span><h4>{report.location_name}, {report.county}</h4><small>{new Date(report.observed_at).toLocaleString()} · {report.reporter?.username ? <VerifiedUserLabel user={report.reporter}>@{report.reporter.username}</VerifiedUserLabel> : 'Reporter unavailable'}</small></div><a href={`https://www.openstreetmap.org/?mlat=${report.latitude}&mlon=${report.longitude}#map=14/${report.latitude}/${report.longitude}`} target="_blank" rel="noreferrer">View reported point <ExternalLink size={13} /></a></div>
       <p className="community-review-values">Rain: {report.rainfall_mm == null ? 'not provided' : `${report.rainfall_mm} mm`} · River level: {report.river_level_m == null ? 'not provided' : `${report.river_level_m} m`}</p>
       {report.notes && <p className="community-review-notes">Reporter notes: {report.notes}</p>}
-      {report.review_status !== 'pending' && <div className="community-review-decision"><b>Reviewer note</b><p>{report.review_notes}</p><small>{report.reviewer?.full_name || 'Reviewer'} · {report.reviewed_at ? new Date(report.reviewed_at).toLocaleString() : 'time unavailable'}</small></div>}
+      {report.review_status !== 'pending' && <div className="community-review-decision"><b>Reviewer note</b><p>{report.review_notes}</p><small><VerifiedUserLabel user={report.reviewer}>{report.reviewer?.full_name || 'Reviewer'}</VerifiedUserLabel> · {report.reviewed_at ? new Date(report.reviewed_at).toLocaleString() : 'time unavailable'}</small></div>}
       {report.review_status === 'pending' && <div className="community-review-action"><label className="field">Evidence reviewed and decision reason<textarea rows="3" minLength="20" maxLength="2000" value={notes[report.id] || ''} onChange={(event) => setNotes((current) => ({ ...current, [report.id]: event.target.value }))} placeholder="Describe the source or field evidence checked and why it supports or does not support this report." /></label><div className="community-review-buttons"><button type="button" className="primary" disabled={busyId === report.id || (notes[report.id] || '').trim().length < 20} onClick={() => review(report, 'verified')}><Check size={14} /> Verify from evidence</button><button type="button" className="secondary" disabled={busyId === report.id || (notes[report.id] || '').trim().length < 20} onClick={() => review(report, 'rejected')}><X size={14} /> Reject report</button>{busyId === report.id && <small>Saving review…</small>}</div></div>}
     </article>)}
   </section>;

@@ -1,19 +1,51 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Compass, Heart, House, ImagePlus, Inbox, LockKeyhole, MessageCircle, MoreHorizontal, Play, Plus, Search, Send, Share2, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { BadgeCheck, Camera, CloudRain, Compass, Download, Heart, House, ImagePlus, Inbox, LayoutGrid, LockKeyhole, MessageCircle, MoreHorizontal, Play, Plus, Search, Send, Settings as SettingsIcon, Share2, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
 import './social-home.css';
 import './social-feed.css';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 async function publicRequest(path, init = {}) {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: 'include',
-    ...init,
-    headers: { 'X-FG-Request': 'web', ...(init.headers || {}) },
-  });
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      credentials: 'include',
+      ...init,
+      headers: { 'X-FG-Request': 'web', ...(init.headers || {}) },
+    });
+  } catch (cause) {
+    const error = new Error(`FLOOD GATE could not reach the API at ${API_BASE || window.location.origin}. Check the backend service and the frontend /api proxy.`);
+    error.cause = cause;
+    throw error;
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : body.detail?.message || `Request failed (${response.status}).`);
   return body;
+}
+
+function createScopedSocialApi(accessToken) {
+  return async function scopedApi(path, options = {}) {
+    const { responseType, ...requestOptions } = options;
+    const isFormData = typeof FormData !== 'undefined' && requestOptions.body instanceof FormData;
+    const response = await fetch(`${API_BASE}${path}`, {
+      ...requestOptions,
+      credentials: 'include',
+      headers: { ...(requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? { 'Content-Type': 'application/json' } : {}),
+        'X-FG-Request': 'web', Authorization: `Bearer ${accessToken}`, ...(requestOptions.headers || {}) },
+      body: requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData
+        ? JSON.stringify(requestOptions.body) : requestOptions.body,
+    });
+    if (responseType === 'blob') {
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        throw new Error(failure.detail || `Request failed (${response.status}).`);
+      }
+      return response.blob();
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : `Request failed (${response.status}).`);
+    return payload;
+  };
 }
 
 function timeLabel(value) {
@@ -23,45 +55,240 @@ function timeLabel(value) {
   return hours < 1 ? 'just now' : hours < 24 ? `${hours}h ago` : date.toLocaleDateString();
 }
 
-function Avatar({ author, size = 'normal' }) {
-  return <span className={`social-avatar ${size}`}>{(author?.username || author?.full_name || 'F').slice(0, 1).toUpperCase()}</span>;
-}
-
-function Media({ item, api, publicOnly = false, controls = false, muted = true }) {
+function Avatar({ author, size = 'normal', api = null, publicOnly = false, refreshKey = 0 }) {
   const [src, setSrc] = useState('');
-  const videoRef = useRef(null);
   const apiRef = useRef(api);
   apiRef.current = api;
   useEffect(() => {
     let alive = true;
     let objectUrl = '';
-    if (!api || publicOnly) {
-      setSrc(`${API_BASE}${item.media_url}`);
-      return () => {};
-    }
-    apiRef.current(item.media_url, { responseType: 'blob' }).then((blob) => {
+    const picturePath = author?.profile_picture_url || (author?.has_profile_picture && author?.username
+      ? `/api/v1/social/profiles/${encodeURIComponent(author.username)}/picture?v=${encodeURIComponent(author.updated_at || '')}`
+      : null);
+    const path = picturePath ? `${picturePath}${picturePath.includes('?') ? '&' : '?'}refresh=${refreshKey}` : null;
+    if (!path) { setSrc(''); return () => {}; }
+    if (!apiRef.current || publicOnly) { setSrc(`${API_BASE}${path}`); return () => {}; }
+    apiRef.current(path, { responseType: 'blob' }).then((blob) => {
       if (!alive) return;
       objectUrl = URL.createObjectURL(blob);
       setSrc(objectUrl);
-    }).catch(() => {});
+    }).catch(() => { if (alive) setSrc(''); });
     return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [item.media_url, publicOnly]);
+  }, [author?.profile_picture_url, author?.updated_at, author?.has_profile_picture, author?.username, publicOnly, refreshKey]);
+  return <span className={`social-avatar ${size}`}>{src ? <img src={src} alt="" loading="lazy" /> : (author?.username || author?.full_name || 'F').slice(0, 1).toUpperCase()}</span>;
+}
+
+function VerifiedLabel({ author, children }) {
+  return <span className="fg-user-label">{children}{author?.identity_status === 'verified' && <BadgeCheck className="fg-verified-mark" aria-label="Identity verified" title="Identity verified" />}</span>;
+}
+
+function YouTubeFeedPanel({ api = null, publicOnly = false }) {
+  const [videos, setVideos] = useState([]);
+  const [query, setQuery] = useState('');
+  const [activeQuery, setActiveQuery] = useState('');
+  const [configured, setConfigured] = useState(true);
+  const [message, setMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+  async function load(nextQuery = '') {
+    setLoading(true);
+    setMessage('');
+    try {
+      const path = `/api/v1/videos${nextQuery ? `?q=${encodeURIComponent(nextQuery)}` : ''}`;
+      const result = api && !publicOnly ? await api(path) : await publicRequest(path);
+      setVideos(result.videos || []);
+      setConfigured(Boolean(result.configured));
+      setMessage(result.message || '');
+      setActiveQuery(nextQuery);
+    } catch (error) {
+      setVideos([]);
+      setMessage(error.message || 'The video feed could not be loaded.');
+    } finally { setLoading(false); }
+  }
+  useEffect(() => { load(); }, []);
+  function submit(event) { event.preventDefault(); load(query.trim()); }
+  return <section className="fg-youtube-feed">
+    <div className="fg-explore-heading"><div><h2>YouTube videos</h2><p>Flood awareness and community videos already published on YouTube.</p></div><span>Cached for one hour</span></div>
+    <form className="fg-discover-search fg-video-search" onSubmit={submit}><Search size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search YouTube videos" aria-label="Search YouTube videos" /><button type="submit" disabled={loading}>{loading ? 'Loading…' : 'Search'}</button>{activeQuery && <button type="button" className="fg-clear-search" onClick={() => { setQuery(''); load(''); }}>Popular</button>}</form>
+    {!configured && <p className="fg-video-empty">{message || 'The YouTube feed is not configured yet. A Super Admin can add the API key in API Management.'}</p>}
+    {configured && !loading && !videos.length && <p className="fg-video-empty">{message || 'No videos are available in this feed right now.'}</p>}
+    {loading && <p className="fg-video-empty">Loading YouTube videos…</p>}
+    {!!videos.length && <div className="fg-youtube-grid">{videos.map((video) => <article className="fg-youtube-card" key={video.id}><div className="fg-youtube-player"><iframe src={`https://www.youtube-nocookie.com/embed/${video.id}`} title={video.title} loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen /></div><div><h3>{video.title}</h3><p>{video.description || 'No description provided.'}</p><small>{video.channel_title}{video.published_at ? ` · ${new Date(video.published_at).toLocaleDateString()}` : ''}</small></div></article>)}</div>}
+  </section>;
+}
+
+function SocialSettings({ api, user, isPrivate, onPrivacy, onUserUpdated, onOpenWorkspace, onDeactivate, pictureVersion, onPictureChanged, flash, showError }) {
+  const [draft, setDraft] = useState({ full_name: user.full_name || '', phone_number: user.phone_number || '', bio: user.bio || '' });
+  const [username, setUsername] = useState(user.username || '');
+  const [usernameState, setUsernameState] = useState(null);
+  const [suggestions, setSuggestions] = useState([]);
+  const [preferences, setPreferences] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [pictureBusy, setPictureBusy] = useState(false);
+  const [usernameBusy, setUsernameBusy] = useState(false);
   useEffect(() => {
-    if (!videoRef.current || !src) return undefined;
-    const video = videoRef.current;
+    setDraft({ full_name: user.full_name || '', phone_number: user.phone_number || '', bio: user.bio || '' });
+    setUsername(user.username || '');
+  }, [user.id, user.full_name, user.phone_number, user.bio, user.username]);
+  useEffect(() => {
+    api('/api/v1/auth/notification-preferences').then(setPreferences).catch((error) => showError?.(error.message));
+  }, [user.id]);
+  useEffect(() => {
+    const normalized = username.trim().toLowerCase();
+    if (normalized === user.username) { setUsernameState(true); setSuggestions([]); return undefined; }
+    if (normalized.length < 3 || !/^[a-z0-9_]+$/.test(normalized)) { setUsernameState(null); setSuggestions([]); return undefined; }
+    let alive = true;
+    const timer = window.setTimeout(() => api(`/api/v1/auth/usernames/suggestions?username=${encodeURIComponent(normalized)}`)
+      .then((result) => { if (alive) { setUsernameState(result.available); setSuggestions(result.suggestions || []); } })
+      .catch(() => { if (alive) { setUsernameState(null); setSuggestions([]); } }), 220);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [username, user.username]);
+  async function saveProfile(event) {
+    event.preventDefault(); setSaving(true);
+    try {
+      const updated = await api('/api/v1/auth/profile', { method: 'PATCH', body: draft });
+      onUserUpdated?.(updated);
+      flash?.('Profile settings saved.');
+    } catch (error) { showError?.(error.message); }
+    finally { setSaving(false); }
+  }
+  async function saveUsername(event) {
+    event.preventDefault();
+    if (username.trim().toLowerCase() === user.username) return;
+    setUsernameBusy(true);
+    try {
+      const updated = await api('/api/v1/auth/username', { method: 'PUT', body: { username } });
+      onUserUpdated?.(updated); setUsernameState(true); flash?.(`Username changed to @${updated.username}.`);
+    } catch (error) { showError?.(error.message); if (error.suggestions?.length) setSuggestions(error.suggestions); }
+    finally { setUsernameBusy(false); }
+  }
+  async function uploadPicture(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const form = new FormData(); form.append('picture', file); setPictureBusy(true);
+    try {
+      await api('/api/v1/auth/profile-picture', { method: 'PUT', body: form });
+      const updated = await api('/api/v1/auth/me');
+      onUserUpdated?.(updated); onPictureChanged?.(); flash?.('Profile picture updated everywhere.');
+    } catch (error) { showError?.(error.message); }
+    finally { setPictureBusy(false); event.target.value = ''; }
+  }
+  async function updatePreference(key, value) {
+    const previous = preferences;
+    setPreferences((current) => ({ ...current, [key]: value }));
+    try { setPreferences(await api('/api/v1/auth/notification-preferences', { method: 'PATCH', body: { [key]: value } })); }
+    catch (error) { setPreferences(previous); showError?.(error.message); }
+  }
+  return <section className="fg-settings-view">
+    <header><span>ACCOUNT PREFERENCES</span><h1>Settings</h1><p>Edit your FLOOD GATE identity, profile picture, privacy and warning preferences.</p></header>
+    <section className="fg-settings-card"><div className="fg-settings-card-head"><div><h2>Profile</h2><p>Your picture and verified badge are shown beside your name throughout the community.</p></div><Avatar author={user} size="large" api={api} refreshKey={pictureVersion} /></div><label className="fg-picture-upload">{pictureBusy ? 'Uploading…' : 'Change profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={uploadPicture} disabled={pictureBusy} /></label>
+      <form className="fg-settings-form" onSubmit={saveProfile}><label>Full name<input value={draft.full_name} minLength="2" maxLength="160" required onChange={(event) => setDraft((current) => ({ ...current, full_name: event.target.value }))} /></label><label>Bio<textarea rows="3" maxLength="240" value={draft.bio} placeholder="Tell the community a little about yourself" onChange={(event) => setDraft((current) => ({ ...current, bio: event.target.value }))} /></label><label>Phone number<input type="tel" inputMode="tel" placeholder="+254712345678" pattern="\+[1-9][0-9]{7,14}" value={draft.phone_number} onChange={(event) => setDraft((current) => ({ ...current, phone_number: event.target.value }))} /><small>Changing a number turns phone alerts off until you verify the new number.</small></label><button disabled={saving || draft.full_name.trim().length < 2}>{saving ? 'Saving…' : 'Save profile'}</button></form>
+    </section>
+    <section className="fg-settings-card"><h2>Username</h2><p>Other members can find you with this unique username.</p><form className="fg-settings-form fg-username-form" onSubmit={saveUsername}><label>Username<input value={username} minLength="3" maxLength="24" pattern="[A-Za-z0-9_]+" required onChange={(event) => setUsername(event.target.value.toLowerCase())} /></label><button disabled={usernameBusy || usernameState !== true || username.trim().toLowerCase() === user.username}>{usernameBusy ? 'Saving…' : 'Save username'}</button></form>{usernameState === true && username.trim().toLowerCase() !== user.username && <small className="fg-setting-success">Username available</small>}{usernameState === false && <div className="fg-username-suggestions"><b>That username is taken. Try:</b>{suggestions.map((suggestion) => <button type="button" key={suggestion} onClick={() => setUsername(suggestion)}>@{suggestion}</button>)}</div>}</section>
+    <section className="fg-settings-card"><h2>Privacy</h2><label className="fg-setting-toggle"><span><b>Private profile</b><small>Approve new followers before they can see your posts.</small></span><input type="checkbox" checked={isPrivate} onChange={onPrivacy} /></label></section>
+    <section className="fg-settings-card"><h2>Warning notifications</h2><p>FLOOD GATE selects the enabled phone delivery provider automatically.</p>{preferences ? <><label className="fg-setting-toggle"><span><b>Email warnings</b><small>{preferences.channels_available.email ? 'Receive approved warnings by email.' : 'Email delivery is not configured by the platform.'}</small></span><input type="checkbox" checked={preferences.email_alerts_enabled} disabled={!preferences.channels_available.email} onChange={(event) => updatePreference('email_alerts_enabled', event.target.checked)} /></label><label className="fg-setting-toggle"><span><b>Phone warnings</b><small>{preferences.phone_verified ? `${preferences.phone_number} · platform delivery: ${preferences.phone_delivery_channel || 'not available'}` : 'Verify your phone number before enabling alerts.'}</small></span><input type="checkbox" checked={preferences.phone_alerts_enabled} disabled={!preferences.phone_verified || !preferences.channels_available.sms && !preferences.channels_available.whatsapp} onChange={(event) => updatePreference('phone_alerts_enabled', event.target.checked)} /></label>{!preferences.phone_verified && <button className="fg-settings-link" onClick={() => onOpenWorkspace?.('Alerts')}>Verify a phone number</button>}</> : <p>Loading notification settings…</p>}</section>
+    <button className="fg-settings-link" onClick={() => onOpenWorkspace?.('My profile')}>Identity details and account management</button>
+    {user.role !== 'SUPER_ADMIN' && <section className="fg-settings-card fg-deactivate-card"><div><h2>Deactivate account</h2><p>Your posts and profile will be hidden. You can sign in later to reactivate this account.</p></div><button onClick={onDeactivate}>Deactivate my account</button></section>}
+  </section>;
+}
+
+async function downloadPostMedia(post, api) {
+  const path = `/api/v1/social/posts/${post.id}/download`;
+  let blob;
+  if (api) blob = await api(path, { responseType: 'blob' });
+  else {
+    const response = await fetch(`${API_BASE}${path}`, { credentials: 'include', headers: { 'X-FG-Request': 'web' } });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.detail || `Download failed (${response.status}).`);
+    }
+    blob = await response.blob();
+  }
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `flood-gate-post-${post.id}.${post.media_kind === 'video' ? 'mp4' : 'jpg'}`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function StreamVideo({ item, api, publicOnly, controls, muted }) {
+  const videoRef = useRef(null);
+  const apiRef = useRef(api);
+  const requestedRef = useRef(false);
+  const [src, setSrc] = useState('');
+  const [active, setActive] = useState(false);
+  apiRef.current = api;
+  useEffect(() => {
+    let alive = true;
+    async function prepare() {
+      if (requestedRef.current) return;
+      requestedRef.current = true;
+      if (!apiRef.current || publicOnly) { if (alive) setSrc(`${API_BASE}${item.media_url}`); return; }
+      try {
+        const result = await apiRef.current(`/api/v1/social/posts/${item.id}/media-token`, { method: 'POST' });
+        if (alive) setSrc(`${API_BASE}${item.media_url}?stream_token=${encodeURIComponent(result.stream_token)}`);
+      } catch { if (alive) setSrc(''); }
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      setActive(true);
+      prepare();
+      return () => { alive = false; };
+    }
     const observer = new IntersectionObserver((entries) => {
       for (const entry of entries) {
-        if (entry.isIntersecting && entry.intersectionRatio > 0.55) video.play().catch(() => {});
-        else video.pause();
+        setActive(entry.isIntersecting && entry.intersectionRatio > 0.55);
+        if (entry.isIntersecting) prepare();
       }
-    }, { threshold: [0, 0.55, 1] });
-    observer.observe(video);
-    return () => observer.disconnect();
-  }, [src]);
-  if (!src) return <div className="social-media-loading" aria-label="Loading watermarked media" />;
-  return item.media_kind === 'video'
-    ? <video ref={videoRef} className="social-media" src={src} playsInline muted={muted} loop controls={controls} preload="metadata" onClick={(event) => { if (controls) return; const video = event.currentTarget; if (video.paused) video.play().catch(() => {}); else video.pause(); }} />
-    : <img className="social-media" src={src} alt="Community post" loading="lazy" />;
+    }, { rootMargin: '250px 0px', threshold: [0, 0.2, 0.55, 1] });
+    if (videoRef.current) observer.observe(videoRef.current);
+    return () => { alive = false; observer.disconnect(); };
+  }, [item.id, item.media_url, publicOnly]);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !src) return;
+    if (active) video.play().catch(() => {}); else video.pause();
+  }, [src, active]);
+  return <video ref={videoRef} className="social-media" src={src || undefined} playsInline muted={muted} loop controls={controls} preload={active ? 'auto' : 'none'} referrerPolicy="no-referrer" onClick={(event) => { if (controls) return; const video = event.currentTarget; if (video.paused) video.play().catch(() => {}); else video.pause(); }} />;
+}
+
+function Media({ item, api, publicOnly = false, controls = false, muted = true }) {
+  const [src, setSrc] = useState('');
+  const placeholderRef = useRef(null);
+  const apiRef = useRef(api);
+  apiRef.current = api;
+  useEffect(() => {
+    if (item.media_kind === 'video') return undefined;
+    let alive = true;
+    let objectUrl = '';
+    setSrc('');
+    let requested = false;
+    async function load() {
+      if (requested) return;
+      requested = true;
+      if (!apiRef.current || publicOnly) { if (alive) setSrc(`${API_BASE}${item.media_url}`); return; }
+      try {
+        const blob = await apiRef.current(item.media_url, { responseType: 'blob' });
+        if (!alive) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSrc(objectUrl);
+      } catch { if (alive) setSrc(''); }
+    }
+    const node = placeholderRef.current;
+    if (typeof IntersectionObserver === 'undefined' || !node) load();
+    else {
+      const observer = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) { observer.disconnect(); load(); }
+      }, { rootMargin: '400px 0px' });
+      observer.observe(node);
+      return () => { alive = false; observer.disconnect(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    }
+    return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [item.id, item.media_url, publicOnly]);
+  if (item.media_kind === 'video') return <StreamVideo key={item.id} item={item} api={api} publicOnly={publicOnly} controls={controls} muted={muted} />;
+  if (!src) return <div ref={placeholderRef} className="social-media-loading" aria-label="Loading watermarked media" />;
+  return <img className="social-media" src={src} alt="Community post" loading="lazy" />;
 }
 
 function PostCard({ post, api, guest = false, userId, onAuth, onUpdate, onReport, onDelete }) {
@@ -102,18 +329,22 @@ function PostCard({ post, api, guest = false, userId, onAuth, onUpdate, onReport
     } catch (error) { setNotice(error.message); }
     finally { setCommentBusy(false); }
   }
+  async function download() {
+    try { await downloadPostMedia(post, api); setNotice('Watermarked FLOOD GATE media downloaded.'); }
+    catch (error) { setNotice(error.message); }
+  }
   return <article className="social-post-card" data-post-id={post.id}>
-    <header className="social-post-header"><Avatar author={post.author} /><div className="social-post-byline"><b>@{post.author?.username || 'community'}</b><small>{post.author?.full_name} · {timeLabel(post.created_at)}</small></div><details className="social-post-menu"><summary aria-label="Post options"><MoreHorizontal size={19} /></summary><div><button onClick={() => guest ? onAuth?.('Sign in to report a post.') : onReport(post)}>Report post</button>{!guest && post.author?.id === userId && <button onClick={() => onDelete?.(post)}>Delete my post</button>}</div></details></header>
+    <header className="social-post-header"><Avatar author={post.author} api={api} /><div className="social-post-byline"><b><VerifiedLabel author={post.author}>@{post.author?.username || 'community'}</VerifiedLabel></b><small><VerifiedLabel author={post.author}>{post.author?.full_name}</VerifiedLabel> · {timeLabel(post.created_at)}</small></div><details className="social-post-menu"><summary aria-label="Post options"><MoreHorizontal size={19} /></summary><div><button onClick={() => guest ? onAuth?.('Sign in to report a post.') : onReport(post)}>Report post</button>{!guest && post.author?.id === userId && <button onClick={() => onDelete?.(post)}>Delete my post</button>}</div></details></header>
     {post.caption && <p className="social-post-caption">{post.caption}</p>}
     <div className="social-media-frame"><Media item={post} api={api} publicOnly={guest} /></div>
-    <footer className="social-post-actions"><button className={liked ? 'liked' : ''} onClick={toggleLike} aria-pressed={liked}><Heart size={19} fill={liked ? 'currentColor' : 'none'} />{likes.toLocaleString()}</button><button onClick={loadComments}><MessageCircle size={19} />{post.comments || 0}</button><span className="social-watermark-note">Watermarked · FLOOD GATE</span></footer>
+    <footer className="social-post-actions"><button className={liked ? 'liked' : ''} onClick={toggleLike} aria-pressed={liked}><Heart size={19} fill={liked ? 'currentColor' : 'none'} />{likes.toLocaleString()}</button><button onClick={loadComments}><MessageCircle size={19} />{post.comments || 0}</button><button onClick={download} aria-label="Download watermarked post"><Download size={18} />Download</button><span className="social-watermark-note">Watermarked · FLOOD GATE</span></footer>
     {notice && <p className="social-inline-notice" role="status">{notice}</p>}
-    {comments && <section className="social-comments"><div className="social-comments-list">{comments.length ? comments.map((comment) => <p key={comment.id}><b>@{comment.author?.username}</b> {comment.body}</p>) : <p className="social-subtle">No comments yet.</p>}</div><form onSubmit={sendComment}><input value={commentText} onChange={(event) => setCommentText(event.target.value)} placeholder="Write a comment…" maxLength="1200" /><button className="social-icon-button" disabled={commentBusy || !commentText.trim()} aria-label="Send comment"><Send size={15} /></button></form></section>}
+    {comments && <section className="social-comments"><div className="social-comments-list">{comments.length ? comments.map((comment) => <p key={comment.id}><b><VerifiedLabel author={comment.author}>@{comment.author?.username}</VerifiedLabel></b> {comment.body}</p>) : <p className="social-subtle">No comments yet.</p>}</div><form onSubmit={sendComment}><input value={commentText} onChange={(event) => setCommentText(event.target.value)} placeholder="Write a comment…" maxLength="1200" /><button className="social-icon-button" disabled={commentBusy || !commentText.trim()} aria-label="Send comment"><Send size={15} /></button></form></section>}
   </article>;
 }
 
 function Stories({ stories, onOpen }) {
-  return <section className="social-stories" aria-label="Stories"><div className="social-stories-head"><b>Stories</b><small>Disappear after 24 hours</small></div><div className="social-stories-row">{stories.map((story) => <button key={story.id} className="social-story" onClick={() => onOpen(story)}><span className="social-story-ring"><Avatar author={story.author} size="story" /></span><b>@{story.author.username}</b></button>)}{!stories.length && <span className="social-subtle">No current stories. Share a short update to get started.</span>}</div></section>;
+  return <section className="social-stories" aria-label="Stories"><div className="social-stories-head"><b>Stories</b><small>Disappear after 24 hours</small></div><div className="social-stories-row">{stories.map((story) => <button key={story.id} className="social-story" onClick={() => onOpen(story)}><span className="social-story-ring"><Avatar author={story.author} size="story" /></span><b><VerifiedLabel author={story.author}>@{story.author.username}</VerifiedLabel></b></button>)}{!stories.length && <span className="social-subtle">No current stories. Share a short update to get started.</span>}</div></section>;
 }
 
 function UploadComposer({ api, kind = 'post', onCreated, showError, flash }) {
@@ -151,6 +382,7 @@ function UploadComposer({ api, kind = 'post', onCreated, showError, flash }) {
 export function PublicSocialHome({ onRequestAuth, onOpenTools }) {
   const [view, setView] = useState('for_you');
   const [posts, setPosts] = useState([]);
+  const [pendingPosts, setPendingPosts] = useState([]);
   const [stories, setStories] = useState([]);
   const [profiles, setProfiles] = useState([]);
   const [profile, setProfile] = useState(null);
@@ -189,6 +421,24 @@ export function PublicSocialHome({ onRequestAuth, onOpenTools }) {
     finally { loadingRef.current = false; setLoading(false); setLoadingMore(false); }
   }
   useEffect(() => { load(); }, []);
+  async function syncLatestPosts() {
+    try {
+      const feed = await publicRequest('/api/v1/social/feed?scope=for_you&limit=12');
+      const known = new Set([...posts, ...pendingPosts].map((post) => post.id));
+      const incoming = feed.posts.filter((post) => !known.has(post.id));
+      if (!incoming.length) return;
+      if (!feedRef.current || feedRef.current.scrollTop < 120) {
+        setPosts((rows) => [...incoming, ...rows.filter((row) => !incoming.some((post) => post.id === row.id))]);
+      } else {
+        setPendingPosts((rows) => [...incoming, ...rows.filter((row) => !incoming.some((post) => post.id === row.id))]);
+      }
+    } catch (error) { setNotice(`Could not sync new community posts: ${error.message}`); }
+  }
+  useEffect(() => {
+    if (view !== 'for_you') return undefined;
+    const timer = window.setInterval(syncLatestPosts, 45000);
+    return () => window.clearInterval(timer);
+  }, [view, posts, pendingPosts]);
   async function searchProfiles(event) {
     event?.preventDefault?.();
     const term = search.trim().replace(/^@/, '');
@@ -205,12 +455,17 @@ export function PublicSocialHome({ onRequestAuth, onOpenTools }) {
     setView('for_you');
     window.setTimeout(() => feedRef.current?.querySelector(`[data-post-id="${post.id}"]`)?.scrollIntoView({ block: 'start' }), 80);
   }
+  function revealPendingPosts() {
+    setPosts((rows) => [...pendingPosts, ...rows.filter((row) => !pendingPosts.some((post) => post.id === row.id))]);
+    setPendingPosts([]);
+    feedRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }
   function join(reason = 'Create an account to follow people, comment, and start private chats.', mode = 'register') {
     onRequestAuth?.(reason, mode);
   }
   const items = [
     { id: 'for_you', label: 'Home', icon: House },
-    { id: 'discover', label: 'Discover', icon: Compass },
+    { id: 'tools', label: 'Tools', icon: LayoutGrid },
     { id: 'create', label: 'Create', icon: Plus },
     { id: 'inbox', label: 'Inbox', icon: Inbox },
     { id: 'profile', label: 'Profile', icon: UserRound },
@@ -221,13 +476,14 @@ export function PublicSocialHome({ onRequestAuth, onOpenTools }) {
     setView(id);
   }
   return <div className="fg-social-app fg-social-public">
-    <aside className="fg-social-sidebar" aria-label="Public community navigation"><button className="fg-social-brand" onClick={() => setView('for_you')}><span className="fg-brand-mark">F</span><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button><nav>{items.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'active' : ''} onClick={() => choose(id)}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="fg-sidebar-bottom"><button onClick={onOpenTools}>Open public tools</button><button onClick={() => window.open('/api/v1/social/guidelines', '_blank', 'noopener')}>Community guidelines</button><button onClick={() => join('Join FLOOD GATE to post, follow, message, and report content.')}>Sign in or register</button></div></aside>
+    <aside className="fg-social-sidebar" aria-label="Public community navigation"><button className="fg-social-brand" onClick={() => setView('for_you')}><img className="fg-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button><nav>{items.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'active' : ''} onClick={() => choose(id)}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="fg-sidebar-bottom"><button onClick={() => setView('discover')}>Discover community</button><button onClick={() => window.open('/api/v1/social/guidelines', '_blank', 'noopener')}>Community guidelines</button><button onClick={() => join('Join FLOOD GATE to post, follow, message, and report content.')}>Sign in or register</button></div></aside>
     <main className="fg-social-main">
       {(view === 'for_you' || view === 'following') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => join('Sign in to see posts from accounts you follow.', 'login')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button></header>}
-      <header className="fg-mobile-header"><button aria-label="Open public tools" onClick={onOpenTools}><span className="fg-brand-mark">F</span></button><div className="fg-feed-switch"><button onClick={() => join('Sign in to see posts from accounts you follow.', 'login')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button></div><button aria-label="Discover" onClick={() => setView('discover')}><Search size={21} /></button></header>
+      <header className="fg-mobile-header"><button aria-label="Open public tools" onClick={() => setView('tools')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch"><button onClick={() => join('Sign in to see posts from accounts you follow.', 'login')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button></div><button aria-label="Discover" onClick={() => setView('discover')}><Search size={21} /></button></header>
       {view === 'for_you' && <>
-        {stories.length > 0 && <div className="fg-stories-strip"><button className="fg-story-add" onClick={() => join('Create an account to share a story.')}><span><Plus size={18} /></span><small>Your story</small></button>{stories.slice(0, 12).map((row) => <button key={row.id} className="fg-story-person" onClick={() => setStory(row)}><span><Avatar author={row.author} size="story" /></span><small>@{row.author.username}</small></button>)}</div>}
+        {stories.length > 0 && <div className="fg-stories-strip"><button className="fg-story-add" onClick={() => join('Create an account to share a story.')}><span><Plus size={18} /></span><small>Your story</small></button>{stories.slice(0, 12).map((row) => <button key={row.id} className="fg-story-person" onClick={() => setStory(row)}><span><Avatar author={row.author} size="story" /></span><small><VerifiedLabel author={row.author}>@{row.author.username}</VerifiedLabel></small></button>)}</div>}
         <div className="fg-feed-scroll" ref={feedRef} onScroll={(event) => { const node = event.currentTarget; if (hasMore && !loadingMore && node.scrollHeight - node.scrollTop - node.clientHeight < 450) load(true); }}>
+          {!!pendingPosts.length && <button className="fg-new-posts" onClick={revealPendingPosts}>{pendingPosts.length} new {pendingPosts.length === 1 ? 'post' : 'posts'} · tap to refresh</button>}
           {posts.map((post) => <FeedPost key={post.id} post={post} guest publicOnly api={null} user={null} muted={muted} onMute={() => setMuted((value) => !value)} onComments={() => join('Sign in to comment on this community post.', 'login')} onFollow={() => join('Create an account to follow this creator.')} onReport={() => join('Sign in to report content for moderator review.', 'login')} onProfile={openProfile} />)}
           {loading && <div className="fg-feed-loading">Loading public community posts…</div>}
           {!loading && !posts.length && <section className="fg-feed-empty"><span><Users size={25} /></span><h2>No public posts yet</h2><p>Community photos and videos will appear here when members share them.</p><button onClick={() => join('Create an account to share a post.')}>Join the community</button></section>}
@@ -235,12 +491,13 @@ export function PublicSocialHome({ onRequestAuth, onOpenTools }) {
           {hasMore && !loadingMore && <button className="fg-load-more" onClick={() => load(true)}>Load older posts</button>}
         </div>
       </>}
-      {view === 'discover' && <section className="fg-discover-view"><header><span>FLOOD GATE COMMUNITY</span><h1>Discover</h1><p>Explore public posts and find community members.</p></header><form className="fg-discover-search" onSubmit={searchProfiles}><Search size={19} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search usernames" aria-label="Search usernames" /><button>Search</button></form>{profiles.length > 0 && <div className="fg-profile-results">{profiles.map((row) => <article key={row.id}><button className="fg-result-main" onClick={() => openProfile(row.username)}><Avatar author={row} /><span><b>@{row.username}</b><small>{row.full_name}</small></span></button><button className="fg-follow-cta" onClick={() => join('Create an account to follow this creator.')}>Follow</button></article>)}</div>}<div className="fg-explore-heading"><h2>Public posts</h2><button onClick={() => setView('for_you')}>Open feed</button></div><div className="fg-explore-grid">{posts.slice(0, 18).map((post) => <button key={post.id} onClick={() => selectPost(post)}><Media item={post} publicOnly muted /><span>{post.media_kind === 'video' && <Play size={16} fill="currentColor" />}{post.likes.toLocaleString()} likes</span></button>)}{!posts.length && <p>No public posts to explore yet.</p>}</div></section>}
-      {view === 'profile' && profile && <section className="fg-profile-view"><header><span>PUBLIC COMMUNITY PROFILE</span><h1>@{profile.username}</h1><button onClick={() => join('Create an account to follow this creator.')}>Follow</button></header><div className="fg-profile-summary"><Avatar author={profile} size="large" /><div><h2>{profile.full_name}</h2><p>{profile.bio || 'FLOOD GATE community member'}</p><div><b>{profile.post_count ?? profile.posts.length}</b> posts <b>{profile.followers}</b> followers <b>{profile.following}</b> following</div></div></div><div className="fg-profile-posts">{profile.posts.map((post) => <button key={post.id} onClick={() => selectPost(post)}><Media item={post} publicOnly muted /><span>{post.media_kind === 'video' && <Play size={16} fill="currentColor" />} {post.likes.toLocaleString()} likes</span></button>)}{!profile.posts.length && <p>No public posts on this profile yet.</p>}</div></section>}
+      {view === 'discover' && <section className="fg-discover-view"><header><span>FLOOD GATE COMMUNITY</span><h1>Discover</h1><p>Explore public posts and find community members.</p></header><form className="fg-discover-search" onSubmit={searchProfiles}><Search size={19} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search usernames" aria-label="Search usernames" /><button>Search</button></form>{profiles.length > 0 && <div className="fg-profile-results">{profiles.map((row) => <article key={row.id}><button className="fg-result-main" onClick={() => openProfile(row.username)}><Avatar author={row} /><span><b><VerifiedLabel author={row}>@{row.username}</VerifiedLabel></b><small><VerifiedLabel author={row}>{row.full_name}</VerifiedLabel></small></span></button><button className="fg-follow-cta" onClick={() => join('Create an account to follow this creator.')}>Follow</button></article>)}</div>}<div className="fg-explore-heading"><h2>Public posts</h2><button onClick={() => setView('for_you')}>Open feed</button></div><div className="fg-explore-grid">{posts.slice(0, 18).map((post) => <button key={post.id} onClick={() => selectPost(post)}><Media item={post} publicOnly muted /><span>{post.media_kind === 'video' && <Play size={16} fill="currentColor" />}{post.likes.toLocaleString()} likes</span></button>)}{!posts.length && <p>No public posts to explore yet.</p>}</div><YouTubeFeedPanel publicOnly /></section>}
+      {view === 'tools' && <section className="fg-tools-view"><header><span>FLOOD GATE PLATFORM</span><h1>Flood tools</h1><p>Browse flood awareness, weather, agriculture and preparedness tools.</p></header><div className="fg-tools-grid">{[{ section: 'overview', title: 'Flood watch', icon: ShieldAlert, desc: 'Approved public warnings and current flood status.' }, { section: 'map', title: 'County map', icon: Compass, desc: 'Satellite map, counties and location forecasts.' }, { section: 'weather', title: 'Weather', icon: CloudRain, desc: 'Provider-sourced weather outlook.' }, { section: 'agriculture', title: 'Agriculture & livestock', icon: LayoutGrid, desc: 'Public preparedness guidance for crops and livestock.' }, { section: 'predictions', title: 'Model information', icon: Play, desc: 'See current model validation and public status.' }, { section: 'alerts', title: 'Public warnings', icon: ShieldAlert, desc: 'Review currently approved warnings.' }].map(({ section, title, icon: Icon, desc }) => <button key={section} onClick={() => onOpenTools?.(section)}><span><Icon size={20} /></span><b>{title}</b><small>{desc}</small><i>Open module <span aria-hidden="true">→</span></i></button>)}</div><button className="fg-settings-link" onClick={() => setView('discover')}>Open community Discover</button></section>}
+      {view === 'profile' && profile && <section className="fg-profile-view"><header><span>PUBLIC COMMUNITY PROFILE</span><h1><VerifiedLabel author={profile}>@{profile.username}</VerifiedLabel></h1><button onClick={() => join('Create an account to follow this creator.')}>Follow</button></header><div className="fg-profile-summary"><Avatar author={profile} size="large" /><div><h2><VerifiedLabel author={profile}>{profile.full_name}</VerifiedLabel></h2><p>{profile.bio || 'FLOOD GATE community member'}</p><div><b>{profile.post_count ?? profile.posts.length}</b> posts <b>{profile.followers}</b> followers <b>{profile.following}</b> following</div></div></div><div className="fg-profile-posts">{profile.posts.map((post) => <button key={post.id} onClick={() => selectPost(post)}><Media item={post} publicOnly muted /><span>{post.media_kind === 'video' && <Play size={16} fill="currentColor" />} {post.likes.toLocaleString()} likes</span></button>)}{!profile.posts.length && <p>No public posts on this profile yet.</p>}</div></section>}
       {view === 'profile' && !profile && <section className="fg-discover-view"><p>Choose a public creator from Discover to see their profile.</p><button onClick={() => setView('discover')}>Discover people</button></section>}
     </main>
     <nav className="fg-mobile-nav" aria-label="Public community navigation">{items.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'active' : ''} onClick={() => choose(id)}>{id === 'create' ? <span className="fg-create-nav"><Icon size={20} /></span> : <Icon size={20} />}<small>{label}</small></button>)}</nav>
-    {story && <div className="social-story-viewer" role="dialog" aria-modal="true" onMouseDown={() => setStory(null)}><div onMouseDown={(event) => event.stopPropagation()}><button onClick={() => setStory(null)} aria-label="Close story"><X size={18} /></button><div className="social-story-viewer-media"><Media item={story} publicOnly controls /></div><p><b>@{story.author.username}</b> {story.caption}</p><small>Expires {new Date(story.expires_at).toLocaleString()}</small></div></div>}
+    {story && <div className="social-story-viewer" role="dialog" aria-modal="true" onMouseDown={() => setStory(null)}><div onMouseDown={(event) => event.stopPropagation()}><button onClick={() => setStory(null)} aria-label="Close story"><X size={18} /></button><div className="social-story-viewer-media"><Media item={story} publicOnly controls /></div><p><b><VerifiedLabel author={story.author}>@{story.author.username}</VerifiedLabel></b> {story.caption}</p><small>Expires {new Date(story.expires_at).toLocaleString()}</small></div></div>}
   </div>;
 }
 
@@ -267,22 +524,27 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
       else { await navigator.clipboard.writeText(payload.url); setNotice('Post link copied.'); }
     } catch (error) { if (error.name !== 'AbortError') setNotice('Could not share this post from this browser.'); }
   }
+  async function download() {
+    try { await downloadPostMedia(post, guest || publicOnly ? null : api); setNotice('Watermarked FLOOD GATE media downloaded.'); }
+    catch (error) { setNotice(error.message); }
+  }
   const author = post.author || {};
   const followLabel = author.following_me ? 'Following' : author.follow_pending ? 'Requested' : 'Follow';
   return <article className="fg-feed-post" data-post-id={post.id}>
     <Media item={post} api={api} publicOnly={guest || publicOnly} muted={muted} />
     <div className="fg-video-gradient" aria-hidden="true" />
     <div className="fg-post-meta">
-      <button className="fg-author-name" onClick={() => onProfile(author.username)}><b>@{author.username || 'community'}</b>{author.identity_status === 'verified' && <span className="fg-verified-mark" aria-label="Identity reviewed">✓</span>}</button>
+      <button className="fg-author-name" onClick={() => onProfile(author.username)}><b><VerifiedLabel author={author}>@{author.username || 'community'}</VerifiedLabel></b></button>
       <p>{post.caption || ' '}</p>
       <small>FLOOD GATE community · {timeLabel(post.created_at)}</small>
       <span className="fg-post-watermark">FLOOD GATE</span>
     </div>
     <aside className="fg-post-actions" aria-label="Post actions">
-      <div className="fg-author-action"><button className="fg-avatar-button" onClick={() => onProfile(author.username)}><Avatar author={author} /></button>{(!user || author.id !== user.id) && <button className={`fg-follow-dot ${author.following_me ? 'following' : ''}`} onClick={() => onFollow(post)} aria-label={followLabel} title={followLabel}>{author.following_me ? <span>✓</span> : author.follow_pending ? <span>…</span> : <Plus size={14} />}</button>}</div>
+      <div className="fg-author-action"><button className="fg-avatar-button" onClick={() => onProfile(author.username)}><Avatar author={author} api={api} /></button>{(!user || author.id !== user.id) && <button className={`fg-follow-dot ${author.following_me ? 'following' : ''}`} onClick={() => onFollow(post)} aria-label={followLabel} title={followLabel}>{author.following_me ? <span>✓</span> : author.follow_pending ? <span>…</span> : <Plus size={14} />}</button>}</div>
       <button className={`fg-action-button ${liked ? 'liked' : ''}`} onClick={toggleLike} aria-pressed={liked} aria-label={`${likes} likes`}><Heart size={27} fill={liked ? 'currentColor' : 'none'} /><small>{likes.toLocaleString()}</small></button>
       <button className="fg-action-button" onClick={() => onComments(post)} aria-label={`${post.comments || 0} comments`}><MessageCircle size={26} /><small>{(post.comments || 0).toLocaleString()}</small></button>
       <button className="fg-action-button" onClick={share} aria-label="Share post"><Share2 size={25} /><small>Share</small></button>
+      <button className="fg-action-button" onClick={download} aria-label="Download watermarked post"><Download size={23} /><small>Download</small></button>
       {post.media_kind === 'video' && <button className="fg-action-button" onClick={onMute} aria-label={muted ? 'Turn sound on' : 'Mute video'}>{muted ? <VolumeX size={23} /> : <Volume2 size={23} />}<small>Sound</small></button>}
       <div className="fg-post-menu-wrap"><button className="fg-action-button" onClick={() => setMenuOpen((open) => !open)} aria-label="More post options"><MoreHorizontal size={24} /><small>More</small></button>{menuOpen && <div className="fg-post-menu"><button onClick={() => { setMenuOpen(false); onReport(post); }}>Report</button>{user && author.id === user.id && <button onClick={() => { setMenuOpen(false); onDelete(post); }}>Delete post</button>}</div>}</div>
     </aside>
@@ -290,9 +552,10 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
   </article>;
 }
 
-export default function SocialHome({ api, user, flash, showError, onRequestAuth, onOpenWorkspace }) {
+export default function SocialHome({ api, user, flash, showError, onRequestAuth, onOpenWorkspace, onUserUpdated, onDeactivate, toolItems = [], impersonating = false }) {
   const [view, setView] = useState('for_you');
   const [posts, setPosts] = useState([]);
+  const [pendingPosts, setPendingPosts] = useState([]);
   const [stories, setStories] = useState([]);
   const [conversations, setConversations] = useState([]);
   const [conversationId, setConversationId] = useState(null);
@@ -315,6 +578,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   const [createKind, setCreateKind] = useState('post');
   const [muted, setMuted] = useState(true);
   const [profile, setProfile] = useState(null);
+  const [pictureVersion, setPictureVersion] = useState(0);
   const feedRef = useRef(null);
   const cursorRef = useRef(null);
   const loadingRef = useRef(false);
@@ -358,6 +622,23 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
     if (view === 'for_you' || view === 'following') loadFeed(view);
     if (view === 'discover' && !posts.length) loadFeed('for_you');
   }, [view, user.id]);
+  useEffect(() => {
+    if (view !== 'for_you') return undefined;
+    const syncLatest = async () => {
+      if (loadingRef.current || document.visibilityState === 'hidden') return;
+      try {
+        const latest = await api('/api/v1/social/feed?scope=for_you&limit=12');
+        const existing = new Set(posts.map((post) => post.id));
+        const unseen = latest.posts.filter((post) => !existing.has(post.id));
+        if (!unseen.length) return;
+        const atTop = !feedRef.current || feedRef.current.scrollTop < 80;
+        if (atTop) setPosts((rows) => [...unseen, ...rows.filter((row) => !unseen.some((item) => item.id === row.id))]);
+        else setPendingPosts((rows) => [...unseen, ...rows.filter((row) => !unseen.some((item) => item.id === row.id))]);
+      } catch { /* Keep the current feed visible; the next refresh can retry. */ }
+    };
+    const timer = window.setInterval(syncLatest, 45000);
+    return () => window.clearInterval(timer);
+  }, [view, user.id, posts]);
   useEffect(() => {
     if (view !== 'inbox') return undefined;
     loadConversations();
@@ -472,7 +753,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   async function loadOlder() { if (hasMore) await loadFeed(view, true); }
   const navItems = [
     { id: 'for_you', label: 'Home', icon: House },
-    { id: 'discover', label: 'Discover', icon: Compass },
+    ...(!impersonating ? [{ id: 'tools', label: 'Tools', icon: LayoutGrid }] : []),
     { id: 'create', label: 'Create', icon: Plus },
     { id: 'inbox', label: 'Inbox', icon: Inbox },
     { id: 'profile', label: 'Profile', icon: UserRound },
@@ -488,52 +769,61 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
     setView('for_you');
     window.setTimeout(() => feedRef.current?.querySelector(`[data-post-id="${post.id}"]`)?.scrollIntoView({ block: 'start' }), 80);
   }
+  function revealPendingPosts() {
+    setPosts((rows) => [...pendingPosts, ...rows.filter((row) => !pendingPosts.some((item) => item.id === row.id))]);
+    setPendingPosts([]);
+    feedRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }
 
   return <div className="fg-social-app">
     <aside className="fg-social-sidebar" aria-label="FLOOD GATE community navigation">
-      <button className="fg-social-brand" onClick={() => setView('for_you')}><span className="fg-brand-mark">F</span><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button>
+      <button className="fg-social-brand" onClick={() => setView('for_you')}><img className="fg-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button>
       <nav>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id || (id === 'for_you' && view === 'following') ? 'active' : ''} onClick={() => selectNav(id)}><Icon size={19} /><span>{label}</span>{id === 'inbox' && conversations.some((row) => row.unread_count > 0) && <i />}</button>)}</nav>
-      {!!followRequests.length && <section className="fg-follow-requests"><b>Follow requests · {followRequests.length}</b>{followRequests.slice(0, 3).map((row) => <div key={row.id}><span>@{row.user.username}</span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}
-      <div className="fg-sidebar-bottom"><button onClick={() => onOpenWorkspace?.()}>Open FLOOD GATE tools</button><button onClick={() => window.open('/api/v1/social/guidelines', '_blank', 'noopener')}>Community guidelines</button></div>
+      {!!followRequests.length && <section className="fg-follow-requests"><b>Follow requests · {followRequests.length}</b>{followRequests.slice(0, 3).map((row) => <div key={row.id}><span><VerifiedLabel author={row.user}>@{row.user.username}</VerifiedLabel></span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}
+      <div className="fg-sidebar-bottom"><button onClick={() => setView('discover')}>Discover people and videos</button>{!impersonating && <button onClick={() => setView('settings')}>Settings</button>}<button onClick={() => window.open('/api/v1/social/guidelines', '_blank', 'noopener')}>Community guidelines</button></div>
     </aside>
     <main className="fg-social-main">
       {(view === 'for_you' || view === 'following') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button></header>}
-      <header className="fg-mobile-header"><button aria-label="Open Flood Gate tools" onClick={() => onOpenWorkspace?.()}><span className="fg-brand-mark">F</span></button><div className="fg-feed-switch" role="tablist" aria-label="Feed selection"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button></div><button aria-label="Discover" onClick={() => setView('discover')}><Search size={21} /></button></header>
+      <header className="fg-mobile-header"><button aria-label={impersonating ? 'Go to Home' : 'Open FLOOD GATE tools'} onClick={() => setView(impersonating ? 'for_you' : 'tools')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch" role="tablist" aria-label="Feed selection"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button></div><button aria-label="Discover" onClick={() => setView('discover')}><Search size={21} /></button></header>
       {(view === 'for_you' || view === 'following') && <>
-        {stories.length > 0 && <div className="fg-stories-strip"><button className="fg-story-add" onClick={() => { setCreateKind('story'); setCreateOpen(true); }}><span><Plus size={18} /></span><small>Your story</small></button>{stories.slice(0, 12).map((item) => <button key={item.id} className="fg-story-person" onClick={() => setStory(item)}><span><Avatar author={item.author} size="story" /></span><small>@{item.author.username}</small></button>)}</div>}
+        {stories.length > 0 && <div className="fg-stories-strip"><button className="fg-story-add" onClick={() => { setCreateKind('story'); setCreateOpen(true); }}><span><Plus size={18} /></span><small>Your story</small></button>{stories.slice(0, 12).map((item) => <button key={item.id} className="fg-story-person" onClick={() => setStory(item)}><span><Avatar author={item.author} size="story" api={api} refreshKey={pictureVersion} /></span><small><VerifiedLabel author={item.author}>@{item.author.username}</VerifiedLabel></small></button>)}</div>}
         <div className="fg-feed-scroll" ref={feedRef} onScroll={(event) => { const node = event.currentTarget; if (hasMore && !feedLoading && node.scrollHeight - node.scrollTop - node.clientHeight < 450) loadOlder(); }}>
+          {pendingPosts.length > 0 && <button className="fg-new-posts" onClick={revealPendingPosts}>{pendingPosts.length} new {pendingPosts.length === 1 ? 'post' : 'posts'} · Show now</button>}
           {posts.map((post) => <FeedPost key={post.id} post={post} api={api} user={user} muted={muted} onMute={() => setMuted((value) => !value)} onComments={openComments} onFollow={(row) => row.author.following_me ? unfollow(row.author) : follow(row.author)} onReport={reportPost} onDelete={deletePost} onProfile={openProfile} />)}
           {!posts.length && !feedLoading && <section className="fg-feed-empty"><span><Users size={25} /></span><h2>{view === 'following' ? 'Your Following feed is quiet' : 'Your community feed is ready'}</h2><p>{view === 'following' ? 'Follow FLOOD GATE community members to see their posts here.' : 'When people share community photos and videos, they appear here.'}</p><button onClick={() => setView(view === 'following' ? 'discover' : 'discover')}>Find people</button><button className="secondary" onClick={() => { setCreateKind('post'); setCreateOpen(true); }}>Create a post</button></section>}
           {feedLoading && <div className="fg-feed-loading">Loading community posts…</div>}
           {hasMore && !feedLoading && <button className="fg-load-more" onClick={loadOlder}>Load more posts</button>}
         </div>
       </>}
+      {view === 'tools' && <section className="fg-tools-view"><header><span>FLOOD GATE PLATFORM</span><h1>Flood tools</h1><p>Open the flood, climate, agriculture and account modules from this workspace.</p></header><div className="fg-tools-grid">{toolItems.map(({ page, label, icon: Icon = LayoutGrid }) => <button key={page} onClick={() => onOpenWorkspace?.(page)}><span><Icon size={20} /></span><b>{label}</b><small>{({ Dashboard: 'Flood monitoring, forecasts and county map', Locations: 'Manage monitored locations', Weather: 'View sourced forecasts and weather history', 'Crop Scanner': 'Review crop photos and disease guidance', 'Livestock Health': 'Manage livestock health checks', 'Farm Predictions': 'Open farm and seasonal outlooks', 'My farms': 'Keep farm locations and records', Alerts: 'Warnings and delivery preferences', 'Community reports': 'Report local flooding and impacts', 'Operations report': 'Generate the operations PDF', Research: 'Review datasets and model governance', 'Agriculture & livestock': 'Agriculture knowledge and livestock tools', 'API Management': 'Configure provider connections', Administration: 'Manage users and platform records', 'Access Management': 'Review privileged access', 'Identity verification': 'Submit or review identity evidence', 'Community safety': 'Moderate reports and appeals' })[page] || 'Open this FLOOD GATE module'}</small><i>Open module <span aria-hidden="true">→</span></i></button>)}</div><button className="fg-settings-link" onClick={() => setView('discover')}>Open community Discover</button></section>}
       {view === 'discover' && <section className="fg-discover-view">
         <header><span>FLOOD GATE COMMUNITY</span><h1>Discover</h1><p>Find people and explore public community posts.</p></header>
         <form className="fg-discover-search" onSubmit={searchProfiles}><Search size={19} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search usernames" aria-label="Search usernames" /><button type="submit">Search</button></form>
-        {profiles.length > 0 && <div className="fg-profile-results">{profiles.map((row) => <article key={row.id}><button className="fg-result-main" onClick={() => openProfile(row.username)}><Avatar author={row} /><span><b>@{row.username}</b><small>{row.full_name}</small></span></button>{row.following_me ? <button className="fg-follow-state" onClick={() => unfollow(row)}>Following</button> : <button className="fg-follow-cta" onClick={() => follow(row)}>{row.follow_pending ? 'Requested' : 'Follow'}</button>}<button className="fg-block-cta" aria-label={`Block ${row.username}`} onClick={() => block(row)}><LockKeyhole size={15} /></button></article>)}</div>}
+        {profiles.length > 0 && <div className="fg-profile-results">{profiles.map((row) => <article key={row.id}><button className="fg-result-main" onClick={() => openProfile(row.username)}><Avatar author={row} api={api} refreshKey={pictureVersion} /><span><b><VerifiedLabel author={row}>@{row.username}</VerifiedLabel></b><small><VerifiedLabel author={row}>{row.full_name}</VerifiedLabel></small></span></button>{row.following_me ? <button className="fg-follow-state" onClick={() => unfollow(row)}>Following</button> : <button className="fg-follow-cta" onClick={() => follow(row)}>{row.follow_pending ? 'Requested' : 'Follow'}</button>}<button className="fg-block-cta" aria-label={`Block ${row.username}`} onClick={() => block(row)}><LockKeyhole size={15} /></button></article>)}</div>}
         <div className="fg-explore-heading"><h2>Community posts</h2><button onClick={() => setView('for_you')}>Open feed</button></div>
         <div className="fg-explore-grid">{posts.slice(0, 12).map((post) => <button key={post.id} onClick={() => openPost(post)}><Media item={post} api={api} muted /><span>{post.media_kind === 'video' && <Play size={16} fill="currentColor" />}{post.likes.toLocaleString()} likes</span></button>)}{!posts.length && <p>No public posts to explore yet.</p>}</div>
-        {!!followRequests.length && <section className="fg-requests-mobile"><h2>Follow requests</h2>{followRequests.map((row) => <div key={row.id}><span>@{row.user.username}</span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}
+        <YouTubeFeedPanel api={api} />
+        {!!followRequests.length && <section className="fg-requests-mobile"><h2>Follow requests</h2>{followRequests.map((row) => <div key={row.id}><span><VerifiedLabel author={row.user}>@{row.user.username}</VerifiedLabel></span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}
       </section>}
       {view === 'inbox' && <section className="fg-inbox-view">
         <header><div><span>PRIVATE MESSAGES</span><h1>Inbox</h1></div><form onSubmit={startChat}><input value={chatUsername} onChange={(event) => setChatUsername(event.target.value)} placeholder="Start chat by username" autoComplete="off" aria-label="Username to start a chat" /><button disabled={!chatUsername.trim()}><Plus size={17} />New</button></form></header>
-        <div className="fg-inbox-body"><div className="fg-conversation-list">{conversations.map((row) => <button key={row.id} className={row.id === conversationId ? 'active' : ''} onClick={() => { setConversationId(row.id); loadMessages(row.id); }}><Avatar author={row.partner} /><span><b>@{row.partner.username}</b><small>{row.last_message || 'Start the conversation'}</small></span>{row.unread_count > 0 && <i>{row.unread_count}</i>}</button>)}{!conversations.length && <p>No private chats yet. Search for a friend and follow each other to start a chat.</p>}</div>
-          <section className="fg-chat-thread">{conversationId ? <><div className="fg-chat-thread-head"><b>{conversations.find((row) => row.id === conversationId)?.partner?.username ? `@${conversations.find((row) => row.id === conversationId).partner.username}` : 'Conversation'}</b><small>Messages are private between mutual follows.</small></div><div className="fg-chat-messages">{messages.map((message) => <article key={message.id} className={message.sender_id === user.id ? 'mine' : ''}><p>{message.body}</p><small>{timeLabel(message.created_at)}</small></article>)}{!messages.length && <p className="fg-chat-empty">Say hello.</p>}</div><form onSubmit={sendMessage}><input value={messageText} onChange={(event) => setMessageText(event.target.value)} placeholder="Write a message…" maxLength="4000" /><button disabled={busy || !messageText.trim()} aria-label="Send message"><Send size={18} /></button></form></> : <div className="fg-chat-empty"><MessageCircle size={29} /><b>Your private chats</b><span>Open a conversation with a friend by username.</span></div>}</section>
+        <div className="fg-inbox-body"><div className="fg-conversation-list">{conversations.map((row) => <button key={row.id} className={row.id === conversationId ? 'active' : ''} onClick={() => { setConversationId(row.id); loadMessages(row.id); }}><Avatar author={row.partner} api={api} refreshKey={pictureVersion} /><span><b><VerifiedLabel author={row.partner}>@{row.partner.username}</VerifiedLabel></b><small>{row.last_message || 'Start the conversation'}</small></span>{row.unread_count > 0 && <i>{row.unread_count}</i>}</button>)}{!conversations.length && <p>No private chats yet. Search for a friend and follow each other to start a chat.</p>}</div>
+          <section className="fg-chat-thread">{conversationId ? <><div className="fg-chat-thread-head"><b>{conversations.find((row) => row.id === conversationId)?.partner ? <VerifiedLabel author={conversations.find((row) => row.id === conversationId).partner}>@{conversations.find((row) => row.id === conversationId).partner.username}</VerifiedLabel> : 'Conversation'}</b><small>Messages are private between mutual follows.</small></div><div className="fg-chat-messages">{messages.map((message) => <article key={message.id} className={message.sender_id === user.id ? 'mine' : ''}><p>{message.body}</p><small>{timeLabel(message.created_at)}</small></article>)}{!messages.length && <p className="fg-chat-empty">Say hello.</p>}</div><form onSubmit={sendMessage}><input value={messageText} onChange={(event) => setMessageText(event.target.value)} placeholder="Write a message…" maxLength="4000" /><button disabled={busy || !messageText.trim()} aria-label="Send message"><Send size={18} /></button></form></> : <div className="fg-chat-empty"><MessageCircle size={29} /><b>Your private chats</b><span>Open a conversation with a friend by username.</span></div>}</section>
         </div>
       </section>}
       {view === 'profile' && <section className="fg-profile-view">
-        <header><span>YOUR COMMUNITY PROFILE</span><h1>@{profile?.username || user.username}</h1><button onClick={() => onOpenWorkspace?.()}>FLOOD GATE tools</button></header>
-        <div className="fg-profile-summary"><Avatar author={profile || user} size="large" /><div><h2>{profile?.full_name || user.full_name}</h2><p>{profile?.bio || 'Flood Gate community member'}</p><div><b>{profile?.post_count ?? profile?.posts?.length ?? 0}</b> posts <b>{profile?.followers || 0}</b> followers <b>{profile?.following || 0}</b> following</div></div></div>
+        <header><span>{impersonating ? 'SUPER ADMIN VIEW AS' : 'YOUR COMMUNITY PROFILE'}</span><h1><VerifiedLabel author={profile || user}>@{profile?.username || user.username}</VerifiedLabel></h1>{!impersonating && <button onClick={() => setView('settings')}><SettingsIcon size={15} /> Settings</button>}</header>
+      <div className="fg-profile-summary"><Avatar author={profile || user} size="large" api={api} refreshKey={pictureVersion} /><div><h2><VerifiedLabel author={profile || user}>{profile?.full_name || user.full_name}</VerifiedLabel></h2><p>{profile?.bio || 'Flood Gate community member'}</p><div><b>{profile?.post_count ?? profile?.posts?.length ?? 0}</b> posts <b>{profile?.followers || 0}</b> followers <b>{profile?.following || 0}</b> following</div></div></div>
         {profile?.username !== user.username && profile && <div className="fg-profile-follow"><button className={profile.following_me ? 'following' : ''} onClick={() => profile.following_me ? unfollow(profile) : follow(profile)}>{profile.following_me ? 'Following' : profile.follow_pending ? 'Requested' : 'Follow'}</button><button onClick={() => block(profile)}><LockKeyhole size={15} />Block</button></div>}
-        {profile?.username === user.username && <><label className="fg-private-setting"><span><b>Private profile</b><small>Approve new followers before they see your posts.</small></span><input type="checkbox" checked={isPrivate} onChange={changePrivacy} /></label><button className="fg-create-profile-post" onClick={() => { setCreateKind('post'); setCreateOpen(true); }}><Plus size={18} />Create a post</button>{!!followRequests.length && <section className="fg-profile-requests"><h2>Follow requests · {followRequests.length}</h2>{followRequests.map((row) => <div key={row.id}><span>@{row.user.username}</span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}</>}
+        {profile?.username === user.username && <><label className="fg-private-setting"><span><b>Private profile</b><small>Approve new followers before they see your posts.</small></span><input type="checkbox" checked={isPrivate} onChange={changePrivacy} /></label><button className="fg-create-profile-post" onClick={() => { setCreateKind('post'); setCreateOpen(true); }}><Plus size={18} />Create a post</button>{!!followRequests.length && <section className="fg-profile-requests"><h2>Follow requests · {followRequests.length}</h2>{followRequests.map((row) => <div key={row.id}><span><VerifiedLabel author={row.user}>@{row.user.username}</VerifiedLabel></span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}</>}
         <div className="fg-profile-posts">{profile?.posts?.map((post) => <button key={post.id} onClick={() => openPost(post)}><Media item={post} api={api} muted /><span>{post.media_kind === 'video' && <Play size={16} fill="currentColor" />} {post.likes.toLocaleString()} likes</span></button>)}{profile && !profile.posts?.length && <p>No posts on this profile yet.</p>}{!profile && <p>Loading profile…</p>}</div>
       </section>}
+      {view === 'settings' && !impersonating && <SocialSettings api={api} user={user} isPrivate={isPrivate} onPrivacy={changePrivacy} onUserUpdated={(updated) => { onUserUpdated?.(updated); setProfile((current) => current ? { ...current, ...updated } : current); }} onOpenWorkspace={onOpenWorkspace} onDeactivate={onDeactivate} pictureVersion={pictureVersion} onPictureChanged={() => { setPictureVersion((value) => value + 1); loadFeed('for_you'); openProfile(user.username); }} flash={flash} showError={showError} />}
     </main>
     <nav className="fg-mobile-nav" aria-label="Community navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'active' : ''} onClick={() => selectNav(id)} aria-current={view === id ? 'page' : undefined}>{id === 'create' ? <span className="fg-create-nav"><Icon size={20} /></span> : <Icon size={20} />}<small>{label}</small></button>)}</nav>
     {createOpen && <div className="fg-dialog-scrim" role="presentation" onMouseDown={() => setCreateOpen(false)}><section className="fg-create-dialog" role="dialog" aria-modal="true" aria-label={createKind === 'story' ? 'Create a story' : 'Create a post'} onMouseDown={(event) => event.stopPropagation()}><header><button onClick={() => setCreateOpen(false)} aria-label="Close composer"><X size={20} /></button><b>Create</b><span /><button className="fg-dialog-story-toggle" onClick={() => setCreateKind(createKind === 'story' ? 'post' : 'story')}>{createKind === 'story' ? 'Post instead' : 'Add story'}</button></header><UploadComposer api={api} kind={createKind} onCreated={createKind === 'story' ? shareStory : sharePost} flash={flash} showError={showError} /></section></div>}
-    {story && <div className="social-story-viewer" role="dialog" aria-modal="true" onMouseDown={() => setStory(null)}><div onMouseDown={(event) => event.stopPropagation()}><button onClick={() => setStory(null)} aria-label="Close story"><X size={18} /></button><div className="social-story-viewer-media"><Media item={story} api={api} controls /></div><p><b>@{story.author.username}</b> {story.caption}</p><small>Expires {new Date(story.expires_at).toLocaleString()}</small></div></div>}
-    {activeCommentPost && <div className="fg-sheet-scrim" role="presentation" onMouseDown={() => setActiveCommentPost(null)}><section className="fg-comments-sheet" role="dialog" aria-modal="true" aria-label="Post comments" onMouseDown={(event) => event.stopPropagation()}><header><b>Comments · {activeCommentPost.comments || 0}</b><button onClick={() => setActiveCommentPost(null)} aria-label="Close comments"><X size={19} /></button></header><div className="fg-comments-list">{comments.map((row) => <article key={row.id}><Avatar author={row.author} size="small" /><p><b>@{row.author?.username}</b> {row.body}<small>{timeLabel(row.created_at)}</small></p></article>)}{!comments.length && !commentsBusy && <p className="fg-no-comments">No comments yet. Start the conversation.</p>}</div><form onSubmit={sendComment}><Avatar author={user} size="small" /><input value={commentText} onChange={(event) => setCommentText(event.target.value)} placeholder="Add a comment…" maxLength="1200" /><button disabled={commentsBusy || !commentText.trim()} aria-label="Post comment"><Send size={17} /></button></form></section></div>}
+    {story && <div className="social-story-viewer" role="dialog" aria-modal="true" onMouseDown={() => setStory(null)}><div onMouseDown={(event) => event.stopPropagation()}><button onClick={() => setStory(null)} aria-label="Close story"><X size={18} /></button><div className="social-story-viewer-media"><Media item={story} api={api} controls /></div><p><b><VerifiedLabel author={story.author}>@{story.author.username}</VerifiedLabel></b> {story.caption}</p><small>Expires {new Date(story.expires_at).toLocaleString()}</small></div></div>}
+    {activeCommentPost && <div className="fg-sheet-scrim" role="presentation" onMouseDown={() => setActiveCommentPost(null)}><section className="fg-comments-sheet" role="dialog" aria-modal="true" aria-label="Post comments" onMouseDown={(event) => event.stopPropagation()}><header><b>Comments · {activeCommentPost.comments || 0}</b><button onClick={() => setActiveCommentPost(null)} aria-label="Close comments"><X size={19} /></button></header><div className="fg-comments-list">{comments.map((row) => <article key={row.id}><Avatar author={row.author} size="small" api={api} refreshKey={pictureVersion} /><p><b><VerifiedLabel author={row.author}>@{row.author?.username}</VerifiedLabel></b> {row.body}<small>{timeLabel(row.created_at)}</small></p></article>)}{!comments.length && !commentsBusy && <p className="fg-no-comments">No comments yet. Start the conversation.</p>}</div><form onSubmit={sendComment}><Avatar author={user} size="small" api={api} refreshKey={pictureVersion} /><input value={commentText} onChange={(event) => setCommentText(event.target.value)} placeholder="Add a comment…" maxLength="1200" /><button disabled={commentsBusy || !commentText.trim()} aria-label="Post comment"><Send size={17} /></button></form></section></div>}
   </div>;
 }
 
@@ -579,7 +869,81 @@ export function AccountRestriction({ api, user, onUpdated, onSignOut }) {
   return <main className="username-setup"><section><span className="profile-card-kicker">ACCOUNT ACCESS</span><h1>{user.account_status === 'deactivated' ? 'Your account is deactivated' : 'Your account is restricted'}</h1><p>{user.account_status === 'deactivated' ? 'Your profile and posts are hidden. Sign in to reactivate this account.' : 'A FLOOD GATE Super Admin restricted this account after a community review. You can read the action and submit an appeal.'}</p>{message && <p className="social-inline-notice" role="status">{message}</p>}{user.account_status === 'deactivated' ? <button className="primary" onClick={reactivate}>Reactivate account</button> : <><div className="social-moderation-history">{data?.actions?.map((action) => <article key={action.id}><b>{action.action.toUpperCase()}</b><p>{action.reason}</p><small>{timeLabel(action.created_at)}{action.expires_at ? ` · ends ${new Date(action.expires_at).toLocaleString()}` : ''}</small></article>)}</div>{data?.appeals?.map((item) => <article className="social-appeal-record" key={item.id}><b>Appeal {item.status}</b><p>{item.message}</p>{item.reviewer_note && <small>Moderator note: {item.reviewer_note}</small>}</article>)}{!data?.appeals?.some((item) => item.status === 'pending') && <form onSubmit={appeal}><label className="field">Your appeal<textarea value={message} onChange={(event) => setMessage(event.target.value)} minLength="20" maxLength="2000" rows="5" required /></label><button className="primary" disabled={busy || message.trim().length < 20}>{busy ? 'Submitting…' : 'Submit appeal'}</button></form>}</>}<button className="text-button" onClick={onSignOut}>Sign out</button></section></main>;
 }
 
-export function CommunitySafety({ api, flash, showError }) {
+function SocialAdminControls({ api, admin, flash, showError }) {
+  const [query, setQuery] = useState('');
+  const [users, setUsers] = useState([]);
+  const [selectedUser, setSelectedUser] = useState(null);
+  const [follows, setFollows] = useState([]);
+  const [followerId, setFollowerId] = useState(String(admin.id));
+  const [followedId, setFollowedId] = useState('');
+  const [relationshipStatus, setRelationshipStatus] = useState('active');
+  const [busy, setBusy] = useState(false);
+  const [impersonation, setImpersonation] = useState(null);
+  const impersonationApi = useMemo(() => impersonation ? createScopedSocialApi(impersonation.access_token) : null,
+    [impersonation?.access_token]);
+  async function searchUsers(event) {
+    event?.preventDefault?.();
+    try { setUsers(await api(`/api/v1/social/admin/users?q=${encodeURIComponent(query.trim())}`)); }
+    catch (error) { showError?.(error.message); }
+  }
+  async function loadFollows(userId) {
+    try { setFollows(await api(`/api/v1/social/admin/follows?user_id=${userId}&direction=both`)); }
+    catch (error) { showError?.(error.message); }
+  }
+  useEffect(() => { searchUsers(); }, []);
+  function chooseUser(target) {
+    setSelectedUser(target); setFollowerId(String(admin.id)); setFollowedId(String(target.id));
+    loadFollows(target.id);
+  }
+  async function saveFollow(event) {
+    event.preventDefault();
+    if (!followerId || !followedId) return;
+    setBusy(true);
+    try {
+      await api('/api/v1/social/admin/follows', { method: 'PUT', body: {
+        follower_id: Number(followerId), followed_id: Number(followedId), status: relationshipStatus,
+      } });
+      flash?.(relationshipStatus === 'removed' ? 'Follow relationship removed.' : 'Follow relationship saved.');
+      if (selectedUser) await loadFollows(selectedUser.id);
+    } catch (error) { showError?.(error.message); }
+    finally { setBusy(false); }
+  }
+  async function editFollow(row, status) {
+    setBusy(true);
+    try {
+      await api('/api/v1/social/admin/follows', { method: 'PUT', body: {
+        follower_id: row.follower.id, followed_id: row.followed.id, status,
+      } });
+      flash?.(status === 'removed' ? 'Follow relationship removed.' : `Follow relationship set to ${status}.`);
+      await loadFollows(selectedUser.id);
+    } catch (error) { showError?.(error.message); }
+    finally { setBusy(false); }
+  }
+  async function startImpersonation(target) {
+    setBusy(true);
+    try {
+      const session = await api('/api/v1/social/admin/impersonations', { method: 'POST', body: { target_user_id: target.id } });
+      setImpersonation({ ...session, access_token: session.access_token });
+    } catch (error) { showError?.(error.message); }
+    finally { setBusy(false); }
+  }
+  async function stopImpersonation() {
+    if (!impersonation) return;
+    try { await api(`/api/v1/social/admin/impersonations/${encodeURIComponent(impersonation.session_id)}/stop`, { method: 'POST' }); }
+    catch (error) { showError?.(error.message); }
+    finally { setImpersonation(null); }
+  }
+  const relationshipUsers = useMemo(() => [admin, ...users.filter((row) => row.id !== admin.id)], [admin, users]);
+  return <>
+    <section className="panel fg-admin-social-controls"><div className="section-heading compact"><div><h2>Community accounts and follows</h2><p>Search active accounts, inspect follows, and apply an audited follow state.</p></div></div><form className="fg-admin-user-search" onSubmit={searchUsers}><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search usernames or names" /><button>Search</button></form>
+      <div className="fg-admin-social-layout"><div className="fg-admin-user-list">{users.map((target) => <article key={target.id} className={selectedUser?.id === target.id ? 'active' : ''}><button onClick={() => chooseUser(target)}><span>{(target.username || target.full_name || 'F').slice(0, 1).toUpperCase()}</span><span><b><VerifiedLabel author={target}>@{target.username}</VerifiedLabel></b><small><VerifiedLabel author={target}>{target.full_name}</VerifiedLabel></small></span></button>{target.role !== 'SUPER_ADMIN' && target.role !== 'ADMIN' && target.id !== admin.id && <button className="fg-view-as" disabled={busy} onClick={() => startImpersonation(target)}>View as</button>}</article>)}{!users.length && <p>No active accounts match this search.</p>}</div>
+        <div className="fg-admin-follow-panel">{selectedUser ? <><h3>Follows for <VerifiedLabel author={selectedUser}>@{selectedUser.username}</VerifiedLabel></h3><form onSubmit={saveFollow}><label>Follower<select value={followerId} onChange={(event) => setFollowerId(event.target.value)}>{relationshipUsers.map((row) => <option key={row.id} value={row.id}>@{row.username} · {row.full_name}</option>)}</select></label><label>Following<select value={followedId} onChange={(event) => setFollowedId(event.target.value)}>{relationshipUsers.map((row) => <option key={row.id} value={row.id}>@{row.username} · {row.full_name}</option>)}</select></label><label>Status<select value={relationshipStatus} onChange={(event) => setRelationshipStatus(event.target.value)}><option value="active">Active follow</option><option value="pending">Pending request</option><option value="removed">Remove follow</option></select></label><button disabled={busy || !followerId || !followedId || followerId === followedId}>Save relationship</button></form><div className="fg-admin-follow-list">{follows.map((row) => <article key={row.id}><div><b><VerifiedLabel author={row.follower}>@{row.follower.username}</VerifiedLabel> → <VerifiedLabel author={row.followed}>@{row.followed.username}</VerifiedLabel></b><small>{row.status}</small></div><button disabled={busy} onClick={() => editFollow(row, row.status === 'active' ? 'pending' : 'active')}>{row.status === 'active' ? 'Set pending' : 'Activate'}</button><button disabled={busy} onClick={() => editFollow(row, 'removed')}>Remove</button></article>)}{!follows.length && <p>No follow relationships for this account yet.</p>}</div></> : <p>Select an account to see its followers and following.</p>}</div></div>
+    </section>
+    {impersonation && <div className="fg-impersonation-overlay" role="dialog" aria-modal="true" aria-label="Super Admin social impersonation"><header><div><b>Viewing FLOOD GATE as <VerifiedLabel author={impersonation.user}>@{impersonation.user.username}</VerifiedLabel></b><small>Time-limited social session · all changes are attributed to the Super Admin in the audit log.</small></div><button onClick={stopImpersonation}>Stop viewing as</button></header><SocialHome api={impersonationApi} user={{ ...impersonation.user, role: 'RESIDENT', is_active: true, account_status: 'active', profile_complete: true }} flash={flash} showError={showError} impersonating /></div>}
+  </>;
+}
+
+export function CommunitySafety({ api, user, flash, showError }) {
   const [reports, setReports] = useState([]);
   const [appeals, setAppeals] = useState([]);
   const [reason, setReason] = useState('');
@@ -617,5 +981,5 @@ export function CommunitySafety({ api, flash, showError }) {
     try { await api(`/api/v1/social/admin/appeals/${row.id}/review`, { method: 'POST', body: { status, reviewer_note: note } }); flash?.(`Appeal ${status}.`); load(); }
     catch (error) { showError?.(error.message); }
   }
-  return <div className="community-safety"><div className="command-heading"><div><span className="command-eyebrow"><i /> SUPER ADMIN MODERATION</span><h1>Community safety</h1><p>Review user reports, record warnings, suspend or close accounts, and decide appeals.</p></div><button className="secondary" onClick={load}>Refresh queue</button></div><section className="panel social-moderation-guide"><ShieldAlert size={18} /><p>Moderation decisions and reasons are saved to the audit log. Warnings keep accounts active. Timed suspensions block posting until they expire. Closed users can still appeal.</p></section><section className="panel"><h2>Open content reports</h2><label className="field">Moderation reason used for an action<input value={reason} onChange={(event) => setReason(event.target.value)} maxLength="1000" placeholder="Describe the guideline and evidence reviewed…" /></label>{reports.length ? reports.map((row) => <article className="social-report-row" key={row.id}><div className="social-report-head"><span className={`state-tag ${row.status}`}>{row.status}</span><b>{row.reason.replaceAll('_', ' ')}</b><small>{new Date(row.created_at).toLocaleString()}</small></div><p>Reported by @{row.reporter?.username || 'unknown'} · Account: @{row.reported_user?.username || 'unknown'}</p>{row.details && <p>{row.details}</p>}{row.post && <div className="social-reported-post"><b>Post #{row.post.id}</b><p>{row.post.caption || '(no caption)'}</p><small>{row.post.is_hidden ? 'Currently hidden' : 'Currently public'}</small></div>}<div className="social-moderation-actions"><button onClick={() => reviewReport(row, 'dismissed')}>Dismiss report</button><button onClick={() => reviewReport(row, 'reviewed')}>Mark reviewed</button>{row.post && <button onClick={() => hidePost(row, !row.post.is_hidden)}>{row.post.is_hidden ? 'Restore post' : 'Hide post'}</button>}{row.reported_user && <><button onClick={() => action(row, 'warn')}>Issue warning</button><button disabled={busy} onClick={() => action(row, 'suspend')}>Suspend 24 hours</button><button className="danger-button" disabled={busy} onClick={() => action(row, 'close')}>Close account</button></>}</div></article>) : <p className="social-subtle">No reports have been submitted.</p>}</section><section className="panel"><h2>Appeals</h2>{appeals.length ? appeals.map((row) => <article className="social-report-row" key={row.id}><div className="social-report-head"><span className={`state-tag ${row.status}`}>{row.status}</span><b>@{row.user?.username}</b><small>{new Date(row.created_at).toLocaleString()}</small></div><p>{row.message}</p>{row.status === 'pending' && <div className="social-moderation-actions"><button onClick={() => reviewAppeal(row, 'accepted')}>Accept and restore</button><button className="danger-button" onClick={() => reviewAppeal(row, 'rejected')}>Reject appeal</button></div>}</article>) : <p className="social-subtle">No appeals have been submitted.</p>}</section></div>;
+  return <div className="community-safety"><div className="command-heading"><div><span className="command-eyebrow"><i /> SUPER ADMIN MODERATION</span><h1>Community safety</h1><p>Review user reports, record warnings, suspend or close accounts, and decide appeals.</p></div><button className="secondary" onClick={load}>Refresh queue</button></div><section className="panel social-moderation-guide"><ShieldAlert size={18} /><p>Moderation decisions and reasons are saved to the audit log. Warnings keep accounts active. Timed suspensions block posting until they expire. Closed users can still appeal.</p></section><SocialAdminControls api={api} admin={user} flash={flash} showError={showError} /><section className="panel"><h2>Open content reports</h2><label className="field">Moderation reason used for an action<input value={reason} onChange={(event) => setReason(event.target.value)} maxLength="1000" placeholder="Describe the guideline and evidence reviewed…" /></label>{reports.length ? reports.map((row) => <article className="social-report-row" key={row.id}><div className="social-report-head"><span className={`state-tag ${row.status}`}>{row.status}</span><b>{row.reason.replaceAll('_', ' ')}</b><small>{new Date(row.created_at).toLocaleString()}</small></div><p>Reported by <VerifiedLabel author={row.reporter}>@{row.reporter?.username || 'unknown'}</VerifiedLabel> · Account: <VerifiedLabel author={row.reported_user}>@{row.reported_user?.username || 'unknown'}</VerifiedLabel></p>{row.details && <p>{row.details}</p>}{row.post && <div className="social-reported-post"><b>Post #{row.post.id}</b><p>{row.post.caption || '(no caption)'}</p><small>{row.post.is_hidden ? 'Currently hidden' : 'Currently public'}</small></div>}<div className="social-moderation-actions"><button onClick={() => reviewReport(row, 'dismissed')}>Dismiss report</button><button onClick={() => reviewReport(row, 'reviewed')}>Mark reviewed</button>{row.post && <button onClick={() => hidePost(row, !row.post.is_hidden)}>{row.post.is_hidden ? 'Restore post' : 'Hide post'}</button>}{row.reported_user && <><button onClick={() => action(row, 'warn')}>Issue warning</button><button disabled={busy} onClick={() => action(row, 'suspend')}>Suspend 24 hours</button><button className="danger-button" disabled={busy} onClick={() => action(row, 'close')}>Close account</button></>}</div></article>) : <p className="social-subtle">No reports have been submitted.</p>}</section><section className="panel"><h2>Appeals</h2>{appeals.length ? appeals.map((row) => <article className="social-report-row" key={row.id}><div className="social-report-head"><span className={`state-tag ${row.status}`}>{row.status}</span><b><VerifiedLabel author={row.user}>@{row.user?.username}</VerifiedLabel></b><small>{new Date(row.created_at).toLocaleString()}</small></div><p>{row.message}</p>{row.status === 'pending' && <div className="social-moderation-actions"><button onClick={() => reviewAppeal(row, 'accepted')}>Accept and restore</button><button className="danger-button" onClick={() => reviewAppeal(row, 'rejected')}>Reject appeal</button></div>}</article>) : <p className="social-subtle">No appeals have been submitted.</p>}</section></div>;
 }

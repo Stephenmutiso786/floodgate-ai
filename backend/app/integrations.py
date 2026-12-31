@@ -70,6 +70,14 @@ CATALOG: tuple[dict[str, Any], ...] = (
      "docs_url": "https://resend.com/docs/api-reference", "endpoint_url": "https://api.resend.com/domains",
      "test_url": "https://api.resend.com/domains", "auth_type": "bearer", "secret_label": "API key", "default_enabled": False,
      "modules": ["Flood alerts", "Farmer alerts"], "integration_kind": "api"},
+    {"key": "youtube_data_api", "name": "YouTube Data API v3", "category": "Video & community content",
+     "description": "Fetches YouTube's region-specific most-popular chart and cached keyword searches. FLOOD GATE embeds the YouTube player; videos are not copied or re-hosted.",
+     "docs_url": "https://developers.google.com/youtube/v3/docs/videos/list",
+     "endpoint_url": "https://www.googleapis.com/youtube/v3/videos",
+     "test_url": "https://www.googleapis.com/youtube/v3/videos?part=id&chart=mostPopular&regionCode=KE&maxResults=1",
+     "auth_type": "api_key_header", "auth_field": "x-goog-api-key", "secret_label": "YouTube API key",
+     "default_enabled": False, "modules": ["Community Discover", "Video feed"],
+     "integration_kind": "youtube_data_api"},
     {"key": "maptiler", "name": "MapTiler", "category": "Maps & geocoding",
      "description": "Maps and location API catalogue entry. Current map tiles continue to use OpenStreetMap.",
      "docs_url": "https://docs.maptiler.com/cloud/api/", "endpoint_url": "https://api.maptiler.com/geocoding/Nairobi.json",
@@ -121,7 +129,7 @@ AI_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
 
 SUPPORTED_ADAPTERS = {"open_meteo", "open_meteo_flood",
                       "nasa_earthdata", "whatsapp_cloud", "mobilesasa_sms", "crop_disease_ai", "livestock_triage_ai",
-                      "farm_prediction_ai"}
+                      "farm_prediction_ai", "youtube_data_api"}
 
 
 def _cipher() -> Fernet:
@@ -150,13 +158,43 @@ def ensure_catalog(db: Session) -> None:
     for item in CATALOG:
         record = db.get(ApiIntegration, item["key"])
         if not record:
+            default_enabled = item["default_enabled"]
+            extra_config = {}
+            secret_ciphertext = None
+            if item["key"] == "youtube_data_api":
+                default_enabled = bool(settings.youtube_api_key)
+                extra_config = {"region_code": settings.youtube_region_code.upper() or "KE"}
+                if settings.youtube_api_key:
+                    secret_ciphertext = encrypt_secret(settings.youtube_api_key.get_secret_value())
             db.add(ApiIntegration(
                 key=item["key"], display_name=item["name"], category=item["category"],
                 endpoint_url=item["endpoint_url"], auth_type=item["auth_type"],
-                auth_field=item.get("auth_field"), enabled=item["default_enabled"],
-                health_status="available" if item["default_enabled"] else "not_configured",
+                auth_field=item.get("auth_field"), enabled=default_enabled,
+                secret_ciphertext=secret_ciphertext, extra_config=extra_config,
+                health_status="available" if default_enabled else "not_configured",
             ))
             changed = True
+        elif item["key"] == "youtube_data_api":
+            youtube_changed = False
+            if record.endpoint_url in {
+                "https://www.googleapis.com/youtube/v3/playlistItems",
+                "https://youtube.googleapis.com/youtube/v3/playlistItems",
+            }:
+                record.endpoint_url = item["endpoint_url"]
+                youtube_changed = True
+            if "playlist_id" in record.extra_config:
+                record.extra_config = {key: value for key, value in record.extra_config.items() if key != "playlist_id"}
+                youtube_changed = True
+            if not record.extra_config.get("region_code"):
+                record.extra_config = {**record.extra_config, "region_code": settings.youtube_region_code.upper() or "KE"}
+                youtube_changed = True
+            if not record.secret_ciphertext and settings.youtube_api_key:
+                record.secret_ciphertext = encrypt_secret(settings.youtube_api_key.get_secret_value())
+                record.enabled = True
+                youtube_changed = True
+            if youtube_changed:
+                record.updated_at = utcnow()
+                changed = True
         elif (item["key"] == "nasa_earthdata" and
               record.endpoint_url == "https://cmr.earthdata.nasa.gov/search/collections.json?page_size=1"):
             # The old catalogue endpoint was only a metadata probe; farm snapshots use Worldview.
@@ -331,6 +369,29 @@ def request_auth(record: ApiIntegration, secret: str | None, url: str) -> tuple[
 
 
 async def test_connection(record: ApiIntegration, catalog_item: dict[str, Any]) -> tuple[int, int]:
+    if catalog_item.get("integration_kind") == "youtube_data_api":
+        if record.auth_type != "api_key_header" or not record.secret_ciphertext:
+            raise HTTPException(status_code=409, detail="Save the YouTube API key before testing the feed.")
+        region_code = str(record.extra_config.get("region_code") or settings.youtube_region_code or "KE").strip().upper()
+        secret = decrypt_secret(record.secret_ciphertext)
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=False) as client:
+                response = await client.get(
+                    "https://www.googleapis.com/youtube/v3/videos",
+                    params={"part": "id", "chart": "mostPopular", "regionCode": region_code, "maxResults": 1},
+                    headers={"x-goog-api-key": secret or "", "Accept": "application/json"},
+                )
+        except httpx.HTTPError as error:
+            raise HTTPException(status_code=502, detail="Could not reach the YouTube Data API. Check server network access and try again.") from error
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        if response.status_code in {401, 403}:
+            raise HTTPException(status_code=422, detail="YouTube rejected this key. Check that YouTube Data API v3 is enabled and the key restrictions allow this server.")
+        if response.status_code == 404:
+            raise HTTPException(status_code=422, detail="YouTube Data API v3 could not find the videos endpoint.")
+        if not response.is_success:
+            raise HTTPException(status_code=502, detail=f"YouTube Data API returned HTTP {response.status_code}.")
+        return response.status_code, duration_ms
     if catalog_item.get("integration_kind") == "mobilesasa_sms":
         if record.auth_type != "bearer" or not record.secret_ciphertext:
             raise HTTPException(status_code=409, detail="Save the Mobile Sasa bearer token before testing SMS access.")

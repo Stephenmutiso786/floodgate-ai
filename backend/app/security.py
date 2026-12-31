@@ -112,6 +112,8 @@ async def get_authenticated_user(
         claims = jwt.decode(credentials.credentials, settings.jwt_secret.get_secret_value(), algorithms=["HS256"])
         if claims.get("type") != "access":
             raise jwt.InvalidTokenError("wrong token type")
+        if claims.get("scope"):
+            raise jwt.InvalidTokenError("scoped token cannot be used outside its feature")
         user_id = int(claims["sub"])
     except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token.", headers={"WWW-Authenticate": "Bearer"})
