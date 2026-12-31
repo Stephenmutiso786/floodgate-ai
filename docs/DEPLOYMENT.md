@@ -16,14 +16,14 @@ Create these services in one Railway project/environment:
 
 | Service | Source root | Build | Start |
 | --- | --- | --- | --- |
-| `flood-gate-api` | `/backend` | Dockerfile | The image runs `alembic upgrade head` and then Uvicorn. Set `PORT=8000` so the web proxy can reach its private port; if enabling an API public domain, target port `8000`. |
+| `flood-gate-api` | `/backend` | Dockerfile | The image runs `alembic upgrade head` and then Uvicorn. It defaults to `PORT=8080`; if enabling an API public domain, target port `8080`. |
 | `flood-gate-worker` | `/backend` | Same backend Dockerfile | `celery -A app.celery_app:celery_app worker --loglevel=INFO --concurrency=2` |
 | `flood-gate-scheduler` | `/backend` | Same backend Dockerfile | `celery -A app.celery_app:celery_app beat --loglevel=INFO` |
 | `flood-gate-web` | `/frontend` | `frontend/Dockerfile` | Nginx serves the built SPA on port `8080`; set `PORT=8080`. |
 | PostgreSQL | Railway database service | Managed database | Must allow the `postgis` extension used by the initial migration. Verify extension support before the first API deploy. |
 | Redis | Railway Redis-compatible service | Managed or approved service | Provide its private connection URL to the API, worker and scheduler. |
 
-The web image proxies same-origin `/api/` requests to the API service. Keep both services in the same Railway project and environment. The Nginx template uses the DNS resolver supplied in the container's `/etc/resolv.conf` and the default private target `flood-gate-api.railway.internal:8000`. If the API service has a different name or port, set the web service's runtime variable `API_PROXY_UPSTREAM` to `${{flood-gate-api.RAILWAY_PRIVATE_DOMAIN}}:8000`, adjusted to the actual service reference and listening port. The frontend can alternatively call a public API origin by setting `VITE_API_BASE_URL` at build time; a runtime-only value does not change the built JavaScript bundle. Set `CORS_ORIGINS` to the exact HTTPS web origin and `FRONTEND_BASE_URL` to that same public URL. Do not use a wildcard for credentialed browser requests.
+The web image proxies same-origin `/api/` requests to the API service. Keep both services in the same Railway project and environment. The Nginx template uses the DNS resolver supplied in the container's `/etc/resolv.conf` and defaults to `flood-gate-api.railway.internal:8080`. If the API service has a different private domain or listening port, set the web service's runtime variable `API_PROXY_UPSTREAM` to `${{flood-gate-api.RAILWAY_PRIVATE_DOMAIN}}:8080`, adjusted to the actual service reference and listening port. An empty or hostless `API_PROXY_UPSTREAM` falls back to the default target rather than producing an invalid upstream. The frontend can alternatively call a public API origin by setting `VITE_API_BASE_URL` at build time; a runtime-only value does not change the built JavaScript bundle. Set `CORS_ORIGINS` to the exact HTTPS web origin and `FRONTEND_BASE_URL` to that same public URL. Do not use a wildcard for credentialed browser requests.
 
 ### Keep saved API keys across deployments
 

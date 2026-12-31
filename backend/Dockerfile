@@ -20,5 +20,5 @@ COPY --chown=floodgate:floodgate alembic ./alembic
 COPY --chown=floodgate:floodgate alembic.ini ./alembic.ini
 USER floodgate
 
-EXPOSE 8000
-CMD ["sh", "-c", "python -c 'from app.core import settings; settings.validate_runtime()' && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+EXPOSE 8080
+CMD ["sh", "-c", "python -c 'from app.core import settings; settings.validate_runtime()' && alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]

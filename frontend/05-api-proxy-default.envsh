@@ -1,0 +1,10 @@
+#!/bin/sh
+
+# A missing Railway service reference can become either an empty value or a
+# hostless value such as ":8000". Never render those as an Nginx upstream.
+case "${API_PROXY_UPSTREAM:-}" in
+    ""|:*)
+        API_PROXY_UPSTREAM="flood-gate-api.railway.internal:8080"
+        export API_PROXY_UPSTREAM
+        ;;
+esac
