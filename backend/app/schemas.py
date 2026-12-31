@@ -1,5 +1,5 @@
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
@@ -7,7 +7,13 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, mo
 class UserCreate(BaseModel):
     email: EmailStr
     full_name: str = Field(min_length=2, max_length=160)
+    username: str = Field(min_length=3, max_length=24, pattern=r"^[A-Za-z0-9_]+$")
     password: str = Field(min_length=12, max_length=128)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def normalize_username(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class UserPublic(BaseModel):
@@ -15,6 +21,11 @@ class UserPublic(BaseModel):
     id: int
     email: EmailStr
     full_name: str
+    username: str | None = None
+    bio: str | None = None
+    account_status: str = "active"
+    suspended_until: datetime | None = None
+    is_private: bool = False
     role: str
     is_active: bool
     is_verified: bool
@@ -42,6 +53,91 @@ class ProfileUpdate(BaseModel):
             value = value.strip()
             return value or None
         return value
+
+
+class UsernameUpdate(BaseModel):
+    username: str = Field(min_length=3, max_length=24, pattern=r"^[A-Za-z0-9_]+$")
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def normalize_username(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class UserBioUpdate(BaseModel):
+    bio: str = Field(default="", max_length=240)
+
+    @field_validator("bio", mode="before")
+    @classmethod
+    def trim_bio(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class PrivacyUpdate(BaseModel):
+    is_private: bool
+
+
+class SocialCommentCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=1200)
+    parent_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def clean_body(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class SocialReportCreate(BaseModel):
+    post_id: int | None = Field(default=None, gt=0)
+    reported_username: str | None = Field(default=None, min_length=3, max_length=24)
+    reason: str = Field(pattern=r"^(harassment|hate|nudity|spam|copyright|privacy|other)$")
+    details: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("reported_username", mode="before")
+    @classmethod
+    def normalize_report_username(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class SocialMessageCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def clean_message(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class SocialModerationActionCreate(BaseModel):
+    user_id: int = Field(gt=0)
+    report_id: int | None = Field(default=None, gt=0)
+    action: str = Field(pattern=r"^(warn|suspend|close|restore)$")
+    reason: str = Field(min_length=10, max_length=1000)
+    suspension_hours: int | None = Field(default=None, ge=1, le=24 * 90)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def clean_reason(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class SocialModerationAppealCreate(BaseModel):
+    message: str = Field(min_length=20, max_length=2000)
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def clean_appeal(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class SocialAppealReview(BaseModel):
+    status: str = Field(pattern=r"^(accepted|rejected)$")
+    reviewer_note: str = Field(min_length=10, max_length=1000)
+
+    @field_validator("reviewer_note", mode="before")
+    @classmethod
+    def clean_reviewer_note(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
 
 
 class LoginRequest(BaseModel):
@@ -441,6 +537,32 @@ class IdentityReviewUpdate(BaseModel):
     def rejection_requires_reason(self):
         if self.status == "rejected" and not (self.reviewer_notes or "").strip():
             raise ValueError("Add a short review note when rejecting an identity submission.")
+        return self
+
+
+class AdminSmsSend(BaseModel):
+    recipient_user_ids: list[int] = Field(min_length=1, max_length=50)
+    message_type: Literal["platform_update", "flood_safety", "custom"]
+    message: str | None = Field(default=None, max_length=1500)
+
+    @field_validator("recipient_user_ids")
+    @classmethod
+    def unique_recipients(cls, value: list[int]) -> list[int]:
+        if any(user_id < 1 for user_id in value) or len(set(value)) != len(value):
+            raise ValueError("Choose each recipient once.")
+        return value
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def trim_message(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_message_choice(self):
+        if self.message_type == "custom" and not self.message:
+            raise ValueError("Enter a custom SMS message.")
+        if self.message_type != "custom" and self.message:
+            raise ValueError("Fixed message templates do not accept a custom message body.")
         return self
 
 

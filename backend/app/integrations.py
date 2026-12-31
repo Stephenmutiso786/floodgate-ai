@@ -50,11 +50,16 @@ CATALOG: tuple[dict[str, Any], ...] = (
      "docs_url": "https://documentation.dataspace.copernicus.eu/APIs.html", "endpoint_url": None,
      "test_url": None, "auth_type": "bearer", "secret_label": "OAuth access token", "default_enabled": False,
      "modules": ["Flood mapping", "Agriculture intelligence"], "integration_kind": "api"},
-    {"key": "olympus_sms", "name": "Olympus SMS", "category": "SMS notifications",
-     "description": "Olympus OTS v3 contacts and outbound SMS. Configure the group UID and sender ID; live alerts are sent only to opted-in, verified recipients.",
+    {"key": "mobilesasa_sms", "name": "Mobile Sasa SMS", "category": "SMS notifications",
+     "description": "Mobile Sasa single-message API for phone verification, opted-in flood alerts and administrator messages. The connection check reads the SMS balance without sending a text.",
+     "docs_url": "https://docs.mobilesasa.com/sms/send", "endpoint_url": "https://api.mobilesasa.com/v1/send/message",
+     "test_url": None, "auth_type": "bearer", "secret_label": "Mobile Sasa API token", "default_enabled": False,
+     "modules": ["Phone verification", "SMS alerts", "Admin messages"], "integration_kind": "mobilesasa_sms"},
+    {"key": "olympus_sms", "name": "Olympus SMS (retired)", "category": "SMS notifications",
+     "description": "Retired legacy SMS provider. FLOOD GATE now uses Mobile Sasa for SMS delivery.",
      "docs_url": "https://sms.ots.co.ke/api/v3/contacts", "endpoint_url": "https://sms.ots.co.ke/api/v3/contacts",
-     "test_url": None, "auth_type": "bearer", "secret_label": "Olympus API token", "default_enabled": False,
-     "modules": ["SMS alerts", "Read-only Contacts API check"], "integration_kind": "olympus_contacts"},
+     "test_url": None, "auth_type": "bearer", "secret_label": "Legacy Olympus API token", "default_enabled": False,
+     "modules": ["Retired"], "integration_kind": "legacy"},
     {"key": "whatsapp_cloud", "name": "WhatsApp Cloud API", "category": "WhatsApp notifications",
      "description": "Meta WhatsApp Business Cloud API. Requires business approval and approved templates for production messaging.",
      "docs_url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/overview", "endpoint_url": "https://graph.facebook.com/v27.0/",
@@ -115,7 +120,7 @@ AI_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
 }
 
 SUPPORTED_ADAPTERS = {"open_meteo", "open_meteo_flood",
-                      "nasa_earthdata", "whatsapp_cloud", "olympus_sms", "crop_disease_ai", "livestock_triage_ai",
+                      "nasa_earthdata", "whatsapp_cloud", "mobilesasa_sms", "crop_disease_ai", "livestock_triage_ai",
                       "farm_prediction_ai"}
 
 
@@ -152,14 +157,6 @@ def ensure_catalog(db: Session) -> None:
                 health_status="available" if item["default_enabled"] else "not_configured",
             ))
             changed = True
-        elif (item["key"] == "olympus_sms" and not record.enabled and not record.secret_ciphertext):
-            # Migrate the former placeholder into the documented read-only Contacts API setup.
-            if record.endpoint_url != item["endpoint_url"] or record.auth_type != "bearer":
-                record.endpoint_url = item["endpoint_url"]
-                record.auth_type = "bearer"
-                record.auth_field = None
-                record.updated_at = utcnow()
-                changed = True
         elif (item["key"] == "nasa_earthdata" and
               record.endpoint_url == "https://cmr.earthdata.nasa.gov/search/collections.json?page_size=1"):
             # The old catalogue endpoint was only a metadata probe; farm snapshots use Worldview.
@@ -170,13 +167,13 @@ def ensure_catalog(db: Session) -> None:
                 record.health_status = "available"
             record.updated_at = utcnow()
             changed = True
-    # Retire the old catalogue integration without deleting its encrypted history.
-    legacy_sms = db.get(ApiIntegration, "africas_talking")
-    if legacy_sms:
-        if legacy_sms.enabled or legacy_sms.health_status != "retired":
+    # Retire old SMS providers without deleting their encrypted history.
+    for legacy_key in ("africas_talking", "olympus_sms"):
+        legacy_sms = db.get(ApiIntegration, legacy_key)
+        if legacy_sms and (legacy_sms.enabled or legacy_sms.health_status != "retired"):
             legacy_sms.enabled = False
             legacy_sms.health_status = "retired"
-            legacy_sms.last_error = "Retired. FLOOD GATE uses Olympus SMS after its provider adapter is configured."
+            legacy_sms.last_error = "Retired. FLOOD GATE uses Mobile Sasa for SMS delivery."
             legacy_sms.updated_at = utcnow()
             changed = True
     if changed:
@@ -216,6 +213,7 @@ def integration_public(record: ApiIntegration) -> dict[str, Any]:
         "updated_at": record.updated_at,
         "secret_label": item.get("secret_label", "API secret"),
         "test_supported": bool(item.get("test_url") or
+                               item.get("integration_kind") == "mobilesasa_sms" or
                                (item.get("integration_kind") == "olympus_contacts" and
                                 str(record.extra_config.get("group_id", "")).strip()) or
                                (item.get("integration_kind") == "model" and
@@ -333,6 +331,31 @@ def request_auth(record: ApiIntegration, secret: str | None, url: str) -> tuple[
 
 
 async def test_connection(record: ApiIntegration, catalog_item: dict[str, Any]) -> tuple[int, int]:
+    if catalog_item.get("integration_kind") == "mobilesasa_sms":
+        if record.auth_type != "bearer" or not record.secret_ciphertext:
+            raise HTTPException(status_code=409, detail="Save the Mobile Sasa bearer token before testing SMS access.")
+        if record.endpoint_url != "https://api.mobilesasa.com/v1/send/message":
+            raise HTTPException(status_code=422, detail="Mobile Sasa send endpoint must be https://api.mobilesasa.com/v1/send/message.")
+        secret = decrypt_secret(record.secret_ciphertext)
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=False) as client:
+                response = await client.get(
+                    "https://api.mobilesasa.com/v1/get-balance/",
+                    headers={"Authorization": f"Bearer {secret}", "Accept": "application/json"},
+                )
+        except httpx.HTTPError as error:
+            raise HTTPException(status_code=502, detail="Mobile Sasa balance check did not return a response.") from error
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        if not response.is_success:
+            raise HTTPException(status_code=502, detail=f"Mobile Sasa balance check returned HTTP {response.status_code}.")
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise HTTPException(status_code=502, detail="Mobile Sasa returned an invalid balance response.") from error
+        if not isinstance(payload, dict) or payload.get("status") is not True or str(payload.get("responseCode")) != "0200":
+            raise HTTPException(status_code=502, detail="Mobile Sasa did not confirm API access. Check the saved token and SMS account.")
+        return response.status_code, duration_ms
     if catalog_item.get("integration_kind") == "olympus_contacts":
         group_id = str(record.extra_config.get("group_id", "")).strip()
         if not group_id:

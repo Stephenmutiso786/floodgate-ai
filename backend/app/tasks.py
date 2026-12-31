@@ -313,7 +313,7 @@ def _send_phone_alert(self, alert_id: int, user_id: int, channel: str) -> dict[s
         delivery.status = "sending"
         delivery.attempts += 1
         db.commit()
-        integration_key = "olympus_sms" if channel == "sms" else "whatsapp_cloud"
+        integration_key = "mobilesasa_sms" if channel == "sms" else "whatsapp_cloud"
         ensure_catalog(db)
         integration = db.get(ApiIntegration, integration_key)
         try:

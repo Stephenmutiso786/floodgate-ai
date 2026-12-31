@@ -14,16 +14,17 @@ class FakeResponse:
     def __init__(self, payload, status_code=201):
         self.payload = payload
         self.status_code = status_code
+        self.is_success = 200 <= status_code < 400
 
     def json(self):
         return self.payload
 
 
-def test_olympus_sms_uses_ots_v3_contract(monkeypatch):
+def test_mobilesasa_sms_uses_single_message_api_contract(monkeypatch):
     monkeypatch.setattr(settings, "integration_encryption_key", SecretStr("test-integration-encryption-key-0123456789"))
     integration = ApiIntegration(
-        key="olympus_sms", display_name="Olympus SMS", category="SMS notifications",
-        enabled=True, auth_type="bearer", endpoint_url="https://sms.ots.co.ke/api/v3/contacts",
+        key="mobilesasa_sms", display_name="Mobile Sasa SMS", category="SMS notifications",
+        enabled=True, auth_type="bearer", endpoint_url="https://api.mobilesasa.com/v1/send/message",
         secret_ciphertext=encrypt_secret("test-only-token"),
         extra_config={"sender_id": "FLOODGATE"},
     )
@@ -31,18 +32,17 @@ def test_olympus_sms_uses_ots_v3_contract(monkeypatch):
 
     async def fake_post(self, url, *, headers, data=None, json=None):
         captured.update(url=url, headers=headers, data=data, json=json)
-        return FakeResponse({"status": "success", "data": {"uid": "sms-test-1"}})
+        return FakeResponse({"status": True, "responseCode": "0200", "messageId": "sms-test-1"})
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     monkeypatch.setattr("app.providers.notifications.validate_endpoint_url", lambda value: value)
     assert sms_configured(integration) is True
     reference = asyncio.run(send_sms("+254712345678", "Test warning", integration))
     assert reference == "sms-test-1"
-    assert captured["url"] == "https://sms.ots.co.ke/api/v3/sms/send"
+    assert captured["url"] == "https://api.mobilesasa.com/v1/send/message"
     assert captured["headers"]["Authorization"] == "Bearer test-only-token"
     assert captured["json"] == {
-        "recipient": "254712345678", "sender_id": "FLOODGATE",
-        "type": "plain", "message": "Test warning",
+        "senderID": "FLOODGATE", "phone": "+254712345678", "message": "Test warning",
     }
 
 

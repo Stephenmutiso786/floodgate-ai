@@ -18,9 +18,18 @@ class NotificationProviderError(RuntimeError):
 
 
 def sms_configured(integration: ApiIntegration | None = None) -> bool:
-    return bool(integration and integration.enabled and integration.auth_type == "bearer"
-                and integration.secret_ciphertext and integration.endpoint_url
-                and str(integration.extra_config.get("sender_id", "")).strip())
+    if not integration or not integration.enabled or integration.auth_type != "bearer" or not integration.secret_ciphertext:
+        return False
+    if integration.key == "mobilesasa_sms":
+        sender_id = str(integration.extra_config.get("sender_id", "")).strip()
+        return integration.endpoint_url == "https://api.mobilesasa.com/v1/send/message" and bool(
+            sender_id and (len(sender_id) <= 11 and sender_id.isalnum() or
+                           sender_id.isdigit() and 8 <= len(sender_id) <= 15)
+        )
+    if integration.key == "olympus_sms":
+        return bool(integration.endpoint_url and
+                    str(integration.extra_config.get("sender_id", "")).strip())
+    return False
 
 
 def whatsapp_configured(integration: ApiIntegration | None = None) -> bool:
@@ -61,6 +70,70 @@ async def _post_with_retry(url: str, *, headers: dict[str, str], data: dict[str,
 
 async def send_sms(phone_number: str, message: str,
                    integration: ApiIntegration | None = None) -> str:
+    if integration is not None and integration.key == "mobilesasa_sms":
+        return await _send_mobilesasa_sms(phone_number, message, integration)
+    return await _send_olympus_sms(phone_number, message, integration)
+
+
+async def _send_mobilesasa_sms(phone_number: str, message: str,
+                               integration: ApiIntegration | None) -> str:
+    if not sms_configured(integration):
+        raise NotificationProviderError("Mobile Sasa SMS is not configured with a saved bearer token and sender ID.")
+    if integration.endpoint_url != "https://api.mobilesasa.com/v1/send/message":
+        raise NotificationProviderError("Mobile Sasa endpoint must use the official single-message API URL.")
+    recipient = phone_number.strip().replace(" ", "").replace("-", "")
+    if not recipient.startswith("+"):
+        recipient = f"+{recipient}"
+    if not recipient[1:].isdigit() or not 8 <= len(recipient[1:]) <= 15:
+        raise NotificationProviderError("Enter a valid phone number with its country code.")
+    message = message.strip()
+    if not message:
+        raise NotificationProviderError("SMS message cannot be empty.")
+    sender_id = str(integration.extra_config.get("sender_id", "")).strip()
+    secret = decrypt_secret(integration.secret_ciphertext)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=False) as client:
+            response = await client.post(
+                integration.endpoint_url,
+                headers={"Authorization": f"Bearer {secret}",
+                         "Content-Type": "application/json", "Accept": "application/json"},
+                json={"senderID": sender_id, "phone": recipient, "message": message[:1500]},
+            )
+    except httpx.HTTPError as error:
+        # The provider may have queued the SMS before the connection failed; never auto-retry a send.
+        raise NotificationProviderError(
+            "Mobile Sasa did not return a send confirmation. Check provider message history before retrying."
+        ) from error
+    if not response.is_success:
+        raise NotificationProviderError(
+            f"Mobile Sasa returned HTTP {response.status_code}; check provider message history before retrying."
+        )
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise NotificationProviderError("Mobile Sasa returned an invalid SMS response.") from error
+    if not isinstance(payload, dict) or payload.get("status") is not True or str(payload.get("responseCode")) != "0200":
+        provider_message = str(payload.get("message", ""))[:220] if isinstance(payload, dict) else ""
+        response_code = str(payload.get("responseCode", "")) if isinstance(payload, dict) else ""
+        if response_code == "0402":
+            detail = "Mobile Sasa has insufficient SMS balance. Top up the account before sending."
+        elif response_code == "0401":
+            detail = "Mobile Sasa rejected the saved API token. Check the token in API Management."
+        elif response_code == "0403":
+            detail = "The Mobile Sasa token does not have permission to send SMS."
+        elif response_code == "0409":
+            detail = "Mobile Sasa blocked this duplicate message. An OTP sender must allow duplicate sends for repeat codes."
+        else:
+            detail = f"Mobile Sasa did not accept the SMS request: {provider_message or 'invalid provider response'}"
+        raise NotificationProviderError(detail)
+    reference = payload.get("messageId")
+    if not reference:
+        raise NotificationProviderError("Mobile Sasa accepted the request without returning a message ID.")
+    return str(reference)
+
+
+async def _send_olympus_sms(phone_number: str, message: str,
+                            integration: ApiIntegration | None = None) -> str:
     if not sms_configured(integration):
         raise NotificationProviderError("Olympus SMS is not configured with a saved token and sender ID.")
     parts = urlsplit(validate_endpoint_url(integration.endpoint_url))

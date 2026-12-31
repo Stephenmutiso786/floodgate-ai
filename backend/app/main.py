@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
 import csv
 import base64
 from datetime import date, datetime, timedelta, timezone
@@ -32,6 +33,7 @@ from app.county_points import KENYA_COUNTY_POINTS
 from app.county_weather import county_snapshot_is_fresh, county_weather_response, store_county_weather
 from app.email_service import send_account_link, smtp_configured
 from app.limiter import enforce_rate_limit
+from app.pdf_reports import render_text_pdf
 from app.integrations import (AI_PROVIDER_PRESETS, AUTH_TYPES, CATALOG, CATALOG_BY_KEY, SUPPORTED_ADAPTERS, append_log,
                               decrypt_secret, encrypt_secret, ensure_catalog,
                               integration_public, run_model, test_connection,
@@ -57,7 +59,7 @@ from app.providers.glofas import (ATTRIBUTION as RIVER_ATTRIBUTION,
                                   RiverProviderUnavailable, fetch_river_discharge)
 from app.providers.notifications import (NotificationProviderError, send_sms,
                                          sms_configured, whatsapp_configured)
-from app.schemas import (AgricultureKnowledgeSourceCreate, AgricultureKnowledgeSourceUpdate,
+from app.schemas import (AdminSmsSend, AgricultureKnowledgeSourceCreate, AgricultureKnowledgeSourceUpdate,
                          AgricultureLearningFeedback, AgricultureLearningReview,
                          AgriculturePredictionCreate, AgriculturePredictionPublic,
                          AlertCreate, AiProviderConnectionRequest, ApiIntegrationUpdate, ApiMessage, AuthResponse,
@@ -71,12 +73,14 @@ from app.schemas import (AgricultureKnowledgeSourceCreate, AgricultureKnowledgeS
                          NotificationPreferencesUpdate, ObservationCreate, PasswordResetComplete,
                          PhoneVerificationConfirm, PhoneVerificationRequest,
                          PasswordResetRequest, RefreshResponse, RoleUpdate, IdentityReviewUpdate, GuestAccessSettingsUpdate,
-                         ResearchDatasetPublic, TrainingJobCreate, UserCreate, UserPublic, WeatherBundle)
+                         ResearchDatasetPublic, TrainingJobCreate, UserCreate, UserPublic, UsernameUpdate,
+                         UserBioUpdate, WeatherBundle)
 from app.security import (create_access_token, create_refresh_session,
                           bearer, get_current_user, hash_password, opaque_hash,
                           require_roles, revoke_refresh_session,
                           rotate_refresh_session, verify_password,
                           DUMMY_PASSWORD_HASH, get_authenticated_user)
+from app.social import router as social_router
 
 ADMIN_ROLES = ("SUPER_ADMIN", "ADMIN")
 ALERT_AUTHOR_ROLES = ("SUPER_ADMIN", "ADMIN", "MONITORING_OFFICER")
@@ -146,7 +150,7 @@ class SecurityHeadersMiddleware:
                     (b"x-content-type-options", b"nosniff"),
                     (b"x-frame-options", b"DENY"),
                     (b"referrer-policy", b"strict-origin-when-cross-origin"),
-                    (b"permissions-policy", b"geolocation=(self), camera=(), microphone=()"),
+                    (b"permissions-policy", b"geolocation=(self), camera=(self), microphone=()"),
                 ])
                 if settings.app_env.lower() == "production":
                     headers.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
@@ -226,6 +230,19 @@ def _active_action_token(db: Session, raw: str, purpose: str) -> EmailActionToke
     return record if expiry > utcnow() else None
 
 
+def _username_suggestions(db: Session, requested: str, limit: int = 5) -> list[str]:
+    base = re.sub(r"[^a-z0-9_]", "", requested.lower()).strip("_") or "floodgate_user"
+    base = base[:18]
+    candidates: list[str] = []
+    for suffix in range(2, 100):
+        candidate = f"{base}_{suffix}"
+        if not db.scalar(select(User.id).where(User.username == candidate)):
+            candidates.append(candidate)
+        if len(candidates) >= limit:
+            break
+    return candidates
+
+
 @app.get("/api/v1/health/live")
 async def liveness():
     return {"status": "alive", "service": "FLOOD GATE API", "version": app.version}
@@ -247,13 +264,31 @@ async def readiness(db: Session = Depends(get_db)):
     }
 
 
+@app.get("/api/v1/auth/usernames/suggestions")
+async def suggest_usernames(request: Request, username: str = Query(min_length=3, max_length=24),
+                            db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, "username-suggestions", limit=30)
+    normalized = re.sub(r"[^a-z0-9_]", "", username.lower()).strip("_")
+    if len(normalized) < 3:
+        raise HTTPException(status_code=422, detail="Use at least three letters or numbers for a username.")
+    available = not bool(db.scalar(select(User.id).where(User.username == normalized)))
+    return {"available": available, "username": normalized,
+            "suggestions": [] if available else _username_suggestions(db, normalized)}
+
+
 @app.post("/api/v1/auth/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 async def register(payload: UserCreate, request: Request, response: Response, db: Session = Depends(get_db)):
     await enforce_rate_limit(request, "register", limit=5)
+    username = payload.username.strip().lower()
+    if db.scalar(select(User.id).where(User.username == username)):
+        raise HTTPException(status_code=409, detail={
+            "message": "That username is already taken.",
+            "suggestions": _username_suggestions(db, username),
+        })
     if settings.require_email_verification and not smtp_configured():
         raise HTTPException(status_code=503, detail="Email verification is required but SMTP delivery is not configured.")
     password_hash = hash_password(payload.password)
-    user = User(email=payload.email.lower(), full_name=payload.full_name.strip(),
+    user = User(email=payload.email.lower(), full_name=payload.full_name.strip(), username=username,
                 password_hash=password_hash, role="RESIDENT",
                 is_active=True, is_verified=not settings.require_email_verification,
                 profile_complete=False)
@@ -262,6 +297,11 @@ async def register(payload: UserCreate, request: Request, response: Response, db
         db.flush()
     except IntegrityError:
         db.rollback()
+        if db.scalar(select(User.id).where(User.username == username)):
+            raise HTTPException(status_code=409, detail={
+                "message": "That username was just claimed by another person.",
+                "suggestions": _username_suggestions(db, username),
+            })
         raise HTTPException(status_code=409, detail="An account with that email already exists.")
     token = None
     if settings.require_email_verification:
@@ -324,6 +364,60 @@ async def logout(request: Request, response: Response, db: Session = Depends(get
     return ApiMessage(message="Session ended.")
 
 
+@app.put("/api/v1/auth/username", response_model=UserPublic)
+async def update_username(payload: UsernameUpdate, request: Request,
+                          user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, f"username-change:{user.id}", limit=8, window_seconds=3600)
+    username = payload.username.strip().lower()
+    existing = db.scalar(select(User.id).where(User.username == username, User.id != user.id))
+    if existing:
+        raise HTTPException(status_code=409, detail={
+            "message": "That username is already taken.",
+            "suggestions": _username_suggestions(db, username),
+        })
+    user.username = username
+    _audit(db, user.id, "account.username_set", "user", user.id)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.put("/api/v1/auth/bio", response_model=UserPublic)
+async def update_user_bio(payload: UserBioUpdate, user: User = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    user.bio = payload.bio or None
+    _audit(db, user.id, "account.bio_updated", "user", user.id,
+           {"bio_present": bool(user.bio)})
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.post("/api/v1/auth/deactivate", response_model=ApiMessage)
+async def deactivate_account(request: Request, response: Response,
+                             user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.role == "SUPER_ADMIN":
+        raise HTTPException(status_code=409, detail="A Super Admin account must transfer its role before deactivation.")
+    user.account_status = "deactivated"
+    db.query(RefreshSession).filter(RefreshSession.user_id == user.id,
+                                    RefreshSession.revoked_at.is_(None)).update({"revoked_at": utcnow()})
+    _audit(db, user.id, "account.deactivated", "user", user.id)
+    db.commit()
+    _clear_refresh_cookie(response)
+    return ApiMessage(message="Account deactivated. Sign in again if you want to reactivate it.")
+
+
+@app.post("/api/v1/auth/reactivate", response_model=UserPublic)
+async def reactivate_account(user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
+    if user.account_status != "deactivated":
+        raise HTTPException(status_code=409, detail="Only a deactivated account can be reactivated here.")
+    user.account_status = "active"
+    _audit(db, user.id, "account.reactivated", "user", user.id)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
 @app.get("/api/v1/auth/me", response_model=UserPublic)
 async def me(user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
     if _apply_super_admin_profile_policy(db, user):
@@ -378,6 +472,8 @@ async def complete_profile(
     national_id_number: str | None = Form(default=None, max_length=20),
     id_front: UploadFile | None = File(default=None),
     id_back: UploadFile | None = File(default=None),
+    selfie_image: UploadFile | None = File(default=None),
+    selfie_consent: bool = Form(default=False),
     profile_picture: UploadFile | None = File(default=None),
     user: User = Depends(get_authenticated_user),
     db: Session = Depends(get_db),
@@ -387,8 +483,10 @@ async def complete_profile(
     if not re.fullmatch(r"\+[1-9]\d{7,14}", phone_number):
         raise HTTPException(status_code=422, detail="Enter a phone number in international format, for example +2547XXXXXXXX.")
     is_super_admin = user.role == "SUPER_ADMIN"
-    if not is_super_admin and (not national_id_number or not id_front or not id_back):
-        raise HTTPException(status_code=422, detail="Submit your national ID number and clear front and back images for identity review.")
+    if not is_super_admin and (not national_id_number or not id_front or not id_back or not selfie_image):
+        raise HTTPException(status_code=422, detail="Submit your national ID number, front and back images, and a live camera selfie for identity review.")
+    if not is_super_admin and not selfie_consent:
+        raise HTTPException(status_code=422, detail="Consent to encrypted selfie storage and administrator identity review is required.")
     if db.scalar(select(User.id).where(User.phone_number == phone_number, User.id != user.id)):
         raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
     if not is_super_admin:
@@ -397,9 +495,12 @@ async def complete_profile(
             raise HTTPException(status_code=422, detail="Enter a valid national ID number.")
         front_data, front_mime = await _read_verified_image(id_front, "Front of national ID", 5 * 1024 * 1024)
         back_data, back_mime = await _read_verified_image(id_back, "Back of national ID", 5 * 1024 * 1024)
+        selfie_data, selfie_mime = await _read_verified_image(selfie_image, "Live selfie", 5 * 1024 * 1024)
     else:
         front_data = back_data = b""
         front_mime = back_mime = ""
+        selfie_data = b""
+        selfie_mime = ""
     if profile_picture is not None and profile_picture.filename:
         picture_data, picture_mime = await _read_verified_image(profile_picture, "Profile picture", 2 * 1024 * 1024)
         stored_picture = db.get(UserProfileImage, user.id)
@@ -423,6 +524,10 @@ async def complete_profile(
         identity.front_image_mime_type = front_mime
         identity.back_image_ciphertext = encrypt_secret(base64.b64encode(back_data).decode("ascii"))
         identity.back_image_mime_type = back_mime
+        identity.selfie_image_ciphertext = encrypt_secret(base64.b64encode(selfie_data).decode("ascii"))
+        identity.selfie_image_mime_type = selfie_mime
+        identity.selfie_received_at = utcnow()
+        identity.selfie_consent_at = utcnow() if selfie_consent else None
         identity.status = "pending"
         identity.reviewer_notes = None
         identity.reviewed_by_id = None
@@ -437,7 +542,8 @@ async def complete_profile(
     _audit(db, user.id, "account.profile_completed", "user", user.id,
            {"identity_review": "role_verified" if is_super_admin else "pending",
             "identity_documents_required": not is_super_admin, "phone_number_present": True,
-            "profile_picture_present": user.has_profile_picture})
+            "profile_picture_present": user.has_profile_picture,
+            "identity_selfie_present": not is_super_admin})
     try:
         db.commit()
     except IntegrityError:
@@ -610,7 +716,7 @@ async def reverse_location_details(request: Request,
 
 
 def _notification_preferences(user: User, db: Session) -> NotificationPreferences:
-    sms_integration = _api_record(db, "olympus_sms")
+    sms_integration = _api_record(db, "mobilesasa_sms")
     whatsapp_integration = _api_record(db, "whatsapp_cloud")
     return NotificationPreferences(
         email_alerts_enabled=user.email_alerts_enabled,
@@ -632,7 +738,7 @@ async def request_phone_verification(payload: PhoneVerificationRequest, request:
                                      db: Session = Depends(get_db)):
     await enforce_rate_limit(request, f"phone-verification:{user.id}", limit=3, window_seconds=600)
     await enforce_rate_limit(request, "phone-verification-ip", limit=10, window_seconds=3600)
-    sms_integration = _api_record(db, "olympus_sms")
+    sms_integration = _api_record(db, "mobilesasa_sms")
     if not sms_configured(sms_integration):
         raise HTTPException(status_code=503, detail="Phone verification is unavailable because SMS delivery is not configured.")
     code = f"{randbelow(1_000_000):06d}"
@@ -726,7 +832,7 @@ async def get_notification_preferences(user: User = Depends(get_current_user), d
 
 @app.patch("/api/v1/auth/notification-preferences", response_model=NotificationPreferences)
 async def update_notification_preferences(payload: NotificationPreferencesUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    sms_integration = _api_record(db, "olympus_sms")
+    sms_integration = _api_record(db, "mobilesasa_sms")
     whatsapp_integration = _api_record(db, "whatsapp_cloud")
     if payload.email_alerts_enabled is True and not user.is_verified:
         raise HTTPException(status_code=409, detail="Verify the account email before enabling email warnings.")
@@ -1430,7 +1536,7 @@ async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN
     db.refresh(alert)
     from app.tasks import deliver_alert_email, deliver_alert_sms, deliver_alert_whatsapp
     providers = {"email": smtp_configured(),
-                 "sms": sms_configured(_api_record(db, "olympus_sms")),
+                 "sms": sms_configured(_api_record(db, "mobilesasa_sms")),
                  "whatsapp": whatsapp_configured(_api_record(db, "whatsapp_cloud"))}
     tasks = {"email": deliver_alert_email, "sms": deliver_alert_sms,
              "whatsapp": deliver_alert_whatsapp}
@@ -1479,6 +1585,74 @@ async def admin_overview(user: User = Depends(require_roles(*ADMIN_ROLES + ("MON
     }
 
 
+@app.get("/api/v1/admin/reports/operations.pdf")
+async def download_operations_report(actor: User = Depends(require_roles(*ADMIN_ROLES + ("MONITORING_OFFICER",))),
+                                     db: Session = Depends(get_db)):
+    now = utcnow()
+    providers = list(db.scalars(select(ProviderState).order_by(ProviderState.name.asc())).all())
+    recent_alerts = list(db.scalars(select(Alert).order_by(Alert.created_at.desc()).limit(8)).all())
+    counts = {
+        "active users": db.scalar(select(func.count(User.id)).where(User.is_active.is_(True))) or 0,
+        "active monitored locations": db.scalar(select(func.count(MonitoredLocation.id)).where(MonitoredLocation.is_active.is_(True))) or 0,
+        "stored weather forecast rows": db.scalar(select(func.count(WeatherForecast.id))) or 0,
+        "stored GloFAS discharge rows": db.scalar(select(func.count(RiverDischargeForecast.id))) or 0,
+        "community observations (unverified)": db.scalar(select(func.count(Observation.id))) or 0,
+        "active warnings": db.scalar(select(func.count(Alert.id)).where(Alert.state == "active")) or 0,
+        "draft warnings": db.scalar(select(func.count(Alert.id)).where(Alert.state == "draft")) or 0,
+        "registered research datasets": db.scalar(select(func.count(ResearchDataset.id))) or 0,
+        "registered model candidates": db.scalar(select(func.count(ModelVersion.id))) or 0,
+        "training jobs": db.scalar(select(func.count(ModelTrainingJob.id))) or 0,
+    }
+    lines = [
+        "FLOOD GATE - OPERATIONS AND DATA STATUS",
+        f"Generated (UTC): {now.isoformat()}",
+        "Scope: Current records stored by this FLOOD GATE deployment.",
+        "",
+        "SYSTEM COUNTS",
+        *[f"{name}: {value}" for name, value in counts.items()],
+        "",
+        "PROVIDER HEALTH",
+    ]
+    if providers:
+        for provider in providers:
+            lines.append(f"{provider.name}: {provider.state}; last success: {provider.last_success_at or 'not recorded'}; last failure: {provider.last_failure_at or 'not recorded'}")
+    else:
+        lines.append("No provider health records have been stored yet.")
+    lines.extend([
+        "",
+        "MODEL AND WARNING LIMITS",
+        "No validated flood-event prediction model is deployed. No flood probability is generated by this report.",
+        "Open-Meteo values are weather forecasts. GloFAS values are modelled river discharge, not a local gauge reading.",
+        "Community observations are user-submitted and remain unverified unless separately reviewed.",
+        "Draft warning records are not public alerts. Follow official county and national emergency instructions.",
+        "",
+        "RECENT WARNING RECORDS",
+    ])
+    if recent_alerts:
+        for alert in recent_alerts:
+            lines.append(f"{alert.created_at.isoformat()} | {alert.state} | {alert.severity} | {alert.area_label} | {alert.title}")
+    else:
+        lines.append("No warning records are stored.")
+    lines.extend([
+        "",
+        "INFORMATION SOURCES",
+        "Weather forecasts: Open-Meteo. River-discharge forecasts: Copernicus GloFAS via the configured provider adapter.",
+        "The source attribution and retrieval timestamps are shown in the Weather and system-status pages.",
+        "Potential research sources, not ingested here: Sen1Floods11 satellite extent labels (https://github.com/cloudtostreet/Sen1Floods11),",
+        "CHIRPS historical rainfall (https://www.chc.ucsb.edu/data/chirps), and Copernicus GloFAS products (https://global-flood.emergency.copernicus.eu/general-information/data-and-services/).",
+        "Rainfall and river forecasts are inputs; they do not independently prove a flood event occurred.",
+    ])
+    pdf = render_text_pdf(lines)
+    _audit(db, actor.id, "admin.operations_report_downloaded", "operations_report", None,
+           {"generated_at": now.isoformat(), "stored_counts": len(counts)})
+    db.commit()
+    return Response(content=pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="flood-gate-operations-{now:%Y%m%d}.pdf"',
+        "Cache-Control": "private, no-store", "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 @app.get("/api/v1/admin/users", response_model=list[UserPublic])
 async def admin_users(limit: int = Query(default=100, ge=1, le=500), user: User = Depends(require_roles(*ADMIN_ROLES)), db: Session = Depends(get_db)):
     users = list(db.scalars(select(User).order_by(User.created_at.desc()).limit(limit)).all())
@@ -1500,8 +1674,10 @@ async def admin_identity_documents(user_id: int, actor: User = Depends(require_r
         national_id_number = decrypt_secret(record.national_id_ciphertext)
         front_encoded = decrypt_secret(record.front_image_ciphertext)
         back_encoded = decrypt_secret(record.back_image_ciphertext)
+        selfie_encoded = decrypt_secret(record.selfie_image_ciphertext or "")
         front_data = base64.b64decode(front_encoded or "", validate=True)
         back_data = base64.b64decode(back_encoded or "", validate=True)
+        selfie_data = base64.b64decode(selfie_encoded or "", validate=True)
     except (ValueError, TypeError) as error:
         raise HTTPException(status_code=503, detail="Stored identity documents could not be decrypted.") from error
     _audit(db, actor.id, "identity.documents_viewed", "user", user_id)
@@ -1511,6 +1687,11 @@ async def admin_identity_documents(user_id: int, actor: User = Depends(require_r
             "national_id_number": national_id_number,
             "front_image": {"mime_type": record.front_image_mime_type, "data_base64": base64.b64encode(front_data).decode("ascii")},
             "back_image": {"mime_type": record.back_image_mime_type, "data_base64": base64.b64encode(back_data).decode("ascii")},
+            "selfie_image": ({"mime_type": record.selfie_image_mime_type,
+                              "data_base64": base64.b64encode(selfie_data).decode("ascii")}
+                             if selfie_data else None),
+            "selfie_received_at": record.selfie_received_at.isoformat() if record.selfie_received_at else None,
+            "selfie_consent_at": record.selfie_consent_at.isoformat() if record.selfie_consent_at else None,
             "status": record.status,
         }),
         media_type="application/json",
@@ -1526,6 +1707,8 @@ async def review_user_identity(user_id: int, payload: IdentityReviewUpdate,
     record = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user_id))
     if not target or not record:
         raise HTTPException(status_code=404, detail="Identity submission not found.")
+    if payload.status == "verified" and (not record.selfie_image_ciphertext or not record.selfie_consent_at):
+        raise HTTPException(status_code=409, detail="This submission has no consented selfie. Ask the account holder to submit updated identity evidence first.")
     target.identity_status = payload.status
     record.status = payload.status
     record.reviewer_notes = (payload.reviewer_notes or "").strip() or None
@@ -1535,7 +1718,75 @@ async def review_user_identity(user_id: int, payload: IdentityReviewUpdate,
            {"reviewer_notes_present": bool(record.reviewer_notes)})
     db.commit()
     db.refresh(target)
+    sms_integration = _api_record(db, "mobilesasa_sms")
+    if target.phone_verified and target.phone_number and sms_configured(sms_integration):
+        first_name = target.full_name.split()[0]
+        message = (f"Hello {first_name}, your FLOOD GATE identity documents were verified."
+                   if payload.status == "verified" else
+                   f"Hello {first_name}, your FLOOD GATE identity documents need correction. Sign in to your account or contact support.")
+        try:
+            use_integration(sms_integration, "identity_review_sms")
+            reference = await send_sms(target.phone_number, message, integration=sms_integration)
+            append_log(db, sms_integration, "identity_review_sms", "success", status_code=200,
+                       detail={"user_id": target.id, "provider_reference": reference[:160]})
+        except Exception as error:
+            append_log(db, sms_integration, "identity_review_sms", "failure",
+                       detail={"user_id": target.id, "message": f"Identity review SMS failed ({type(error).__name__})."})
+        db.commit()
     return target
+
+
+@app.post("/api/v1/admin/sms/send")
+async def send_admin_sms(payload: AdminSmsSend,
+                         actor: User = Depends(require_roles("SUPER_ADMIN")),
+                         db: Session = Depends(get_db)):
+    recipients = list(db.scalars(select(User).where(
+        User.id.in_(payload.recipient_user_ids)).order_by(User.id)).all())
+    if len(recipients) != len(payload.recipient_user_ids) or any(
+            not recipient.is_active or not recipient.phone_verified or not recipient.phone_number
+            for recipient in recipients):
+        raise HTTPException(status_code=409, detail="Every selected recipient must be an active account with a verified phone number.")
+
+    sms_integration = _api_record(db, "mobilesasa_sms")
+    if not sms_configured(sms_integration):
+        raise HTTPException(status_code=503, detail="Mobile Sasa SMS is not configured. Save the token and sender ID in API Management.")
+    use_integration(sms_integration, "admin_sms")
+    current_month = utcnow().strftime("%Y-%m")
+    used_this_month = sms_integration.requests_this_month if sms_integration.usage_month == current_month else 0
+    if sms_integration.monthly_limit is not None and used_this_month + len(recipients) > sms_integration.monthly_limit:
+        raise HTTPException(status_code=429, detail="This send would exceed the Mobile Sasa monthly request limit.")
+
+    fixed_messages = {
+        "platform_update": "FLOOD GATE update: Please sign in to your account for the latest platform information.",
+        "flood_safety": "FLOOD GATE flood safety reminder: Check current alerts for your area and follow local emergency guidance.",
+    }
+    message = payload.message if payload.message_type == "custom" else fixed_messages[payload.message_type]
+    semaphore = asyncio.Semaphore(5)
+
+    async def deliver(recipient: User) -> dict[str, Any]:
+        async with semaphore:
+            try:
+                reference = await send_sms(recipient.phone_number, message, integration=sms_integration)
+                append_log(db, sms_integration, "admin_sms", "success", status_code=200,
+                           detail={"user_id": recipient.id, "provider_reference": reference[:160]})
+                return {"user_id": recipient.id, "full_name": recipient.full_name,
+                        "status": "accepted", "provider_reference": reference}
+            except Exception as error:
+                append_log(db, sms_integration, "admin_sms", "failure",
+                           detail={"user_id": recipient.id,
+                                   "message": f"SMS send failed ({type(error).__name__})."})
+                return {"user_id": recipient.id, "full_name": recipient.full_name,
+                        "status": "failed", "message": "Mobile Sasa did not confirm this message."}
+
+    results = await asyncio.gather(*(deliver(recipient) for recipient in recipients))
+    accepted = sum(result["status"] == "accepted" for result in results)
+    _audit(db, actor.id, "sms.admin_batch_sent", "sms_batch", None,
+           {"message_type": payload.message_type, "recipient_count": len(recipients),
+            "accepted_count": accepted, "failed_count": len(results) - accepted})
+    db.commit()
+    return {"requested": len(results), "accepted": accepted,
+            "failed": len(results) - accepted, "results": results,
+            "delivery_note": "Accepted means queued by Mobile Sasa; it does not confirm handset delivery."}
 
 
 @app.patch("/api/v1/admin/users/{user_id}", response_model=UserPublic)
@@ -1706,7 +1957,8 @@ async def public_prediction_status(request: Request, db: Session = Depends(get_d
 async def list_api_integrations(actor: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(get_db)):
     ensure_catalog(db)
     records = list(db.scalars(select(ApiIntegration).order_by(ApiIntegration.category, ApiIntegration.display_name)).all())
-    return [integration_public(record) for record in records if record.key != "africas_talking"]
+    return [integration_public(record) for record in records
+            if record.key not in {"africas_talking", "olympus_sms"}]
 
 
 def _ai_provider_endpoint(payload: AiProviderConnectionRequest) -> tuple[str, str]:
@@ -2271,15 +2523,16 @@ async def update_api_integration(integration_key: str, payload: ApiIntegrationUp
         raise HTTPException(status_code=409, detail="This catalogue entry is an information source, not a public API integration. Register a specific licensed endpoint as a custom API.")
     if payload.enabled and integration_key not in SUPPORTED_ADAPTERS:
         raise HTTPException(status_code=409, detail="This provider is registered in the catalogue, but FLOOD GATE does not yet have an active module adapter for it.")
-    if integration_key == "olympus_sms" and payload.enabled:
-        group_id = str(payload.extra_config.get("group_id", "")).strip()
-        if not group_id or len(group_id) > 128:
-            raise HTTPException(status_code=422, detail="Enter the Olympus Contact Groups UID before enabling the documented Contacts API.")
+    if integration_key == "mobilesasa_sms":
         if payload.auth_type != "bearer":
-            raise HTTPException(status_code=422, detail="Olympus API uses a bearer token.")
+            raise HTTPException(status_code=422, detail="Mobile Sasa uses bearer token authentication.")
+        if payload.endpoint_url != "https://api.mobilesasa.com/v1/send/message":
+            raise HTTPException(status_code=422, detail="Use the official Mobile Sasa endpoint https://api.mobilesasa.com/v1/send/message.")
         sender_id = str(payload.extra_config.get("sender_id", "")).strip()
-        if not re.fullmatch(r"(?:[A-Za-z0-9]{1,11}|[0-9]{8,15})", sender_id):
-            raise HTTPException(status_code=422, detail="Enter the Olympus sender ID: 1–11 letters or digits, or an 8–15 digit phone sender.")
+        if payload.enabled and not re.fullmatch(r"(?:[A-Za-z0-9]{1,11}|[0-9]{8,15})", sender_id):
+            raise HTTPException(status_code=422, detail="Enter the Mobile Sasa sender ID registered on your account: up to 11 letters/digits or an 8–15 digit sender number.")
+    if integration_key == "olympus_sms":
+        raise HTTPException(status_code=409, detail="Olympus SMS has been retired. Configure Mobile Sasa instead.")
     if payload.auth_type not in AUTH_TYPES:
         raise HTTPException(status_code=422, detail="Unsupported authentication method.")
     secret_keys = {"secret", "token", "password", "api_key", "apikey", "access_token", "client_secret"}
@@ -2540,7 +2793,7 @@ async def api_integration_usage(actor: User = Depends(require_roles("SUPER_ADMIN
              "health_status": record.health_status, "requests_this_month": record.requests_this_month,
              "monthly_limit": record.monthly_limit, "usage_month": record.usage_month,
              "last_success_at": record.last_success_at, "last_error": record.last_error}
-            for record in records if record.key != "africas_talking"]
+            for record in records if record.key not in {"africas_talking", "olympus_sms"}]
 
 
 @app.get("/api/v1/admin/api-integrations/logs")
@@ -3291,3 +3544,6 @@ async def list_notification_deliveries(limit: int = Query(default=200, ge=1, le=
              "channel": row.channel, "status": row.status, "attempts": row.attempts,
              "provider_reference": row.provider_reference, "last_error": row.last_error,
              "created_at": row.created_at, "updated_at": row.updated_at} for row in rows]
+
+
+app.include_router(social_router)

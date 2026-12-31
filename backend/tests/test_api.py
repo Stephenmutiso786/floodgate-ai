@@ -20,7 +20,8 @@ def enable_test_integration(api_app, key):
         ensure_catalog(db)
         integration = db.get(ApiIntegration, key)
         integration.enabled = True
-        integration.auth_type = "none"
+        integration.auth_type = "bearer"
+        integration.secret_ciphertext = "test-only-encrypted-secret"
         db.commit()
 
 
@@ -227,7 +228,7 @@ def test_phone_verification_and_sms_preferences_are_persisted(api_app, monkeypat
 
     monkeypatch.setattr(main_module, "sms_configured", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(main_module, "send_sms", fake_send_sms)
-    enable_test_integration(api_app, "olympus_sms")
+    enable_test_integration(api_app, "mobilesasa_sms")
 
     async def scenario():
         async with client_for(api_app) as client:
@@ -263,7 +264,7 @@ def test_phone_verification_expires_after_five_wrong_codes(api_app, monkeypatch)
 
     monkeypatch.setattr(main_module, "sms_configured", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(main_module, "send_sms", fake_send_sms)
-    enable_test_integration(api_app, "olympus_sms")
+    enable_test_integration(api_app, "mobilesasa_sms")
 
     async def scenario():
         async with client_for(api_app) as client:

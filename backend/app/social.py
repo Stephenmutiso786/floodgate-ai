@@ -1,0 +1,769 @@
+from __future__ import annotations
+
+import secrets
+from datetime import timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core import get_db, settings
+from app.limiter import enforce_rate_limit
+from app.models import (AnonymousSocialLike, AuditLog, SocialBlock, SocialComment,
+                        SocialContentReport, SocialConversation, SocialFollow, SocialLike,
+                        SocialMessage, SocialModerationAction, SocialModerationAppeal,
+                        SocialPost, SocialStory, User, utcnow)
+from app.schemas import (SocialAppealReview, SocialCommentCreate, SocialMessageCreate,
+                         SocialModerationActionCreate, SocialModerationAppealCreate,
+                         SocialReportCreate, PrivacyUpdate)
+from app.security import bearer, get_current_user, get_authenticated_user, opaque_hash, require_roles
+from app.social_media import (MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, prepare_social_media)
+
+router = APIRouter(prefix="/api/v1/social", tags=["community-home"])
+GUIDELINES = [
+    "Treat people with dignity. Do not post threats, targeted harassment, hate, or private information about another person.",
+    "Do not post sexual exploitation, graphic violence, or content that endangers children.",
+    "Do not impersonate people, create spam, manipulate engagement, or share malware and scams.",
+    "Only upload photos and videos you have permission to share. FLOOD GATE does not provide a licensed music library.",
+    "Do not publish another person’s phone number, national ID, home address, or other private data without their permission.",
+    "Reports are reviewed by authorized moderators. Warnings, timed suspensions, account closure, and appeals are recorded.",
+]
+
+
+async def optional_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+                        db: Session = Depends(get_db)) -> User | None:
+    if not credentials:
+        return None
+    import jwt
+
+    try:
+        claims = jwt.decode(credentials.credentials, settings.jwt_secret.get_secret_value(), algorithms=["HS256"])
+        if claims.get("type") != "access":
+            return None
+        user = db.get(User, int(claims["sub"]))
+        return user if user and user.is_active and user.account_status == "active" else None
+    except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _assert_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin and origin not in settings.cors_origin_list:
+        raise HTTPException(status_code=403, detail="Request origin is not allowed.")
+
+
+def _user_card(user: User) -> dict[str, Any]:
+    return {"id": user.id, "username": user.username, "full_name": user.full_name,
+            "bio": user.bio, "is_private": user.is_private,
+            "identity_status": user.identity_status}
+
+
+def _blocked_between(db: Session, first_id: int, second_id: int) -> bool:
+    return bool(db.scalar(select(SocialBlock.id).where(
+        or_((SocialBlock.blocker_id == first_id) & (SocialBlock.blocked_id == second_id),
+            (SocialBlock.blocker_id == second_id) & (SocialBlock.blocked_id == first_id))).limit(1)))
+
+
+def _can_view_private(db: Session, author: User, viewer: User | None) -> bool:
+    if not author.is_private:
+        return True
+    if not viewer:
+        return False
+    if author.id == viewer.id:
+        return True
+    if _blocked_between(db, author.id, viewer.id):
+        return False
+    return bool(db.scalar(select(SocialFollow.id).where(
+        SocialFollow.follower_id == viewer.id, SocialFollow.followed_id == author.id,
+        SocialFollow.status == "active").limit(1)))
+
+
+def _post_visible(db: Session, post: SocialPost, viewer: User | None) -> bool:
+    author = db.get(User, post.author_id)
+    if not author or not author.is_active or author.account_status != "active" or post.is_hidden:
+        return False
+    if viewer:
+        return not _blocked_between(db, viewer.id, author.id)
+    return not author.is_private
+
+
+def _post_public(db: Session, post: SocialPost, viewer: User | None,
+                 visitor_token: str | None = None) -> dict[str, Any]:
+    author = db.get(User, post.author_id)
+    if not author or not _post_visible(db, post, viewer) or not _can_view_private(db, author, viewer):
+        raise HTTPException(status_code=404, detail="This post is not available.")
+    likes = (db.scalar(select(func.count(SocialLike.id)).where(SocialLike.post_id == post.id)) or 0) + \
+        (db.scalar(select(func.count(AnonymousSocialLike.id)).where(AnonymousSocialLike.post_id == post.id)) or 0)
+    liked = False
+    if viewer:
+        liked = bool(db.scalar(select(SocialLike.id).where(
+            SocialLike.post_id == post.id, SocialLike.user_id == viewer.id).limit(1)))
+    elif visitor_token:
+        liked = bool(db.scalar(select(AnonymousSocialLike.id).where(
+            AnonymousSocialLike.post_id == post.id,
+            AnonymousSocialLike.visitor_hash == opaque_hash(visitor_token)).limit(1)))
+    comments = db.scalar(select(func.count(SocialComment.id)).where(SocialComment.post_id == post.id)) or 0
+    return {"id": post.id, "caption": post.caption, "media_kind": post.media_kind,
+            "media_mime_type": post.media_mime_type, "media_bytes": post.media_bytes,
+            "author": _user_card(author), "likes": likes, "comments": comments,
+            "liked_by_me": liked, "created_at": post.created_at,
+            "media_url": f"/api/v1/social/posts/{post.id}/media"}
+
+
+def _visible_post_or_404(db: Session, post_id: int, viewer: User | None) -> SocialPost:
+    post = db.get(SocialPost, post_id)
+    if not post or not _post_visible(db, post, viewer):
+        raise HTTPException(status_code=404, detail="Post not found.")
+    author = db.get(User, post.author_id)
+    if not author or not _can_view_private(db, author, viewer):
+        raise HTTPException(status_code=404, detail="Post not found.")
+    return post
+
+
+def _audit(db: Session, actor_id: int | None, action: str, resource: str,
+           resource_id: int | None, detail: dict[str, Any] | None = None) -> None:
+    db.add(AuditLog(actor_id=actor_id, action=action, resource_type=resource,
+                    resource_id=str(resource_id) if resource_id is not None else None,
+                    detail=detail or {}))
+
+
+async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"The selected file exceeds the {max_bytes // (1024 * 1024)} MB upload limit.")
+    if not data:
+        raise HTTPException(status_code=422, detail="Choose a non-empty media file.")
+    return data
+
+
+@router.get("/guidelines")
+async def community_guidelines():
+    return {"title": "FLOOD GATE Community Guidelines", "updated_at": "2026-12-31", "guidelines": GUIDELINES,
+            "moderation_note": "Reports are reviewed by people. This release does not claim automated nudity or copyright detection."}
+
+
+@router.get("/feed")
+async def social_feed(request: Request, scope: str = Query(default="for_you", pattern="^(for_you|following)$"),
+                     before_id: int | None = Query(default=None, ge=1),
+                     limit: int = Query(default=12, ge=1, le=24),
+                     viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    query = select(SocialPost).join(User, User.id == SocialPost.author_id).where(
+        SocialPost.is_hidden.is_(False), User.is_active.is_(True), User.account_status == "active")
+    if scope == "following":
+        if not viewer:
+            raise HTTPException(status_code=401, detail="Sign in to view accounts you follow.")
+        followed_ids = select(SocialFollow.followed_id).where(
+            SocialFollow.follower_id == viewer.id, SocialFollow.status == "active")
+        query = query.where(or_(SocialPost.author_id == viewer.id, SocialPost.author_id.in_(followed_ids)))
+        blocked_ids = select(SocialBlock.blocked_id).where(SocialBlock.blocker_id == viewer.id)
+        blocker_ids = select(SocialBlock.blocker_id).where(SocialBlock.blocked_id == viewer.id)
+        query = query.where(SocialPost.author_id.not_in(blocked_ids), SocialPost.author_id.not_in(blocker_ids))
+    elif not viewer:
+        query = query.where(User.is_private.is_(False))
+    else:
+        query = query.where(or_(User.is_private.is_(False), SocialPost.author_id == viewer.id,
+                                SocialPost.author_id.in_(select(SocialFollow.followed_id).where(
+                                    SocialFollow.follower_id == viewer.id, SocialFollow.status == "active"))))
+        blocked_ids = select(SocialBlock.blocked_id).where(SocialBlock.blocker_id == viewer.id)
+        blocker_ids = select(SocialBlock.blocker_id).where(SocialBlock.blocked_id == viewer.id)
+        query = query.where(SocialPost.author_id.not_in(blocked_ids), SocialPost.author_id.not_in(blocker_ids))
+    if before_id:
+        query = query.where(SocialPost.id < before_id)
+    rows = list(db.scalars(query.order_by(SocialPost.id.desc()).limit(limit)).all())
+    return {"scope": scope, "posts": [_post_public(db, row, viewer, request.cookies.get("fg_social_visitor")) for row in rows],
+            "next_before_id": rows[-1].id if len(rows) == limit else None}
+
+
+@router.post("/posts", status_code=status.HTTP_201_CREATED)
+async def create_social_post(request: Request, caption: str = Form(default=""), media_kind: str = Form(default="image"),
+                            media: UploadFile = File(...), user: User = Depends(get_current_user),
+                            db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, f"social-post:{user.id}", limit=8, window_seconds=3600)
+    if media_kind not in {"image", "video"}:
+        raise HTTPException(status_code=422, detail="Choose an image or video post.")
+    caption = caption.strip()
+    if len(caption) > 2200:
+        raise HTTPException(status_code=422, detail="Captions must be 2,200 characters or less.")
+    max_bytes = MAX_IMAGE_BYTES if media_kind == "image" else MAX_VIDEO_BYTES
+    raw = await _read_upload(media, max_bytes)
+    processed, mime = prepare_social_media(raw, media.content_type or "", media_kind)
+    post = SocialPost(author_id=user.id, caption=caption, media_kind=media_kind,
+                      media_mime_type=mime, media_data=processed, media_bytes=len(processed))
+    db.add(post)
+    db.commit()
+    db.refresh(post)
+    return _post_public(db, post, user)
+
+
+@router.get("/posts/{post_id}/media")
+async def social_post_media(post_id: int, request: Request, viewer: User | None = Depends(optional_user),
+                            db: Session = Depends(get_db)):
+    post = db.get(SocialPost, post_id)
+    if not post or post.is_hidden:
+        raise HTTPException(status_code=404, detail="Post media not found.")
+    author = db.get(User, post.author_id)
+    if not author or author.account_status != "active" or not author.is_active or \
+            not _can_view_private(db, author, viewer) or \
+            viewer and _blocked_between(db, viewer.id, author.id):
+        raise HTTPException(status_code=404, detail="Post media not found.")
+    data = post.media_data
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-store",
+               "X-Content-Type-Options": "nosniff", "Content-Disposition": "inline"}
+    range_header = request.headers.get("range")
+    if range_header and range_header.startswith("bytes="):
+        try:
+            start_text, end_text = range_header[6:].split("-", 1)
+            start = int(start_text or 0)
+            end = min(int(end_text) if end_text else len(data) - 1, len(data) - 1)
+            if start > end or start >= len(data):
+                raise ValueError("invalid range")
+        except ValueError as error:
+            raise HTTPException(status_code=416, detail="Requested media range is invalid.") from error
+        headers.update({"Content-Range": f"bytes {start}-{end}/{len(data)}", "Content-Length": str(end - start + 1)})
+        return Response(data[start:end + 1], status_code=206, media_type=post.media_mime_type, headers=headers)
+    headers["Content-Length"] = str(len(data))
+    return Response(data, media_type=post.media_mime_type, headers=headers)
+
+
+@router.delete("/posts/{post_id}")
+async def delete_social_post(post_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    post = db.get(SocialPost, post_id)
+    if not post or post.author_id != user.id:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    db.delete(post)
+    db.commit()
+    return {"message": "Post removed."}
+
+
+@router.post("/posts/{post_id}/like")
+async def toggle_post_like(post_id: int, request: Request, response: Response,
+                           user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    post = _visible_post_or_404(db, post_id, user)
+    existing = db.scalar(select(SocialLike).where(SocialLike.post_id == post_id,
+                                                  SocialLike.user_id == user.id))
+    if existing:
+        db.delete(existing)
+        liked = False
+    else:
+        db.add(SocialLike(post_id=post_id, user_id=user.id))
+        liked = True
+    db.commit()
+    return {"liked": liked, "likes": db.scalar(select(func.count(SocialLike.id)).where(
+        SocialLike.post_id == post_id)) or 0}
+
+
+@router.post("/public/posts/{post_id}/like")
+async def toggle_anonymous_like(post_id: int, request: Request, response: Response,
+                                db: Session = Depends(get_db)):
+    _assert_origin(request)
+    await enforce_rate_limit(request, "social-anonymous-like", limit=30, window_seconds=3600)
+    post = _visible_post_or_404(db, post_id, None)
+    visitor = request.cookies.get("fg_social_visitor")
+    if not visitor or len(visitor) < 32:
+        visitor = secrets.token_urlsafe(32)
+        response.set_cookie("fg_social_visitor", visitor, max_age=365 * 24 * 3600,
+                            httponly=True, secure=settings.cookie_secure, samesite="lax", path="/")
+    visitor_hash = opaque_hash(visitor)
+    existing = db.scalar(select(AnonymousSocialLike).where(
+        AnonymousSocialLike.post_id == post_id, AnonymousSocialLike.visitor_hash == visitor_hash))
+    if existing:
+        db.delete(existing)
+        liked = False
+    else:
+        db.add(AnonymousSocialLike(post_id=post_id, visitor_hash=visitor_hash))
+        liked = True
+    db.commit()
+    return {"liked": liked, "likes": (db.scalar(select(func.count(SocialLike.id)).where(
+        SocialLike.post_id == post_id)) or 0) + (db.scalar(select(func.count(AnonymousSocialLike.id)).where(
+            AnonymousSocialLike.post_id == post_id)) or 0)}
+
+
+@router.get("/posts/{post_id}/comments")
+async def list_post_comments(post_id: int, limit: int = Query(default=100, ge=1, le=300),
+                            viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    _visible_post_or_404(db, post_id, viewer)
+    rows = db.scalars(select(SocialComment).where(SocialComment.post_id == post_id)
+                      .order_by(SocialComment.created_at.asc()).limit(limit)).all()
+    return [{"id": row.id, "post_id": row.post_id, "parent_id": row.parent_id,
+             "body": row.body, "author": _user_card(db.get(User, row.author_id)),
+             "created_at": row.created_at} for row in rows]
+
+
+@router.post("/posts/{post_id}/comments", status_code=status.HTTP_201_CREATED)
+async def create_post_comment(post_id: int, payload: SocialCommentCreate,
+                              user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _visible_post_or_404(db, post_id, user)
+    parent = db.get(SocialComment, payload.parent_id) if payload.parent_id else None
+    if payload.parent_id and (not parent or parent.post_id != post_id):
+        raise HTTPException(status_code=404, detail="Reply target not found on this post.")
+    row = SocialComment(post_id=post_id, author_id=user.id, parent_id=payload.parent_id,
+                        body=payload.body)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "post_id": row.post_id, "parent_id": row.parent_id,
+            "body": row.body, "author": _user_card(user), "created_at": row.created_at}
+
+
+@router.get("/stories")
+async def list_stories(viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    now = utcnow()
+    query = select(SocialStory, User).join(User, User.id == SocialStory.author_id).where(
+        SocialStory.expires_at > now, User.is_active.is_(True), User.account_status == "active")
+    if viewer:
+        blocked_ids = select(SocialBlock.blocked_id).where(SocialBlock.blocker_id == viewer.id)
+        blocker_ids = select(SocialBlock.blocker_id).where(SocialBlock.blocked_id == viewer.id)
+        followed = select(SocialFollow.followed_id).where(SocialFollow.follower_id == viewer.id,
+                                                          SocialFollow.status == "active")
+        query = query.where(or_(User.is_private.is_(False), User.id == viewer.id, User.id.in_(followed)))
+        query = query.where(User.id.not_in(blocked_ids), User.id.not_in(blocker_ids))
+    else:
+        query = query.where(User.is_private.is_(False))
+    rows = db.execute(query.order_by(SocialStory.created_at.desc()).limit(100)).all()
+    return [{"id": story.id, "caption": story.caption, "media_kind": story.media_kind,
+             "media_mime_type": story.media_mime_type,
+             "media_url": f"/api/v1/social/stories/{story.id}/media",
+             "author": _user_card(author), "created_at": story.created_at,
+             "expires_at": story.expires_at} for story, author in rows]
+
+
+@router.post("/stories", status_code=status.HTTP_201_CREATED)
+async def create_story(request: Request, caption: str = Form(default=""), media_kind: str = Form(default="image"),
+                       media: UploadFile = File(...), user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, f"social-story:{user.id}", limit=5, window_seconds=3600)
+    if media_kind not in {"image", "video"}:
+        raise HTTPException(status_code=422, detail="Choose an image or video story.")
+    if len(caption.strip()) > 500:
+        raise HTTPException(status_code=422, detail="Story captions must be 500 characters or less.")
+    raw = await _read_upload(media, MAX_IMAGE_BYTES if media_kind == "image" else MAX_VIDEO_BYTES)
+    processed, mime = prepare_social_media(raw, media.content_type or "", media_kind, story=True)
+    story = SocialStory(author_id=user.id, caption=caption.strip(), media_kind=media_kind,
+                        media_mime_type=mime, media_data=processed, media_bytes=len(processed),
+                        expires_at=utcnow() + timedelta(hours=24))
+    db.add(story)
+    db.commit()
+    db.refresh(story)
+    return {"id": story.id, "caption": story.caption, "media_kind": story.media_kind,
+            "media_mime_type": story.media_mime_type, "media_url": f"/api/v1/social/stories/{story.id}/media",
+            "author": _user_card(user), "created_at": story.created_at, "expires_at": story.expires_at}
+
+
+@router.get("/stories/{story_id}/media")
+async def story_media(story_id: int, viewer: User | None = Depends(optional_user),
+                      db: Session = Depends(get_db)):
+    row = db.get(SocialStory, story_id)
+    author = db.get(User, row.author_id) if row else None
+    if not row or row.expires_at <= utcnow() or not author or not _can_view_private(db, author, viewer) or \
+            (viewer and _blocked_between(db, viewer.id, author.id)):
+        raise HTTPException(status_code=404, detail="Story not found.")
+    return Response(row.media_data, media_type=row.media_mime_type,
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@router.get("/profiles/search")
+async def search_profiles(q: str = Query(min_length=2, max_length=24),
+                          viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    term = q.strip().lower().lstrip("@")
+    rows = list(db.scalars(select(User).where(User.is_active.is_(True), User.account_status == "active",
+                                               User.username.like(f"{term}%"))
+                            .order_by(User.username.asc()).limit(15)).all())
+    return {"users": [_user_card(user) for user in rows
+                      if not viewer or not _blocked_between(db, viewer.id, user.id)]}
+
+
+@router.get("/profiles/{username}")
+async def get_profile(username: str, viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    target = db.scalar(select(User).where(User.username == username.lower(), User.is_active.is_(True),
+                                         User.account_status == "active"))
+    if not target:
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    if viewer and _blocked_between(db, viewer.id, target.id):
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    visible = _can_view_private(db, target, viewer)
+    result = _user_card(target)
+    result["followers"] = db.scalar(select(func.count(SocialFollow.id)).where(
+        SocialFollow.followed_id == target.id, SocialFollow.status == "active")) or 0
+    result["following"] = db.scalar(select(func.count(SocialFollow.id)).where(
+        SocialFollow.follower_id == target.id, SocialFollow.status == "active")) or 0
+    result["following_me"] = bool(viewer and db.scalar(select(SocialFollow.id).where(
+        SocialFollow.follower_id == viewer.id, SocialFollow.followed_id == target.id,
+        SocialFollow.status == "active").limit(1)))
+    result["follow_pending"] = bool(viewer and db.scalar(select(SocialFollow.id).where(
+        SocialFollow.follower_id == viewer.id, SocialFollow.followed_id == target.id,
+        SocialFollow.status == "pending").limit(1)))
+    if visible:
+        posts = db.scalars(select(SocialPost).where(SocialPost.author_id == target.id,
+                                                   SocialPost.is_hidden.is_(False))
+                           .order_by(SocialPost.id.desc()).limit(24)).all()
+        result["posts"] = [_post_public(db, post, viewer) for post in posts]
+    else:
+        result["posts"] = []
+    return result
+
+
+@router.post("/profiles/{username}/follow")
+async def follow_profile(username: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    target = db.scalar(select(User).where(User.username == username.lower(), User.is_active.is_(True)))
+    if not target or target.account_status != "active":
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    if target.id == user.id:
+        raise HTTPException(status_code=409, detail="You cannot follow your own account.")
+    if _blocked_between(db, user.id, target.id):
+        raise HTTPException(status_code=409, detail="Following is unavailable while either account is blocked.")
+    existing = db.scalar(select(SocialFollow).where(SocialFollow.follower_id == user.id,
+                                                    SocialFollow.followed_id == target.id))
+    if existing:
+        return {"status": existing.status}
+    relationship = SocialFollow(follower_id=user.id, followed_id=target.id,
+                                status="pending" if target.is_private else "active")
+    db.add(relationship)
+    db.commit()
+    return {"status": relationship.status}
+
+
+@router.delete("/profiles/{username}/follow")
+async def unfollow_profile(username: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    target = db.scalar(select(User).where(User.username == username.lower()))
+    if target:
+        relationship = db.scalar(select(SocialFollow).where(
+            SocialFollow.follower_id == user.id, SocialFollow.followed_id == target.id))
+        if relationship:
+            db.delete(relationship)
+            db.commit()
+    return {"status": "not_following"}
+
+
+@router.get("/follow-requests")
+async def list_follow_requests(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.execute(select(SocialFollow, User).join(User, User.id == SocialFollow.follower_id).where(
+        SocialFollow.followed_id == user.id, SocialFollow.status == "pending").order_by(
+            SocialFollow.created_at.desc())).all()
+    return [{"id": follow.id, "user": _user_card(requester), "created_at": follow.created_at}
+            for follow, requester in rows]
+
+
+@router.post("/follow-requests/{follow_id}/accept")
+async def accept_follow_request(follow_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    follow = db.get(SocialFollow, follow_id)
+    if not follow or follow.followed_id != user.id or follow.status != "pending":
+        raise HTTPException(status_code=404, detail="Follow request not found.")
+    follow.status = "active"
+    db.commit()
+    return {"status": "active"}
+
+
+@router.post("/profiles/{username}/block")
+async def block_profile(username: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    target = db.scalar(select(User).where(User.username == username.lower()))
+    if not target or target.id == user.id:
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    if not db.scalar(select(SocialBlock.id).where(SocialBlock.blocker_id == user.id,
+                                                  SocialBlock.blocked_id == target.id)):
+        db.add(SocialBlock(blocker_id=user.id, blocked_id=target.id))
+    db.query(SocialFollow).filter(or_(
+        (SocialFollow.follower_id == user.id) & (SocialFollow.followed_id == target.id),
+        (SocialFollow.follower_id == target.id) & (SocialFollow.followed_id == user.id))).delete(synchronize_session=False)
+    db.commit()
+    return {"status": "blocked"}
+
+
+@router.delete("/profiles/{username}/block")
+async def unblock_profile(username: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    target = db.scalar(select(User).where(User.username == username.lower()))
+    if target:
+        db.query(SocialBlock).filter(SocialBlock.blocker_id == user.id,
+                                     SocialBlock.blocked_id == target.id).delete(synchronize_session=False)
+        db.commit()
+    return {"status": "unblocked"}
+
+
+@router.patch("/privacy")
+async def update_privacy(payload: PrivacyUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    user.is_private = payload.is_private
+    db.commit()
+    return {"is_private": user.is_private}
+
+
+@router.post("/reports", status_code=status.HTTP_201_CREATED)
+async def create_content_report(payload: SocialReportCreate, request: Request,
+                                user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    await enforce_rate_limit(request, f"social-report:{user.id}", limit=10, window_seconds=3600)
+    post = db.get(SocialPost, payload.post_id) if payload.post_id else None
+    reported = db.scalar(select(User).where(User.username == payload.reported_username)) if payload.reported_username else None
+    if payload.post_id and not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    if not post and not reported:
+        raise HTTPException(status_code=422, detail="Choose a post or account to report.")
+    target_user_id = reported.id if reported else post.author_id if post else None
+    if target_user_id == user.id:
+        raise HTTPException(status_code=409, detail="You cannot report your own account.")
+    if post and reported and post.author_id != reported.id:
+        raise HTTPException(status_code=422, detail="The reported account does not own this post.")
+    report = SocialContentReport(reporter_id=user.id, post_id=post.id if post else None,
+                                reported_user_id=target_user_id, reason=payload.reason.strip().lower(),
+                                details=payload.details.strip() if payload.details else None)
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    _audit(db, user.id, "social.content_reported", "social_content_report", report.id,
+           {"reason": report.reason, "post_id": report.post_id,
+            "reported_user_id": report.reported_user_id})
+    db.commit()
+    return {"id": report.id, "status": report.status}
+
+
+def _conversation_for_user(db: Session, conversation_id: int, user_id: int) -> SocialConversation:
+    row = db.get(SocialConversation, conversation_id)
+    if not row or user_id not in {row.user_low_id, row.user_high_id}:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    partner_id = row.user_high_id if user_id == row.user_low_id else row.user_low_id
+    if _blocked_between(db, user_id, partner_id):
+        raise HTTPException(status_code=403, detail="This conversation is unavailable while either account is blocked.")
+    return row
+
+
+@router.get("/conversations")
+async def list_conversations(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.scalars(select(SocialConversation).where(or_(
+        SocialConversation.user_low_id == user.id, SocialConversation.user_high_id == user.id))
+        .order_by(SocialConversation.updated_at.desc()).limit(100)).all()
+    result = []
+    for row in rows:
+        partner_id = row.user_high_id if row.user_low_id == user.id else row.user_low_id
+        partner = db.get(User, partner_id)
+        if not partner or partner.account_status != "active" or _blocked_between(db, user.id, partner_id):
+            continue
+        last = db.scalar(select(SocialMessage).where(SocialMessage.conversation_id == row.id)
+                         .order_by(SocialMessage.id.desc()).limit(1))
+        result.append({"id": row.id, "partner": _user_card(partner),
+                       "last_message": last.body if last else "Start a conversation",
+                       "updated_at": row.updated_at})
+    return result
+
+
+@router.post("/conversations/{username}", status_code=status.HTTP_201_CREATED)
+async def start_conversation(username: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    partner = db.scalar(select(User).where(User.username == username.lower(), User.is_active.is_(True)))
+    if not partner or partner.id == user.id or partner.account_status != "active":
+        raise HTTPException(status_code=404, detail="Account not found.")
+    if _blocked_between(db, user.id, partner.id):
+        raise HTTPException(status_code=403, detail="Messaging is unavailable while either account is blocked.")
+    mutual = db.scalar(select(SocialFollow.id).where(
+        SocialFollow.follower_id == user.id, SocialFollow.followed_id == partner.id,
+        SocialFollow.status == "active").limit(1)) and db.scalar(select(SocialFollow.id).where(
+            SocialFollow.follower_id == partner.id, SocialFollow.followed_id == user.id,
+            SocialFollow.status == "active").limit(1))
+    if not mutual:
+        raise HTTPException(status_code=403, detail="Private chats are available after you both follow each other.")
+    low_id, high_id = sorted((user.id, partner.id))
+    row = db.scalar(select(SocialConversation).where(SocialConversation.user_low_id == low_id,
+                                                     SocialConversation.user_high_id == high_id))
+    if not row:
+        row = SocialConversation(user_low_id=low_id, user_high_id=high_id)
+        db.add(row)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            row = db.scalar(select(SocialConversation).where(SocialConversation.user_low_id == low_id,
+                                                              SocialConversation.user_high_id == high_id))
+    return {"id": row.id, "partner": _user_card(partner)}
+
+
+@router.get("/conversations/{conversation_id}/messages")
+async def list_messages(conversation_id: int, before_id: int | None = Query(default=None, ge=1),
+                        limit: int = Query(default=100, ge=1, le=200),
+                        user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = _conversation_for_user(db, conversation_id, user.id)
+    query = select(SocialMessage).where(SocialMessage.conversation_id == row.id)
+    if before_id:
+        query = query.where(SocialMessage.id < before_id)
+    messages = list(db.scalars(query.order_by(SocialMessage.id.desc()).limit(limit)).all())
+    unread = [message for message in messages if message.sender_id != user.id and message.read_at is None]
+    for message in unread:
+        message.read_at = utcnow()
+    if unread:
+        db.commit()
+    messages.reverse()
+    return [{"id": message.id, "sender_id": message.sender_id, "body": message.body,
+             "created_at": message.created_at, "read_at": message.read_at}
+            for message in messages]
+
+
+@router.post("/conversations/{conversation_id}/messages", status_code=status.HTTP_201_CREATED)
+async def send_message(conversation_id: int, payload: SocialMessageCreate, request: Request,
+                       user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = _conversation_for_user(db, conversation_id, user.id)
+    await enforce_rate_limit(request, f"social-chat:{user.id}", limit=40, window_seconds=60)
+    message = SocialMessage(conversation_id=row.id, sender_id=user.id, body=payload.body)
+    row.updated_at = utcnow()
+    db.add(message)
+    db.commit()
+    db.refresh(message)
+    return {"id": message.id, "sender_id": message.sender_id, "body": message.body,
+            "created_at": message.created_at, "read_at": message.read_at}
+
+
+@router.get("/me/appeal")
+async def my_appeal(user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
+    rows = db.scalars(select(SocialModerationAppeal).where(SocialModerationAppeal.user_id == user.id)
+                      .order_by(SocialModerationAppeal.created_at.desc()).limit(10)).all()
+    actions = db.scalars(select(SocialModerationAction).where(SocialModerationAction.target_user_id == user.id)
+                         .order_by(SocialModerationAction.created_at.desc()).limit(20)).all()
+    return {"account_status": user.account_status, "suspended_until": user.suspended_until,
+            "actions": [{"id": action.id, "action": action.action, "reason": action.reason,
+                         "created_at": action.created_at, "expires_at": action.expires_at}
+                        for action in actions],
+            "appeals": [{"id": appeal.id, "status": appeal.status, "message": appeal.message,
+                         "reviewer_note": appeal.reviewer_note, "created_at": appeal.created_at,
+                         "reviewed_at": appeal.reviewed_at} for appeal in rows]}
+
+
+@router.post("/me/appeal", status_code=status.HTTP_201_CREATED)
+async def submit_appeal(payload: SocialModerationAppealCreate, request: Request,
+                        user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
+    if user.account_status == "active":
+        raise HTTPException(status_code=409, detail="Only restricted or closed accounts can appeal a moderation action.")
+    await enforce_rate_limit(request, f"social-appeal:{user.id}", limit=3, window_seconds=24 * 3600)
+    latest_action = db.scalar(select(SocialModerationAction).where(
+        SocialModerationAction.target_user_id == user.id).order_by(SocialModerationAction.id.desc()).limit(1))
+    pending = db.scalar(select(SocialModerationAppeal.id).where(
+        SocialModerationAppeal.user_id == user.id, SocialModerationAppeal.status == "pending").limit(1))
+    if pending:
+        raise HTTPException(status_code=409, detail="An appeal is already awaiting review.")
+    appeal = SocialModerationAppeal(user_id=user.id, action_id=latest_action.id if latest_action else None,
+                                    message=payload.message)
+    db.add(appeal)
+    db.commit()
+    db.refresh(appeal)
+    _audit(db, user.id, "social.moderation_appeal_submitted", "social_moderation_appeal", appeal.id)
+    db.commit()
+    return {"id": appeal.id, "status": appeal.status}
+
+
+@router.get("/admin/reports")
+async def admin_social_reports(limit: int = Query(default=100, ge=1, le=300),
+                               user: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    rows = db.scalars(select(SocialContentReport).order_by(
+        SocialContentReport.created_at.desc()).limit(limit)).all()
+    result = []
+    for report in rows:
+        reporter = db.get(User, report.reporter_id)
+        reported = db.get(User, report.reported_user_id) if report.reported_user_id else None
+        post = db.get(SocialPost, report.post_id) if report.post_id else None
+        result.append({"id": report.id, "reason": report.reason, "details": report.details,
+                       "status": report.status, "created_at": report.created_at,
+                       "reporter": _user_card(reporter) if reporter else None,
+                       "reported_user": _user_card(reported) if reported else None,
+                       "post": {"id": post.id, "caption": post.caption, "is_hidden": post.is_hidden} if post else None})
+    return result
+
+
+@router.patch("/admin/reports/{report_id}")
+async def review_social_report(report_id: int, status_value: str = Query(pattern="^(reviewed|dismissed)$"),
+                               user: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    report = db.get(SocialContentReport, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found.")
+    report.status = status_value
+    report.reviewed_by_id = user.id
+    report.reviewed_at = utcnow()
+    _audit(db, user.id, f"social.report_{status_value}", "social_content_report", report.id)
+    db.commit()
+    return {"id": report.id, "status": report.status}
+
+
+@router.post("/admin/posts/{post_id}/hide")
+async def moderate_social_post(post_id: int, hidden: bool, reason: str = Query(min_length=10, max_length=500),
+                               user: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    post = db.get(SocialPost, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    post.is_hidden = hidden
+    post.moderation_note = reason.strip() if hidden else None
+    _audit(db, user.id, "social.post_hidden" if hidden else "social.post_restored", "social_post", post.id,
+           {"reason": reason.strip()})
+    db.commit()
+    return {"id": post.id, "is_hidden": post.is_hidden}
+
+
+@router.post("/admin/actions")
+async def create_moderation_action(payload: SocialModerationActionCreate,
+                                   user: User = Depends(require_roles("SUPER_ADMIN")),
+                                   db: Session = Depends(get_db)):
+    target = db.get(User, payload.user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    if target.role == "SUPER_ADMIN":
+        raise HTTPException(status_code=409, detail="A Super Admin account cannot be moderated through the community queue.")
+    report = db.get(SocialContentReport, payload.report_id) if payload.report_id else None
+    if payload.report_id and not report:
+        raise HTTPException(status_code=404, detail="Content report not found.")
+    if report and report.reported_user_id != target.id:
+        raise HTTPException(status_code=409, detail="The selected report does not belong to this account.")
+    expires = None
+    if payload.action == "suspend":
+        expires = utcnow() + timedelta(hours=payload.suspension_hours or 24)
+        target.account_status = "suspended"
+        target.suspended_until = expires
+    elif payload.action == "close":
+        target.account_status = "closed"
+        target.suspended_until = None
+    elif payload.action == "restore":
+        target.account_status = "active"
+        target.suspended_until = None
+    action = SocialModerationAction(target_user_id=target.id, moderator_id=user.id,
+                                    report_id=payload.report_id, action=payload.action,
+                                    reason=payload.reason, expires_at=expires)
+    db.add(action)
+    if report:
+        report.status = "reviewed"
+        report.reviewed_by_id = user.id
+        report.reviewed_at = utcnow()
+    _audit(db, user.id, f"social.account_{payload.action}", "user", target.id,
+           {"reason": payload.reason, "report_id": payload.report_id,
+            "expires_at": expires.isoformat() if expires else None})
+    db.commit()
+    db.refresh(action)
+    return {"id": action.id, "user_id": target.id, "account_status": target.account_status,
+            "action": action.action, "expires_at": action.expires_at}
+
+
+@router.get("/admin/appeals")
+async def admin_social_appeals(user: User = Depends(__import__("app.security", fromlist=["require_roles"]).require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    rows = db.scalars(select(SocialModerationAppeal).order_by(
+        SocialModerationAppeal.created_at.desc()).limit(200)).all()
+    return [{"id": appeal.id, "status": appeal.status, "message": appeal.message,
+             "reviewer_note": appeal.reviewer_note, "created_at": appeal.created_at,
+             "user": _user_card(db.get(User, appeal.user_id))}
+            for appeal in rows]
+
+
+@router.post("/admin/appeals/{appeal_id}/review")
+async def review_social_appeal(appeal_id: int, payload: SocialAppealReview,
+                               user: User = Depends(require_roles("SUPER_ADMIN")),
+                               db: Session = Depends(get_db)):
+    appeal = db.get(SocialModerationAppeal, appeal_id)
+    if not appeal or appeal.status != "pending":
+        raise HTTPException(status_code=404, detail="Pending appeal not found.")
+    target = db.get(User, appeal.user_id)
+    appeal.status = payload.status
+    appeal.reviewer_note = payload.reviewer_note
+    appeal.reviewed_by_id = user.id
+    appeal.reviewed_at = utcnow()
+    if payload.status == "accepted" and target:
+        target.account_status = "active"
+        target.suspended_until = None
+    _audit(db, user.id, f"social.appeal_{payload.status}", "social_moderation_appeal", appeal.id,
+           {"user_id": appeal.user_id})
+    db.commit()
+    return {"id": appeal.id, "status": appeal.status,
+            "account_status": target.account_status if target else "unknown"}

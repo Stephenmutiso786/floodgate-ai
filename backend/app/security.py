@@ -118,14 +118,27 @@ async def get_authenticated_user(
     user = db.scalar(select(User).where(User.id == user_id))
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account unavailable.")
+    if user.account_status == "suspended" and user.suspended_until:
+        expiry = user.suspended_until
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry <= utcnow():
+            user.account_status = "active"
+            user.suspended_until = None
+            db.commit()
     if settings.require_email_verification and not user.is_verified:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verify your email before using the platform.")
     return user
 
 
 async def get_current_user(user: User = Depends(get_authenticated_user)) -> User:
+    if user.account_status != "active":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="This account is restricted. Open Community Home to read the decision or submit an appeal.")
     if not user.profile_complete:
         raise HTTPException(status_code=428, detail="Complete your account profile before using protected platform features.")
+    if not user.username:
+        raise HTTPException(status_code=428, detail="Choose a unique username before using FLOOD GATE features.")
     return user
 
 

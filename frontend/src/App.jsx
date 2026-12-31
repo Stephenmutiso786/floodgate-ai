@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, TileLayer, WMSTileLayer, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet';
 import {
-  Activity, Bell, CloudRain, Compass, Download, Droplets, Gauge, Globe2, Leaf,
+  Activity, Bell, CloudRain, Compass, Download, Droplets, FileText, Gauge, Globe2, Leaf,
   LocateFixed, LogOut, MapPin, Menu, Moon, Plus, RefreshCw, ShieldAlert, Sun,
   LockKeyhole, PanelLeftClose, PanelLeftOpen, Search, UserRound, MoreHorizontal,
   Trash2, Users, Waves, X, Eye, EyeOff, Layers3
@@ -13,6 +13,7 @@ import 'leaflet/dist/leaflet.css';
 import { AgricultureGovernance, ApiManagement, CropScanner, FarmPredictions, FarmWorkspace, LivestockHealth } from './modules.jsx';
 import GuestExperience from './GuestExperience.jsx';
 import AccountSetup from './AccountSetup.jsx';
+import SocialHome, { AccountRestriction, CommunitySafety, UsernameSetup } from './SocialHome.jsx';
 import KenyaCountyLayer from './KenyaCountyLayer.jsx';
 import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
 import ExpandableMapFrame from './ExpandableMapFrame.jsx';
@@ -24,6 +25,7 @@ const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
 const MONITOR_ROLES = [...ADMIN_ROLES, 'MONITORING_OFFICER'];
 const PORTAL_NAV = {
   public: [
+    { page: 'Home', label: 'Home', icon: Users },
     { page: 'Dashboard', label: 'Dashboard', icon: Activity },
     { page: 'Locations', label: 'My locations', icon: MapPin },
     { page: 'Weather', label: 'Weather', icon: CloudRain },
@@ -36,16 +38,20 @@ const PORTAL_NAV = {
     { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
   operations: [
+    { page: 'Home', label: 'Home', icon: Users },
     { page: 'Dashboard', label: 'Command centre', icon: Activity },
     { page: 'Community reports', label: 'Incident reports', icon: Waves },
     { page: 'Weather', label: 'Environmental data', icon: CloudRain },
+    { page: 'Operations report', label: 'PDF operations report', icon: FileText },
     { page: 'Administration', label: 'Operations console', icon: ShieldAlert },
     { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
   administration: [
+    { page: 'Home', label: 'Home', icon: Users },
     { page: 'Dashboard', label: 'System overview', icon: Activity },
     { page: 'Community reports', label: 'Community reports', icon: Waves },
     { page: 'Research', label: 'AI & model governance', icon: Gauge },
+    { page: 'Operations report', label: 'PDF operations report', icon: FileText },
     { page: 'Administration', label: 'Users & system', icon: ShieldAlert },
     { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
@@ -63,10 +69,12 @@ async function decode(response) {
   else if (contentType.includes('text/')) payload = await response.text();
   if (!response.ok) {
     const detail = typeof payload?.detail === 'string' ? payload.detail :
+      typeof payload?.detail?.message === 'string' ? payload.detail.message :
       Array.isArray(payload?.detail) ? payload.detail.map((x) => x.msg).join(', ') :
       (typeof payload === 'string' ? payload : `Request failed (${response.status}).`);
     const error = new Error(detail || `Request failed (${response.status}).`);
     error.status = response.status;
+    error.suggestions = payload?.detail?.suggestions || [];
     throw error;
   }
   return payload;
@@ -159,10 +167,23 @@ function VerifiedName({ name, identityStatus, className = '' }) {
 
 function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClose, initialMode = 'login', theme = 'light', setTheme = () => {} }) {
   const [mode, setMode] = useState(resetToken ? 'reset' : initialMode);
-  const [form, setForm] = useState({ email: '', full_name: '', password: '' });
+  const [form, setForm] = useState({ email: '', full_name: '', username: '', password: '' });
+  const [usernameSuggestions, setUsernameSuggestions] = useState([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [passwordVisible, setPasswordVisible] = useState(false);
+  useEffect(() => {
+    const username = form.username.trim().toLowerCase();
+    if (mode !== 'register' || username.length < 3 || !/^[a-z0-9_]+$/.test(username)) {
+      setUsernameSuggestions([]);
+      return undefined;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => fetch(`${API}/api/v1/auth/usernames/suggestions?username=${encodeURIComponent(username)}`)
+      .then(decode).then((result) => { if (active) setUsernameSuggestions(result.suggestions || []); })
+      .catch(() => { if (active) setUsernameSuggestions([]); }), 450);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [mode, form.username]);
   async function submit(event) {
     event.preventDefault(); setBusy(true); setError('');
     try {
@@ -178,7 +199,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClos
       if (mode === 'reset') { setMode('login'); setForm({ email: '', full_name: '', password: '' }); window.history.replaceState({}, '', '/'); setError('Password updated. Sign in with your new password.'); return; }
       if (data.verification_required) { setError('Account created. Check your email for a verification link before signing in.'); return; }
       onAuthenticated(data);
-    } catch (err) { setError(err.message); }
+    } catch (err) { setError(err.message); if (err.suggestions?.length) setUsernameSuggestions(err.suggestions); }
     finally { setBusy(false); }
   }
   return <div className={`auth-shell ${modal ? 'auth-dialog-overlay' : ''}`} role={modal ? 'presentation' : undefined} onMouseDown={modal ? onClose : undefined}>
@@ -195,7 +216,7 @@ function AuthScreen({ onAuthenticated, notice, resetToken, modal = false, onClos
       <section className="auth-card"><div className="auth-tabs"><button className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>Sign in</button><button className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError(''); }}>Create account</button></div>
         <h2 id={modal ? 'auth-dialog-title' : undefined}>{mode === 'login' ? 'Welcome back' : mode === 'register' ? 'Create your account' : mode === 'forgot' ? 'Reset your password' : 'Choose a new password'}</h2><p className="subtext">{mode === 'login' ? 'Sign in to your FLOOD GATE workspace.' : mode === 'register' ? 'Your personal monitoring locations stay private to your account.' : mode === 'forgot' ? 'We will send a reset link if the account exists.' : 'Use a new password with at least 12 characters.'}</p>
         <form className="stack-form" onSubmit={submit}>
-          {mode === 'register' && <Field label="Full name" value={form.full_name} onChange={(value) => setForm({ ...form, full_name: value })} required />}
+          {mode === 'register' && <><Field label="Full name" value={form.full_name} onChange={(value) => setForm({ ...form, full_name: value })} required /><label className="field">Username<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value.toLowerCase() })} autoComplete="username" minLength="3" maxLength="24" pattern="[A-Za-z0-9_]+" required /><small>3–24 letters, numbers, or underscores. Usernames are public.</small></label>{usernameSuggestions.length > 0 && <div className="username-suggestions"><b>That name is taken. Try:</b>{usernameSuggestions.map((item) => <button type="button" key={item} onClick={() => { setForm({ ...form, username: item }); setUsernameSuggestions([]); }}>@{item}</button>)}</div>}</>}
           {mode !== 'reset' && <Field label="Email address" type="email" value={form.email} onChange={(value) => setForm({ ...form, email: value })} required />}
           {!['forgot'].includes(mode) && <label className="field password-field">{mode === 'reset' ? 'New password' : 'Password'}<span className="password-input-wrap"><input type={passwordVisible ? 'text' : 'password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} required minLength={mode === 'register' || mode === 'reset' ? 12 : 1} /><button type="button" className="password-toggle" onClick={() => setPasswordVisible((value) => !value)} aria-label={passwordVisible ? 'Hide password' : 'Show password'} aria-pressed={passwordVisible}>{passwordVisible ? <EyeOff size={17} /> : <Eye size={17} />}</button></span></label>}
           {error && <p className="form-error">{error}</p>}{notice && <p className="form-note">{notice}</p>}
@@ -245,7 +266,7 @@ function RiverDischargeChart({ rows }) {
 
 export default function App() {
   const tokenRef = useRef(null);
-  const pageRef = useRef('Dashboard');
+  const pageRef = useRef('Home');
   const refreshPromiseRef = useRef(null);
   const locationResolveRef = useRef(0);
   const postSetupPageRef = useRef('My profile');
@@ -263,7 +284,7 @@ export default function App() {
   const [guestAuthOpen, setGuestAuthOpen] = useState(false);
   const [guestAuthMode, setGuestAuthMode] = useState('login');
   const [guestAuthReason, setGuestAuthReason] = useState('');
-  const [page, setPageState] = useState('Dashboard');
+  const [page, setPageState] = useState('Home');
   const [menuOpen, setMenuOpen] = useState(false);
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
@@ -273,6 +294,7 @@ export default function App() {
   const [identityReview, setIdentityReview] = useState(null);
   const [identityNotes, setIdentityNotes] = useState('');
   const [identityBusy, setIdentityBusy] = useState(false);
+  const [reportBusy, setReportBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -324,11 +346,14 @@ export default function App() {
     : portalKey === 'administration' && user?.role === 'SUPER_ADMIN'
       ? [...PORTAL_NAV.administration, { page: 'Agriculture & livestock', label: 'Agriculture & livestock', icon: Leaf }, { page: 'API Management', label: 'API management', icon: Globe2 }]
       : PORTAL_NAV[portalKey];
-  const administrationNav = user?.role === 'SUPER_ADMIN'
-    ? [...portalNav, { page: 'Access Management', label: 'Access management', icon: LockKeyhole }]
-    : portalNav;
+  const administrationNav = [
+    ...(user?.role === 'SUPER_ADMIN' ? [...portalNav,
+      { page: 'Community safety', label: 'Community safety', icon: ShieldAlert },
+      { page: 'Access Management', label: 'Access management', icon: LockKeyhole }] : portalNav),
+    ...(user?.role !== 'SUPER_ADMIN' && user?.identity_status !== 'verified' ? [{ page: 'Identity verification', label: 'Identity verification', icon: LockKeyhole }] : []),
+  ];
   const mobileNavItems = user?.role === 'SUPER_ADMIN'
-    ? ['Dashboard', 'Administration', 'API Management', 'Research'].map((target) => administrationNav.find((item) => item.page === target)).filter(Boolean)
+    ? ['Home', 'Administration', 'Community safety', 'API Management'].map((target) => administrationNav.find((item) => item.page === target)).filter(Boolean)
     : administrationNav.slice(0, 4);
   const activeNavItem = administrationNav.find((item) => item.page === page);
   const commandMatches = administrationNav.filter((item) => !commandQuery.trim() || `${item.label} ${item.page}`.toLowerCase().includes(commandQuery.trim().toLowerCase())).slice(0, 6);
@@ -364,7 +389,7 @@ export default function App() {
     return refreshPromiseRef.current;
   }
 
-  function requestGuestAuth(destination = 'Dashboard', reason = '', mode = 'login') {
+  function requestGuestAuth(destination = 'Home', reason = '', mode = 'login') {
     if (destination) sessionStorage.setItem('fg-return-to', destination);
     setGuestAuthReason(reason);
     setGuestAuthMode(mode);
@@ -376,8 +401,9 @@ export default function App() {
     sessionStorage.removeItem('fg-return-to');
     setSession(data);
     const known = [...PORTAL_NAV.public, ...PORTAL_NAV.operations, ...PORTAL_NAV.administration,
-      { page: 'Agriculture & livestock' }, { page: 'API Management' }, { page: 'Access Management' }].map((item) => item.page);
-    const nextPage = destination && known.includes(destination) ? destination : 'Dashboard';
+      { page: 'Agriculture & livestock' }, { page: 'API Management' }, { page: 'Access Management' },
+      { page: 'Community safety' }].map((item) => item.page);
+    const nextPage = destination && known.includes(destination) ? destination : 'Home';
     postSetupPageRef.current = data.user?.profile_complete ? 'My profile' : nextPage;
     setPage(nextPage);
     setGuestAuthOpen(false);
@@ -415,7 +441,7 @@ export default function App() {
   }
 
   async function loadWorkspace() {
-    if (!tokenRef.current || !user?.profile_complete) return;
+    if (!tokenRef.current || !user?.profile_complete || !user?.username || user?.account_status !== 'active') return;
     const initialLoad = !initialWorkspaceLoadedRef.current;
     if (initialLoad) setWorkspaceLoading(true);
     try {
@@ -463,8 +489,8 @@ export default function App() {
       window.history.replaceState({ ...(window.history.state || {}), fgApp: 'floodgate', fgPage: pageRef.current }, '', window.location.href);
     }
     const restorePage = (event) => {
-      const target = event.state?.fgApp === 'floodgate' ? event.state.fgPage : 'Dashboard';
-      pageRef.current = target || 'Dashboard';
+      const target = event.state?.fgApp === 'floodgate' ? event.state.fgPage : 'Home';
+      pageRef.current = target || 'Home';
       setPageState(pageRef.current);
       setMenuOpen(false);
     };
@@ -477,7 +503,7 @@ export default function App() {
     api('/api/v1/auth/me').then(setUser).catch(() => {});
   }, [page, user?.id]);
 
-  useEffect(() => { if (token && user?.profile_complete) loadWorkspace(); }, [token, user?.profile_complete]);
+  useEffect(() => { if (token && user?.profile_complete && user?.username && user?.account_status === 'active') loadWorkspace(); }, [token, user?.profile_complete, user?.username, user?.account_status]);
   useEffect(() => {
     let active = true;
     let objectUrl = '';
@@ -569,7 +595,16 @@ export default function App() {
   async function signOut() {
     try { await api('/api/v1/auth/logout', { method: 'POST' }); } catch { /* local sign-out still clears the session */ }
     autoWeatherRefreshesRef.current.clear(); autoRiverRefreshesRef.current.clear();
-    tokenRef.current = null; setToken(null); setUser(null); setLocations([]); setWeather(null); setPage('Dashboard');
+    tokenRef.current = null; setToken(null); setUser(null); setLocations([]); setWeather(null); setPage('Home');
+  }
+  async function deactivateAccount() {
+    if (!window.confirm('Deactivate your FLOOD GATE account? Your profile and posts will be hidden until you sign in and reactivate.')) return;
+    try {
+      await api('/api/v1/auth/deactivate', { method: 'POST' });
+      await signOut();
+    } catch (reason) {
+      showError(reason.message);
+    }
   }
   function flash(message) { setNotice(message); setError(''); window.setTimeout(() => setNotice(''), 5500); }
   function showError(message) { setError(message); setNotice(''); }
@@ -799,6 +834,21 @@ export default function App() {
     } catch (err) { showError(err.message); }
   }
 
+  async function downloadOperationsReport() {
+    setReportBusy(true);
+    try {
+      const blob = await api('/api/v1/admin/reports/operations.pdf', { responseType: 'blob' });
+      const href = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = `flood-gate-operations-${new Date().toISOString().slice(0, 10)}.pdf`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+      flash('PDF generated from current stored operations, provider, warning and model-governance records.');
+    } catch (err) { showError(err.message); }
+    finally { setReportBusy(false); }
+  }
+
   async function loadResearch() {
     if (!['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user?.role)) return;
     try {
@@ -847,7 +897,7 @@ export default function App() {
   useEffect(() => { if (token && isMonitor) loadAdmin(); }, [token, user?.role]);
   useEffect(() => {
     if (user && !administrationNav.some((item) => item.page === page)) {
-      setPage('Dashboard');
+      setPage('Home');
       setMenuOpen(false);
     }
   }, [user?.role, page]);
@@ -890,6 +940,11 @@ export default function App() {
 
   async function submitIdentityReview(status) {
     if (!identityReview) return;
+    const selfieHasConsent = Boolean(identityReview.documents.selfie_image && identityReview.documents.selfie_consent_at);
+    if (status === 'verified' && !selfieHasConsent) {
+      showError('This submission has no consented selfie. Ask the account holder to submit updated identity evidence first.');
+      return;
+    }
     setIdentityBusy(true);
     try {
       const updated = await api(`/api/v1/admin/users/${identityReview.user.id}/identity-review`, {
@@ -910,13 +965,19 @@ export default function App() {
     return <><GuestExperience onRequestAuth={requestGuestAuth} theme={theme} setTheme={setTheme} />{guestAuthOpen && <AuthScreen modal initialMode={guestAuthMode} notice={guestAuthReason} onClose={() => setGuestAuthOpen(false)} onAuthenticated={finishGuestAuth} theme={theme} setTheme={setTheme} />}</>;
   }
 
-  if (!user.profile_complete) return <AccountSetup user={user} api={api} theme={theme} setTheme={setTheme} onComplete={(updated) => { setUser(updated); setPage(postSetupPageRef.current); postSetupPageRef.current = 'My profile'; flash(updated.role === 'SUPER_ADMIN' ? 'Profile complete. Your Super Admin role is verified; ID upload was not required.' : 'Profile submitted. Your identity review is pending.'); }} />;
+  if (user.account_status && user.account_status !== 'active') return <AccountRestriction api={api} user={user} onUpdated={setUser} onSignOut={signOut} />;
+  if (!user.profile_complete || page === 'Identity verification') return <AccountSetup user={user} api={api} theme={theme} setTheme={setTheme} isResubmission={user.profile_complete} onCancel={user.profile_complete ? () => setPage('My profile') : undefined} onComplete={(updated) => { setUser(updated); setPage(postSetupPageRef.current); postSetupPageRef.current = 'My profile'; flash(updated.role === 'SUPER_ADMIN' ? 'Profile complete. Your Super Admin role is verified; ID upload was not required.' : 'Identity evidence submitted. Administrator review is pending.'); }} />;
+  if (!user.username) return <UsernameSetup api={api} user={user} onComplete={(updated) => { setUser(updated); setPage('Home'); flash(`You are now @${updated.username}.`); }} />;
   if (workspaceLoading) return <div className={`loading-screen theme-${theme}`} aria-label="Loading FLOOD GATE records"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><div className="loading-skeleton-shell"><span /><span /><span /></div><div className="loading-skeleton-grid"><span /><span /><span /></div></div>;
 
   let content;
-  if (page === 'My profile') {
+  if (page === 'Home') content = <SocialHome api={api} user={user} flash={flash} showError={showError} onRequestAuth={requestGuestAuth} />;
+  else if (page === 'Community safety') content = user.role === 'SUPER_ADMIN'
+    ? <CommunitySafety api={api} flash={flash} showError={showError} />
+    : <section className="panel"><Empty title="Access denied" body="Community moderation is restricted to Super Admins." /></section>;
+  else if (page === 'My profile') {
     const roleVerified = user.role === 'SUPER_ADMIN';
-    content = <div className="profile-workspace"><div className="command-heading"><div><span className="command-eyebrow"><i /> ACCOUNT AND VERIFICATION</span><h1>My profile</h1><p>Update your contact details and account information.</p></div></div><section className="panel profile-id-card"><div className="profile-photo">{pictureUrl ? <img src={pictureUrl} alt={`${user.full_name} profile`} /> : <span>{user.full_name.slice(0, 1).toUpperCase()}</span>}</div><div className="profile-id-details"><span className="profile-card-kicker">FLOOD GATE ACCOUNT</span><h2 className="profile-name"><VerifiedName name={user.full_name} identityStatus={user.identity_status} /></h2><p>{user.email}</p><div className="profile-card-fields"><div><small>PHONE / WHATSAPP TARGET</small><b>{user.phone_number || 'Not added'}</b><span>{user.phone_verified ? 'Verified number' : 'Phone verification required before messaging'}</span>{!user.phone_verified && <button className="text-button" onClick={() => setPage('Alerts')}>Verify phone and manage WhatsApp alerts</button>}</div><div><small>IDENTITY STATUS</small><b className={`identity-status ${user.identity_status}`}>{roleVerified ? 'Verified by Super Admin role' : (user.identity_status || 'not submitted').replaceAll('_', ' ')}</b><span>{roleVerified ? 'Privileged platform role; document upload is waived.' : 'Identity documents are reviewed by an authorized administrator.'}</span></div></div></div><label className="profile-picture-change">{pictureUrl ? 'Change picture' : 'Add profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadProfilePicture(event.target.files?.[0])} /></label></section><section className="panel profile-edit-panel"><div className="section-heading compact"><div><h3>Edit profile</h3><p>Changes save to your account immediately. Changing your phone number turns off SMS and WhatsApp alerts until you verify it again.</p></div></div><form className="form-grid profile-edit-form" onSubmit={saveProfile}><label className="field">Full name<input type="text" minLength="2" maxLength="160" autoComplete="name" required value={profileDraft.full_name} onChange={(event) => setProfileDraft((draft) => ({ ...draft, full_name: event.target.value }))} /></label><label className="field">Phone number<input type="tel" inputMode="tel" autoComplete="tel" placeholder="+254712345678" pattern="\+[1-9][0-9]{7,14}" value={profileDraft.phone_number} onChange={(event) => setProfileDraft((draft) => ({ ...draft, phone_number: event.target.value }))} /><small>Use international format. Leave blank to remove the saved number.</small></label><p className="muted full-span">Email address: {user.email}. Email changes require a separate address verification flow.</p><button className="primary form-submit" disabled={profileSaving || profileDraft.full_name.trim().length < 2}>{profileSaving ? 'Saving…' : 'Save profile changes'}</button></form></section>{!roleVerified && <section className="panel profile-security-note"><LockKeyhole size={17} /><p>Your national ID number and document images are kept in a separate encrypted record and are not included in this profile view. Contact an administrator if you need to replace submitted identity documents.</p></section>}</div>;
+    content = <div className="profile-workspace"><div className="command-heading"><div><span className="command-eyebrow"><i /> ACCOUNT AND VERIFICATION</span><h1>My profile</h1><p>Update your contact details and account information.</p></div></div><section className="panel profile-id-card"><div className="profile-photo">{pictureUrl ? <img src={pictureUrl} alt={`${user.full_name} profile`} /> : <span>{user.full_name.slice(0, 1).toUpperCase()}</span>}</div><div className="profile-id-details"><span className="profile-card-kicker">FLOOD GATE ACCOUNT</span><h2 className="profile-name"><VerifiedName name={user.full_name} identityStatus={user.identity_status} /></h2><p>{user.email}</p><div className="profile-card-fields"><div><small>PHONE / WHATSAPP TARGET</small><b>{user.phone_number || 'Not added'}</b><span>{user.phone_verified ? 'Verified number' : 'Phone verification required before messaging'}</span>{!user.phone_verified && <button className="text-button" onClick={() => setPage('Alerts')}>Verify phone and manage WhatsApp alerts</button>}</div><div><small>IDENTITY STATUS</small><b className={`identity-status ${user.identity_status}`}>{roleVerified ? 'Verified by Super Admin role' : (user.identity_status || 'not submitted').replaceAll('_', ' ')}</b><span>{roleVerified ? 'Privileged platform role; document upload is waived.' : 'Identity documents are reviewed by an authorized administrator.'}</span></div></div></div><label className="profile-picture-change">{pictureUrl ? 'Change picture' : 'Add profile picture'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadProfilePicture(event.target.files?.[0])} /></label></section><section className="panel profile-edit-panel"><div className="section-heading compact"><div><h3>Edit profile</h3><p>Changes save to your account immediately. Changing your phone number turns off SMS and WhatsApp alerts until you verify it again.</p></div></div><form className="form-grid profile-edit-form" onSubmit={saveProfile}><label className="field">Full name<input type="text" minLength="2" maxLength="160" autoComplete="name" required value={profileDraft.full_name} onChange={(event) => setProfileDraft((draft) => ({ ...draft, full_name: event.target.value }))} /></label><label className="field">Phone number<input type="tel" inputMode="tel" autoComplete="tel" placeholder="+254712345678" pattern="\+[1-9][0-9]{7,14}" value={profileDraft.phone_number} onChange={(event) => setProfileDraft((draft) => ({ ...draft, phone_number: event.target.value }))} /><small>Use international format. Leave blank to remove the saved number.</small></label><p className="muted full-span">Email address: {user.email}. Email changes require a separate address verification flow.</p><button className="primary form-submit" disabled={profileSaving || profileDraft.full_name.trim().length < 2}>{profileSaving ? 'Saving…' : 'Save profile changes'}</button></form></section>{!roleVerified && <section className="panel profile-deactivation"><div><h3>Deactivate account</h3><p>Your profile and posts will be hidden. You can sign in later and reactivate the same account.</p></div><button className="danger-button" onClick={deactivateAccount}>Deactivate my account</button></section>}{!roleVerified && <section className="panel profile-security-note"><LockKeyhole size={17} /><p>Your national ID number and document images are kept in a separate encrypted record and are not included in this profile view. Contact an administrator if you need to replace submitted identity documents.</p></section>}</div>;
   } else if (page === 'Dashboard' && portalKey === 'public') {
     const latestDischarge = riverDischarge?.series?.at(-1)?.discharge_m3s;
     const current = weather?.current || {};
@@ -1111,7 +1172,13 @@ export default function App() {
       <button className="primary form-submit" disabled={busy}>{busy && <i className="button-spinner" />}Save access policy</button>
     </form></section>
   </> : <section className="panel"><Empty title="Access denied" body="Only the Super Admin can configure public guest access." /></section>;
+  else if (page === 'Operations report') content = isMonitor ? <>
+    <SectionHeading eyebrow="SYSTEM REPORTING" title="Operations report" detail="Generate a private PDF from current records in this deployment. It shows source health, warnings, saved data counts, and the actual model governance status." />
+    <section className="panel report-download-panel"><div><span className="profile-card-kicker">CURRENT DATABASE SNAPSHOT</span><h3>Download the operations PDF</h3><p>The report records provider retrieval state, active locations, forecasts, GloFAS series, submitted community observations, warnings, research datasets and registered model candidates. It states clearly that no validated flood-event model is deployed.</p><p className="muted">The PDF contains no account names, phone numbers, ID documents or exact user locations. Each download is recorded in the administrative audit log.</p></div><button className="primary" disabled={reportBusy} onClick={downloadOperationsReport}>{reportBusy ? <i className="button-spinner" /> : <Download size={15} />}{reportBusy ? 'Preparing PDF…' : 'Download PDF report'}</button></section>
+    <section className="panel model-availability-note"><h3>Model status in this report</h3><p className="muted">A report can include live provider data and a true registry status. It cannot turn forecast products, community reports, or an unreviewed research candidate into labeled flood-event evidence.</p><button className="secondary" onClick={() => setPage('Research')}>Open model governance</button></section>
+  </> : <section className="panel"><Empty title="Access denied" body="The operations report is limited to monitoring officers and administrators." /></section>;
   else if (page === 'Research') content = <>
+    <section className="panel research-source-guide"><div><span className="profile-card-kicker">REAL DATA SOURCES · NOT TRAINING LABELS BY THEMSELVES</span><h3>Source material to evaluate and register</h3><p>These official sources can improve research inputs. FLOOD GATE has not downloaded or registered them as training datasets.</p></div><div className="research-source-grid"><article><b>Sen1Floods11</b><p>Hand-labelled satellite flood extent examples. Useful for a separate inundation mapping study; not a ready-made 24-hour Kenya event forecast table.</p><a href="https://github.com/cloudtostreet/Sen1Floods11" target="_blank" rel="noreferrer">Open source dataset</a></article><article><b>CHIRPS rainfall</b><p>Historical rainfall estimates can supply rainfall features. Rainfall does not prove that flooding occurred.</p><a href="https://www.chc.ucsb.edu/data/chirps" target="_blank" rel="noreferrer">Open Climate Hazards Center</a></article><article><b>Copernicus GloFAS</b><p>River forecast and monitoring products provide modeled discharge context. They are not local gauge observations or independent event labels.</p><a href="https://global-flood.emergency.copernicus.eu/general-information/data-and-services/" target="_blank" rel="noreferrer">Open GloFAS data access</a></article></div></section>
     <SectionHeading eyebrow="RESEARCH WORKSPACE" title="Data and model evaluation" detail="The repository includes a provenance-gated research training pipeline. A connected AI provider key does not train the flood model; no sourced flood-event dataset or validated production model is currently configured." right={['SUPER_ADMIN', 'ADMIN', 'RESEARCHER'].includes(user.role) && <button className="secondary" onClick={loadResearch}><RefreshCw size={15} /> Refresh research</button>} />
     <div className="stats-grid"><Stat icon={Gauge} label="Flood-event model" value="Not trained" foot="No sourced, labeled flood dataset registered" /><Stat icon={CloudRain} label="Stored forecast locations" value={locations.length} foot="User-owned subscriptions" /><Stat icon={Waves} label="Available community reports" value={observations.length} foot="Unverified reports, not flood labels" /><Stat icon={ShieldAlert} label="Operational prediction" value="Disabled" foot="Warnings require human approval" /></div>
     <section className="panel model-availability-note"><div><h3>Flood classifier and AI services have different status</h3><p className="muted">A connected Gemini or compatible AI key powers the crop, livestock and farm advisory services. The flood-event classifier shown here needs its own sourced, labeled flood dataset and a trained candidate. A provider key alone cannot create that model or make warnings available.</p></div>{user.role === 'SUPER_ADMIN' && <div className="button-row"><button className="secondary" onClick={() => setPage('Agriculture & livestock')}>View AI service status</button><button className="secondary" onClick={() => setPage('API Management')}>Manage provider key</button></div>}</section>
@@ -1150,7 +1217,7 @@ export default function App() {
       <div className="page-container">{notice && <div className="toast success" role="status">{notice}<button onClick={() => setNotice('')}><X size={15} /></button></div>}{error && <div className="toast failure" role="alert">{error}<button onClick={() => setError('')}><X size={15} /></button></div>}{content}<footer className="app-footer">FLOOD GATE · Provider source and data freshness are shown with environmental information. Follow official emergency authority directions.</footer></div>
     </main>
     <nav className="mobile-module-nav" aria-label="Primary modules">{mobileNavItems.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={page === targetPage ? 'active' : ''} onClick={() => { setPage(targetPage); setMenuOpen(false); }} aria-current={page === targetPage ? 'page' : undefined}><Icon size={18} /><span>{targetPage === 'API Management' ? 'APIs' : label}</span></button>)}<button onClick={() => setMenuOpen(true)} aria-label="Open all modules"><MoreHorizontal size={19} /><span>More</span></button></nav>
-    {identityReview && <div className="identity-dialog-backdrop" role="presentation" onMouseDown={() => setIdentityReview(null)}><section className="identity-review-dialog" role="dialog" aria-modal="true" aria-labelledby="identity-dialog-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="profile-card-kicker">PRIVATE IDENTITY REVIEW</span><h2 id="identity-dialog-title"><VerifiedName name={identityReview.user.full_name} identityStatus={identityReview.user.identity_status} /></h2><p>{identityReview.user.email} · ID {identityReview.documents.national_id_number}</p></div><button className="icon-button" aria-label="Close identity review" onClick={() => setIdentityReview(null)}><X size={17} /></button></header><div className="identity-review-images">{[['Front of national ID', identityReview.documents.front_image], ['Back of national ID', identityReview.documents.back_image]].map(([label, image]) => <figure key={label}><img src={`data:${image.mime_type};base64,${image.data_base64}`} alt={label} /><figcaption>{label}</figcaption></figure>)}</div><label className="field">Review note<textarea rows="2" maxLength="1000" value={identityNotes} onChange={(event) => setIdentityNotes(event.target.value)} placeholder="Required when rejecting; otherwise optional." /></label><footer><span>Document access and decision are recorded in the audit log.</span><div><button className="secondary" disabled={identityBusy || !identityNotes.trim()} onClick={() => submitIdentityReview('rejected')}>Reject</button><button className="primary" disabled={identityBusy} onClick={() => submitIdentityReview('verified')}>Mark verified</button></div></footer></section></div>}
+    {identityReview && <div className="identity-dialog-backdrop" role="presentation" onMouseDown={() => setIdentityReview(null)}><section className="identity-review-dialog" role="dialog" aria-modal="true" aria-labelledby="identity-dialog-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="profile-card-kicker">PRIVATE IDENTITY REVIEW</span><h2 id="identity-dialog-title"><VerifiedName name={identityReview.user.full_name} identityStatus={identityReview.user.identity_status} /></h2><p>{identityReview.user.email} · ID {identityReview.documents.national_id_number}</p></div><button className="icon-button" aria-label="Close identity review" onClick={() => setIdentityReview(null)}><X size={17} /></button></header><div className="identity-review-images">{[['Front of national ID', identityReview.documents.front_image], ['Back of national ID', identityReview.documents.back_image], ...(identityReview.documents.selfie_image ? [['Captured identity selfie', identityReview.documents.selfie_image]] : [])].map(([label, image]) => <figure key={label}><img src={`data:${image.mime_type};base64,${image.data_base64}`} alt={label} /><figcaption>{label}{label === 'Captured identity selfie' && identityReview.documents.selfie_received_at ? ` · received ${formatDate(identityReview.documents.selfie_received_at)}` : ''}</figcaption></figure>)}</div>{!identityReview.documents.selfie_image && <p className="notice-line">This older identity submission has no selfie. It was received before live selfie capture was added.</p>}<p className="muted">Compare the selfie to the ID photo manually. The system does not perform automated face matching or liveness detection.</p><label className="field">Review note<textarea rows="2" maxLength="1000" value={identityNotes} onChange={(event) => setIdentityNotes(event.target.value)} placeholder="Required when rejecting; otherwise optional." /></label><footer><span>Document access and decision are recorded in the audit log.</span><div><button className="secondary" disabled={identityBusy || !identityNotes.trim()} onClick={() => submitIdentityReview('rejected')}>Reject</button><button className="primary" disabled={identityBusy} onClick={() => submitIdentityReview('verified')}>Mark verified</button></div></footer></section></div>}
   </div>;
 }
 

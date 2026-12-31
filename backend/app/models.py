@@ -21,6 +21,11 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     full_name: Mapped[str] = mapped_column(String(160))
+    username: Mapped[str | None] = mapped_column(String(24), unique=True, index=True, nullable=True)
+    bio: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    account_status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    suspended_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_private: Mapped[bool] = mapped_column(Boolean, default=False)
     password_hash: Mapped[str] = mapped_column(String(512))
     role: Mapped[str] = mapped_column(String(32), default="RESIDENT", index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -57,6 +62,10 @@ class IdentityVerification(Base):
     front_image_mime_type: Mapped[str] = mapped_column(String(80))
     back_image_ciphertext: Mapped[str] = mapped_column(Text)
     back_image_mime_type: Mapped[str] = mapped_column(String(80))
+    selfie_image_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    selfie_image_mime_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    selfie_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    selfie_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
     reviewer_notes: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -562,3 +571,140 @@ class GuestAccessPolicy(Base):
     session_minutes: Mapped[int] = mapped_column(Integer, default=240)
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SocialPost(Base):
+    __tablename__ = "social_posts"
+    __table_args__ = (Index("ix_social_posts_public_created", "is_hidden", "created_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    caption: Mapped[str] = mapped_column(String(2200), default="")
+    media_kind: Mapped[str] = mapped_column(String(12))
+    media_mime_type: Mapped[str] = mapped_column(String(80))
+    media_data: Mapped[bytes] = mapped_column(LargeBinary)
+    media_bytes: Mapped[int] = mapped_column(Integer)
+    is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    moderation_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class SocialComment(Base):
+    __tablename__ = "social_comments"
+    __table_args__ = (Index("ix_social_comments_post_created", "post_id", "created_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("social_posts.id", ondelete="CASCADE"), index=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("social_comments.id", ondelete="CASCADE"), nullable=True)
+    body: Mapped[str] = mapped_column(String(1200))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class SocialStory(Base):
+    __tablename__ = "social_stories"
+    __table_args__ = (Index("ix_social_stories_expires", "expires_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    caption: Mapped[str] = mapped_column(String(500), default="")
+    media_kind: Mapped[str] = mapped_column(String(12))
+    media_mime_type: Mapped[str] = mapped_column(String(80))
+    media_data: Mapped[bytes] = mapped_column(LargeBinary)
+    media_bytes: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class SocialFollow(Base):
+    __tablename__ = "social_follows"
+    __table_args__ = (UniqueConstraint("follower_id", "followed_id", name="uq_social_follow_pair"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    follower_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    followed_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SocialBlock(Base):
+    __tablename__ = "social_blocks"
+    __table_args__ = (UniqueConstraint("blocker_id", "blocked_id", name="uq_social_block_pair"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    blocker_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    blocked_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SocialLike(Base):
+    __tablename__ = "social_likes"
+    __table_args__ = (UniqueConstraint("post_id", "user_id", name="uq_social_like_user"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("social_posts.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AnonymousSocialLike(Base):
+    __tablename__ = "anonymous_social_likes"
+    __table_args__ = (UniqueConstraint("post_id", "visitor_hash", name="uq_social_like_visitor"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("social_posts.id", ondelete="CASCADE"), index=True)
+    visitor_hash: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SocialConversation(Base):
+    __tablename__ = "social_conversations"
+    __table_args__ = (UniqueConstraint("user_low_id", "user_high_id", name="uq_social_conversation_pair"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_low_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_high_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SocialMessage(Base):
+    __tablename__ = "social_messages"
+    __table_args__ = (Index("ix_social_messages_conversation_created", "conversation_id", "created_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("social_conversations.id", ondelete="CASCADE"), index=True)
+    sender_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    body: Mapped[str] = mapped_column(String(4000))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SocialContentReport(Base):
+    __tablename__ = "social_content_reports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    reporter_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    post_id: Mapped[int | None] = mapped_column(ForeignKey("social_posts.id", ondelete="CASCADE"), nullable=True, index=True)
+    reported_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    reason: Mapped[str] = mapped_column(String(40), index=True)
+    details: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="open", index=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class SocialModerationAction(Base):
+    __tablename__ = "social_moderation_actions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    target_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    moderator_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), index=True)
+    report_id: Mapped[int | None] = mapped_column(ForeignKey("social_content_reports.id", ondelete="SET NULL"), nullable=True)
+    action: Mapped[str] = mapped_column(String(24), index=True)
+    reason: Mapped[str] = mapped_column(String(1000))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class SocialModerationAppeal(Base):
+    __tablename__ = "social_moderation_appeals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    action_id: Mapped[int | None] = mapped_column(ForeignKey("social_moderation_actions.id", ondelete="SET NULL"), nullable=True)
+    message: Mapped[str] = mapped_column(String(2000))
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewer_note: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
