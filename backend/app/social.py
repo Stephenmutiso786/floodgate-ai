@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 import secrets
 from datetime import timedelta, timezone
 from typing import Any
@@ -17,7 +19,7 @@ from app.limiter import enforce_rate_limit
 from app.models import (AnonymousSocialLike, AuditLog, SocialBlock, SocialComment,
                         SocialContentReport, SocialConversation, SocialFollow, SocialLike,
                         SocialMessage, SocialModerationAction, SocialModerationAppeal,
-                        SocialImpersonationSession, SocialPost, SocialStory,
+                        SocialImpersonationSession, SocialPost, SocialPostTag, SocialStory,
                         User, UserProfileImage, utcnow)
 from app.schemas import (SocialAppealReview, SocialCommentCreate, SocialMessageCreate,
                          SocialModerationActionCreate, SocialModerationAppealCreate,
@@ -25,7 +27,8 @@ from app.schemas import (SocialAppealReview, SocialCommentCreate, SocialMessageC
                          SocialImpersonationCreate)
 from app.security import (bearer, get_current_user as platform_current_user,
                           get_authenticated_user, opaque_hash, require_roles)
-from app.social_media import (MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, prepare_social_media)
+from app.social_media import (MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES,
+                              PHOTO_FILTERS, PHOTO_THEMES, prepare_social_media)
 
 router = APIRouter(prefix="/api/v1/social", tags=["community-home"])
 
@@ -83,6 +86,19 @@ GUIDELINE_SECTIONS = [
 ]
 GUIDELINES = [rule for section in GUIDELINE_SECTIONS for rule in section["rules"]]
 GUIDELINES_UPDATED_AT = "2026-12-31"
+POST_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_]{3,24})")
+POST_AUDIO_TYPES = {
+    "audio/mpeg": "audio/mpeg",
+    "audio/mp3": "audio/mpeg",
+    "audio/mp4": "audio/mp4",
+    "audio/x-m4a": "audio/mp4",
+    "audio/m4a": "audio/mp4",
+    "audio/aac": "audio/aac",
+    "audio/ogg": "audio/ogg",
+    "audio/wav": "audio/wav",
+    "audio/x-wav": "audio/wav",
+    "audio/webm": "audio/webm",
+}
 GUIDELINES_MODERATION_NOTE = (
     "Reports are reviewed by people. This release does not claim automated nudity or copyright detection. "
     "Community posts and model forecasts are not official emergency alerts."
@@ -208,8 +224,27 @@ def _post_public(db: Session, post: SocialPost, viewer: User | None,
     author_card = _user_card(author)
     author_card["following_me"] = bool(relationship and relationship.status == "active")
     author_card["follow_pending"] = bool(relationship and relationship.status == "pending")
+    tagged_users: list[dict[str, Any]] = []
+    mentions: list[dict[str, Any]] = []
+    tag_rows = db.scalars(select(SocialPostTag).where(
+        SocialPostTag.post_id == post.id).order_by(SocialPostTag.created_at.asc())).all()
+    for tag_row in tag_rows:
+        tagged_user = db.get(User, tag_row.user_id)
+        if not tagged_user or not tagged_user.is_active or tagged_user.account_status != "active" or \
+                not _can_view_private(db, tagged_user, viewer) or \
+                viewer and _blocked_between(db, viewer.id, tagged_user.id):
+            continue
+        card = _user_card(tagged_user)
+        if tag_row.tag_type == "mention":
+            mentions.append(card)
+        elif tag_row.tag_type == "tag":
+            tagged_users.append(card)
     return {"id": post.id, "caption": post.caption, "media_kind": post.media_kind,
             "media_mime_type": post.media_mime_type, "media_bytes": post.media_bytes,
+            "photo_filter": post.photo_filter, "photo_theme": post.photo_theme,
+            "audio_title": post.audio_title,
+            "audio_url": f"/api/v1/social/posts/{post.id}/audio" if post.audio_mime_type else None,
+            "mentions": mentions, "tagged_users": tagged_users,
             "author": author_card, "likes": likes, "comments": comments,
             "liked_by_me": liked, "created_at": post.created_at,
             "media_url": f"/api/v1/social/posts/{post.id}/media"}
@@ -239,6 +274,73 @@ async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
     if not data:
         raise HTTPException(status_code=422, detail="Choose a non-empty media file.")
     return data
+
+
+async def _read_post_audio(file: UploadFile) -> tuple[bytes, str]:
+    claimed_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    mime_type = POST_AUDIO_TYPES.get(claimed_type)
+    if not mime_type:
+        raise HTTPException(status_code=415, detail="Choose an MP3, M4A, AAC, OGG, WAV, or WebM audio track.")
+    data = await _read_upload(file, MAX_AUDIO_BYTES)
+    signatures = {
+        "audio/mpeg": data.startswith(b"ID3") or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0),
+        "audio/mp4": b"ftyp" in data[:32],
+        "audio/aac": len(data) > 1 and data[0] == 0xFF and data[1] & 0xF6 == 0xF0,
+        "audio/ogg": data.startswith(b"OggS"),
+        "audio/wav": data.startswith(b"RIFF") and data[8:12] == b"WAVE",
+        "audio/webm": data.startswith(b"\x1a\x45\xdf\xa3"),
+    }
+    if not signatures.get(mime_type, False):
+        raise HTTPException(status_code=415, detail="The soundtrack file does not match its selected audio format.")
+    return data, mime_type
+
+
+def _post_tag_targets(db: Session, author: User, caption: str,
+                      tagged_usernames_json: str) -> list[tuple[User, str]]:
+    try:
+        requested_tags = json.loads(tagged_usernames_json or "[]")
+    except (TypeError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=422, detail="The tagged people list is invalid.") from error
+    if not isinstance(requested_tags, list) or len(requested_tags) > 10:
+        raise HTTPException(status_code=422, detail="You can tag up to 10 people on a post.")
+    normalized_tags: list[str] = []
+    for username in requested_tags:
+        if not isinstance(username, str):
+            raise HTTPException(status_code=422, detail="Choose people from the account suggestions.")
+        normalized = username.strip().lstrip("@").lower()
+        if not re.fullmatch(r"[a-z0-9_]{3,24}", normalized):
+            raise HTTPException(status_code=422, detail="Choose people from the account suggestions.")
+        if normalized not in normalized_tags:
+            normalized_tags.append(normalized)
+
+    mentioned_names = list(dict.fromkeys(match.lower() for match in POST_MENTION_RE.findall(caption)))[:10]
+    wanted = set(normalized_tags) | set(mentioned_names)
+    if not wanted:
+        return []
+    targets = db.scalars(select(User).where(
+        func.lower(User.username).in_(wanted), User.is_active.is_(True),
+        User.account_status == "active")).all()
+    by_username = {target.username.lower(): target for target in targets if target.username}
+    missing_explicit = [name for name in normalized_tags if name not in by_username]
+    if missing_explicit:
+        raise HTTPException(status_code=422, detail="One or more tagged accounts are unavailable.")
+    resolved: dict[tuple[int, str], User] = {}
+    for username in normalized_tags:
+        target = by_username[username]
+        if target.id == author.id:
+            continue
+        if _blocked_between(db, author.id, target.id):
+            raise HTTPException(status_code=422, detail="A blocked account cannot be tagged in this post.")
+        if not _can_view_private(db, target, author):
+            raise HTTPException(status_code=422, detail="Follow and receive approval from a private account before tagging it.")
+        resolved[(target.id, "tag")] = target
+    for username in mentioned_names:
+        target = by_username.get(username)
+        if not target or target.id == author.id or _blocked_between(db, author.id, target.id) or \
+                not _can_view_private(db, target, author):
+            continue
+        resolved[(target.id, "mention")] = target
+    return [(target, tag_type) for (_, tag_type), target in resolved.items()]
 
 
 @router.get("/guidelines")
@@ -282,20 +384,44 @@ async def social_feed(request: Request, scope: str = Query(default="for_you", pa
 
 @router.post("/posts", status_code=status.HTTP_201_CREATED)
 async def create_social_post(request: Request, caption: str = Form(default=""), media_kind: str = Form(default="image"),
-                            media: UploadFile = File(...), user: User = Depends(get_current_user),
-                            db: Session = Depends(get_db)):
+                            photo_filter: str = Form(default="original"), photo_theme: str = Form(default="classic"),
+                            tagged_usernames: str = Form(default="[]"), music_title: str = Form(default=""),
+                            music_rights_confirmed: bool = Form(default=False), media: UploadFile = File(...),
+                            music: UploadFile | None = File(default=None),
+                            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     await enforce_rate_limit(request, f"social-post:{user.id}", limit=8, window_seconds=3600)
     if media_kind not in {"image", "video"}:
         raise HTTPException(status_code=422, detail="Choose an image or video post.")
     caption = caption.strip()
     if len(caption) > 2200:
         raise HTTPException(status_code=422, detail="Captions must be 2,200 characters or less.")
+    if photo_filter not in PHOTO_FILTERS or photo_theme not in PHOTO_THEMES:
+        raise HTTPException(status_code=422, detail="Choose an available photo filter and theme.")
+    tag_targets = _post_tag_targets(db, user, caption, tagged_usernames)
+    audio_data = audio_mime = audio_label = None
+    if music:
+        if media_kind != "image":
+            raise HTTPException(status_code=422, detail="Background music can currently be added to photo posts.")
+        if not music_rights_confirmed:
+            raise HTTPException(status_code=422, detail="Confirm that you own or have permission to use this audio.")
+        audio_data, audio_mime = await _read_post_audio(music)
+        audio_label = re.sub(r"[\x00-\x1f\x7f]", "", music_title).strip()[:120]
+        if not audio_label:
+            audio_label = "Original soundtrack"
+    elif music_title.strip():
+        raise HTTPException(status_code=422, detail="Choose an audio file before naming a soundtrack.")
     max_bytes = MAX_IMAGE_BYTES if media_kind == "image" else MAX_VIDEO_BYTES
     raw = await _read_upload(media, max_bytes)
-    processed, mime = prepare_social_media(raw, media.content_type or "", media_kind)
+    processed, mime = prepare_social_media(raw, media.content_type or "", media_kind,
+                                           photo_filter=photo_filter, photo_theme=photo_theme)
     post = SocialPost(author_id=user.id, caption=caption, media_kind=media_kind,
-                      media_mime_type=mime, media_data=processed, media_bytes=len(processed))
+                      media_mime_type=mime, media_data=processed, media_bytes=len(processed),
+                      photo_filter=photo_filter, photo_theme=photo_theme,
+                      audio_data=audio_data, audio_mime_type=audio_mime, audio_title=audio_label)
     db.add(post)
+    db.flush()
+    for tagged_user, tag_type in tag_targets:
+        db.add(SocialPostTag(post_id=post.id, user_id=tagged_user.id, tag_type=tag_type))
     db.commit()
     db.refresh(post)
     return _post_public(db, post, user)
@@ -361,6 +487,17 @@ async def social_post_media(post_id: int, request: Request, viewer: User | None 
         return Response(data[start:end + 1], status_code=206, media_type=post.media_mime_type, headers=headers)
     headers["Content-Length"] = str(len(data))
     return Response(data, media_type=post.media_mime_type, headers=headers)
+
+
+@router.get("/posts/{post_id}/audio")
+async def social_post_audio(post_id: int, viewer: User | None = Depends(optional_user),
+                            db: Session = Depends(get_db)):
+    post = _visible_post_or_404(db, post_id, viewer)
+    if not post.audio_data or post.media_kind != "image":
+        raise HTTPException(status_code=404, detail="This photo does not have a soundtrack.")
+    return Response(post.audio_data, media_type=post.audio_mime_type or "application/octet-stream",
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+                             "Content-Disposition": "inline"})
 
 
 @router.post("/posts/{post_id}/media-token")

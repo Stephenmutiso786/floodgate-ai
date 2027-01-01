@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import (Boolean, Date, DateTime, Float, ForeignKey, Index, Integer,
                         LargeBinary,
                         JSON, String, Text, UniqueConstraint)
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, deferred, mapped_column, relationship
 
 from app.core import Base
 
@@ -30,6 +30,9 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(32), default="RESIDENT", index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Retain the original badge for accounts present when badge applications began.
+    # New registrations default to no badge and need administrator approval.
+    legacy_badge_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     profile_complete: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     identity_status: Mapped[str] = mapped_column(String(24), default="not_submitted", index=True)
     has_profile_picture: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -49,6 +52,8 @@ class User(Base):
 
     @property
     def badge_verified(self) -> bool:
+        if self.role == "SUPER_ADMIN" or self.legacy_badge_verified:
+            return True
         application = self.identity_verification
         return bool(application and application.status == "verified" and
                     application.reviewed_by_id and application.reviewed_at and
@@ -611,9 +616,27 @@ class SocialPost(Base):
     media_mime_type: Mapped[str] = mapped_column(String(80))
     media_data: Mapped[bytes] = mapped_column(LargeBinary)
     media_bytes: Mapped[int] = mapped_column(Integer)
+    photo_filter: Mapped[str] = mapped_column(String(24), default="original")
+    photo_theme: Mapped[str] = mapped_column(String(24), default="classic")
+    audio_data: Mapped[bytes | None] = deferred(mapped_column(LargeBinary, nullable=True))
+    audio_mime_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    audio_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
     is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     moderation_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class SocialPostTag(Base):
+    __tablename__ = "social_post_tags"
+    __table_args__ = (
+        UniqueConstraint("post_id", "user_id", "tag_type", name="uq_social_post_user_tag"),
+        Index("ix_social_post_tags_post_type", "post_id", "tag_type"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("social_posts.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    tag_type: Mapped[str] = mapped_column(String(12), default="tag")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class SocialComment(Base):

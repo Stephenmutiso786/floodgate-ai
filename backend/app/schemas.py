@@ -29,6 +29,7 @@ class UserPublic(BaseModel):
     role: str
     is_active: bool
     is_verified: bool
+    legacy_badge_verified: bool = False
     profile_complete: bool = True
     identity_status: str = "not_submitted"
     badge_verified: bool = False

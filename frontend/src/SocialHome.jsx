@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, BadgeCheck, Camera, CloudRain, Compass, Download, Heart, House, ImagePlus, Inbox, LayoutGrid, LockKeyhole, MessageCircle, MoreHorizontal, Play, Plus, Search, Send, Settings as SettingsIcon, Share2, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowLeft, AtSign, BadgeCheck, Camera, CloudRain, Compass, Download, Heart, House, ImagePlus, Inbox, LayoutGrid, LockKeyhole, MessageCircle, MoreHorizontal, Music2, Play, Plus, Search, Send, Settings as SettingsIcon, Share2, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
 import './social-home.css';
 import './social-feed.css';
 import SocialToolPanel from './SocialToolPanel.jsx';
@@ -27,8 +27,37 @@ async function publicRequest(path, init = {}) {
 
 function createScopedSocialApi(accessToken) {
   return async function scopedApi(path, options = {}) {
-    const { responseType, ...requestOptions } = options;
+    const { responseType, onUploadProgress, ...requestOptions } = options;
     const isFormData = typeof FormData !== 'undefined' && requestOptions.body instanceof FormData;
+    if (isFormData && typeof onUploadProgress === 'function') {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open(requestOptions.method || 'POST', `${API_BASE}${path}`);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader('X-FG-Request', 'web');
+        xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+        Object.entries(requestOptions.headers || {}).forEach(([name, value]) => xhr.setRequestHeader(name, value));
+        xhr.upload.addEventListener('progress', (event) => {
+          if (event.lengthComputable) onUploadProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+        });
+        xhr.addEventListener('load', () => {
+          let payload = {};
+          try { payload = JSON.parse(xhr.responseText || '{}'); } catch { /* keep the request error below */ }
+          if (xhr.status < 200 || xhr.status >= 300) {
+            reject(new Error(typeof payload.detail === 'string' ? payload.detail : payload.detail?.message || `Request failed (${xhr.status}).`));
+            return;
+          }
+          resolve(payload);
+        });
+        xhr.addEventListener('error', () => reject(new Error('The upload could not reach FLOOD GATE. Check your connection and retry.')));
+        xhr.addEventListener('abort', () => reject(new Error('The upload was cancelled.')));
+        if (requestOptions.signal) {
+          if (requestOptions.signal.aborted) { xhr.abort(); return; }
+          requestOptions.signal.addEventListener('abort', () => xhr.abort(), { once: true });
+        }
+        xhr.send(requestOptions.body);
+      });
+    }
     const response = await fetch(`${API_BASE}${path}`, {
       ...requestOptions,
       credentials: 'include',
@@ -57,6 +86,62 @@ function timeLabel(value) {
   return hours < 1 ? 'just now' : hours < 24 ? `${hours}h ago` : date.toLocaleDateString();
 }
 
+function PostCaption({ caption, mentions = [], onProfile }) {
+  const parts = String(caption || '').split(/(@[A-Za-z0-9_]{3,24}|#[A-Za-z0-9_]{1,64})/g);
+  return <>{parts.map((part, index) => part.startsWith('@') && /^@[A-Za-z0-9_]{3,24}$/.test(part)
+    ? <button type="button" className="fg-caption-mention" key={`${index}-${part}`} onClick={(event) => { event.stopPropagation(); onProfile?.(part.slice(1)); }}>{part}{mentions.find((person) => person.username?.toLowerCase() === part.slice(1).toLowerCase())?.badge_verified === true && <BadgeCheck className="fg-verified-mark" aria-label="Verified account" title="Verified FLOOD GATE account" />}</button>
+    : part.startsWith('#') ? <span className="fg-caption-hashtag" key={`${index}-${part}`}>{part}</span> : part)}</>;
+}
+
+function PhotoMusicAction({ post, api, publicOnly, onNotice }) {
+  const playerRef = useRef(null);
+  const objectUrlRef = useRef('');
+  const [playing, setPlaying] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  useEffect(() => () => {
+    const player = playerRef.current;
+    if (player) { player.pause(); player.removeAttribute('src'); }
+    if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+  }, [post.id]);
+  async function toggleMusic() {
+    try {
+      let player = playerRef.current;
+      if (!player) {
+        setLoading(true);
+        const blob = api && !publicOnly
+          ? await api(post.audio_url, { responseType: 'blob' })
+          : await fetch(`${API_BASE}${post.audio_url}`, { credentials: 'include', headers: { 'X-FG-Request': 'web' } })
+            .then(async (response) => {
+              if (!response.ok) throw new Error(`Soundtrack could not be loaded (${response.status}).`);
+              return response.blob();
+            });
+        objectUrlRef.current = URL.createObjectURL(blob);
+        player = new Audio(objectUrlRef.current);
+        player.loop = true;
+        player.addEventListener('play', () => setPlaying(true));
+        player.addEventListener('pause', () => setPlaying(false));
+        playerRef.current = player;
+        setReady(true);
+      }
+      if (player.paused) {
+        await player.play();
+        setPlaying(true);
+      } else {
+        player.pause();
+        setPlaying(false);
+      }
+    } catch (error) {
+      setReady(Boolean(playerRef.current));
+      onNotice?.(playerRef.current ? 'Sound is ready. Tap Sound again to play.' : error.message || 'Could not load this soundtrack.');
+    } finally { setLoading(false); }
+  }
+  return <button className={`fg-action-button fg-photo-music ${playing ? 'playing' : ''}`} onClick={toggleMusic}
+    aria-label={playing ? 'Pause photo soundtrack' : loading ? 'Loading photo soundtrack' : 'Play photo soundtrack'} title={post.audio_title || 'Photo soundtrack'}>
+    {playing ? <Volume2 size={23} /> : <Music2 size={23} />}<small>{loading ? 'Loading' : playing ? 'Music' : ready ? 'Ready' : 'Sound'}</small>
+  </button>;
+}
+
 function Avatar({ author, size = 'normal', api = null, publicOnly = false, refreshKey = 0 }) {
   const [src, setSrc] = useState('');
   const apiRef = useRef(api);
@@ -81,8 +166,23 @@ function Avatar({ author, size = 'normal', api = null, publicOnly = false, refre
 }
 
 function VerifiedLabel({ author, children }) {
-  return <span className="fg-user-label">{children}{author?.badge_verified === true && <BadgeCheck className="fg-verified-mark" aria-label="Verified account" title="Identity application approved" />}</span>;
+  return <span className="fg-user-label">{children}{author?.badge_verified === true && <BadgeCheck className="fg-verified-mark" aria-label="Verified account" title="Verified FLOOD GATE account" />}</span>;
 }
+
+const PHOTO_FILTERS_UI = [
+  ['original', 'Original', 'none'], ['warm', 'Warm', 'sepia(.2) saturate(1.15)'],
+  ['cool', 'Cool', 'hue-rotate(12deg) saturate(.92)'], ['vivid', 'Vivid', 'saturate(1.35) contrast(1.06)'],
+  ['mono', 'Mono', 'grayscale(1)'], ['soft', 'Soft', 'saturate(.88) contrast(.92)'],
+];
+const PHOTO_THEMES_UI = [
+  ['classic', 'Classic'], ['sunset', 'Sunset'], ['ocean', 'Ocean'], ['earth', 'Earth'], ['rose', 'Rose'],
+];
+const THEME_OVERLAYS = {
+  sunset: 'linear-gradient(145deg, #ff8c3a29, transparent 48%, #f4435c1f)',
+  ocean: 'linear-gradient(145deg, #39c8ed24, transparent 52%, #194da51f)',
+  earth: 'linear-gradient(145deg, #a6bd6021, transparent 52%, #5c402520)',
+  rose: 'linear-gradient(145deg, #ff729326, transparent 55%, #81275b22)',
+};
 
 function YouTubeFeedPanel({ api = null, publicOnly = false }) {
   const [videos, setVideos] = useState([]);
@@ -190,7 +290,7 @@ function SocialSettings({ api, user, isPrivate, onPrivacy, onUserUpdated, onOpen
 
     <div className="fg-settings-section-heading"><span><BadgeCheck size={16} /></span><div><small>IDENTITY</small><h2>Username and verification</h2></div></div>
     <div className="fg-settings-grid">
-      <section className="fg-settings-card"><div className="fg-settings-card-title"><span><BadgeCheck size={15} /></span><h2>Verified badge</h2></div><p>Apply with your national ID and a live selfie. An authorized administrator reviews the application before a badge appears beside your name.</p>{user.badge_verified ? <small className="fg-setting-success">Approved · your badge is active across FLOOD GATE.</small> : user.identity_status === 'pending' ? <small className="fg-setting-pending">Application received · waiting for administrator review.</small> : <><small>{user.identity_status === 'rejected' ? 'Your last application was not approved. You can submit updated evidence.' : 'A platform role or email verification does not grant this badge.'}</small><button type="button" className="fg-settings-link" onClick={() => onOpenWorkspace?.('Identity verification')}>{user.identity_status === 'rejected' ? 'Apply again' : 'Apply for verified badge'}<span>→</span></button></>}</section>
+      <section className="fg-settings-card"><div className="fg-settings-card-title"><span><BadgeCheck size={15} /></span><h2>Verified badge</h2></div><p>{user.role === 'SUPER_ADMIN' ? 'The Super Admin account is verified automatically. Its badge appears beside the account name throughout FLOOD GATE.' : user.legacy_badge_verified ? 'Your existing FLOOD GATE account keeps its badge. New accounts receive one after an administrator approves their identity application.' : 'Apply with your national ID and a live selfie. An authorized administrator reviews the application before a badge appears beside your name.'}</p>{user.badge_verified ? <small className="fg-setting-success">{user.legacy_badge_verified && user.role !== 'SUPER_ADMIN' ? 'Existing account badge · active across FLOOD GATE.' : 'Approved · your badge is active across FLOOD GATE.'}</small> : user.identity_status === 'pending' ? <small className="fg-setting-pending">Application received · waiting for administrator review.</small> : <><small>{user.identity_status === 'rejected' ? 'Your last application was not approved. You can submit updated evidence.' : 'Email confirmation alone does not grant this badge.'}</small><button type="button" className="fg-settings-link" onClick={() => onOpenWorkspace?.('Identity verification')}>{user.identity_status === 'rejected' ? 'Apply again' : 'Apply for verified badge'}<span>→</span></button></>}</section>
       <section className="fg-settings-card"><div className="fg-settings-card-title"><span><UserRound size={15} /></span><h2>Username</h2></div><p>Other members can find you with this unique username.</p><form className="fg-settings-form fg-username-form" onSubmit={saveUsername}><label>Username<input value={username} minLength="3" maxLength="24" pattern="[A-Za-z0-9_]+" required onChange={(event) => setUsername(event.target.value.toLowerCase())} /></label><button disabled={usernameBusy || usernameState !== true || username.trim().toLowerCase() === user.username}>{usernameBusy ? 'Saving…' : 'Save username'}</button></form>{usernameState === true && username.trim().toLowerCase() !== user.username && <small className="fg-setting-success">Username available</small>}{usernameState === false && <div className="fg-username-suggestions"><b>That username is taken. Try:</b>{suggestions.map((suggestion) => <button type="button" key={suggestion} onClick={() => setUsername(suggestion)}>@{suggestion}</button>)}</div>}</section>
     </div>
 
@@ -366,16 +466,49 @@ function UploadComposer({ api, kind = 'post', onCreated, showError, flash }) {
   const [file, setFile] = useState(null);
   const [caption, setCaption] = useState('');
   const [mediaKind, setMediaKind] = useState('image');
+  const [photoFilter, setPhotoFilter] = useState('original');
+  const [photoTheme, setPhotoTheme] = useState('classic');
+  const [musicFile, setMusicFile] = useState(null);
+  const [musicTitle, setMusicTitle] = useState('');
+  const [musicRightsConfirmed, setMusicRightsConfirmed] = useState(false);
+  const [taggedUsers, setTaggedUsers] = useState([]);
+  const [tagQuery, setTagQuery] = useState('');
+  const [tagSuggestions, setTagSuggestions] = useState([]);
+  const [mentionQuery, setMentionQuery] = useState('');
+  const [mentionSuggestions, setMentionSuggestions] = useState([]);
   const [busy, setBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
   const [preview, setPreview] = useState('');
+  const [musicPreview, setMusicPreview] = useState('');
   const [dragging, setDragging] = useState(false);
+  const captionRef = useRef(null);
   const captionLimit = kind === 'story' ? 500 : 2200;
   useEffect(() => {
     if (!file) { setPreview(''); return undefined; }
     const value = URL.createObjectURL(file); setPreview(value);
     return () => URL.revokeObjectURL(value);
   }, [file]);
+  useEffect(() => {
+    if (!musicFile) { setMusicPreview(''); return undefined; }
+    const value = URL.createObjectURL(musicFile); setMusicPreview(value);
+    return () => URL.revokeObjectURL(value);
+  }, [musicFile]);
+  useEffect(() => {
+    if (kind === 'story' || tagQuery.trim().length < 2) { setTagSuggestions([]); return undefined; }
+    let active = true;
+    const timer = window.setTimeout(() => api(`/api/v1/social/profiles/search?q=${encodeURIComponent(tagQuery.trim())}`)
+      .then((result) => { if (active) setTagSuggestions(result.users || []); })
+      .catch(() => { if (active) setTagSuggestions([]); }), 180);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [api, kind, tagQuery]);
+  useEffect(() => {
+    if (kind === 'story' || mentionQuery.trim().length < 2) { setMentionSuggestions([]); return undefined; }
+    let active = true;
+    const timer = window.setTimeout(() => api(`/api/v1/social/profiles/search?q=${encodeURIComponent(mentionQuery.trim())}`)
+      .then((result) => { if (active) setMentionSuggestions(result.users || []); })
+      .catch(() => { if (active) setMentionSuggestions([]); }), 180);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [api, kind, mentionQuery]);
   function acceptFile(nextFile) {
     if (!nextFile) return;
     const nextKind = nextFile.type.startsWith('video/') ? 'video' : nextFile.type.startsWith('image/') ? 'image' : null;
@@ -390,27 +523,78 @@ function UploadComposer({ api, kind = 'post', onCreated, showError, flash }) {
     }
     setMediaKind(nextKind);
     setFile(nextFile);
+    if (nextKind === 'video') { setMusicFile(null); setMusicTitle(''); setMusicRightsConfirmed(false); }
+  }
+  function chooseMusic(nextFile) {
+    if (!nextFile) return;
+    const supported = ['audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/m4a', 'audio/x-m4a', 'audio/aac', 'audio/ogg', 'audio/wav', 'audio/x-wav', 'audio/webm'];
+    if (!supported.includes(nextFile.type)) { showError?.('Choose an MP3, M4A, AAC, OGG, WAV, or WebM audio file.'); return; }
+    if (nextFile.size > 8 * 1024 * 1024) { showError?.('Soundtracks must be 8 MB or smaller.'); return; }
+    setMusicFile(nextFile);
+    if (!musicTitle.trim()) setMusicTitle(nextFile.name.replace(/\.[^.]+$/, '').slice(0, 120));
+  }
+  function updateCaption(event) {
+    const next = event.target.value;
+    setCaption(next);
+    const cursor = event.target.selectionStart;
+    const match = next.slice(0, cursor).match(/(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_]{2,24})$/);
+    setMentionQuery(match?.[1] || '');
+  }
+  function insertMention(username) {
+    const textarea = captionRef.current;
+    const cursor = textarea?.selectionStart ?? caption.length;
+    const before = caption.slice(0, cursor).replace(/@([A-Za-z0-9_]{2,24})$/, '');
+    const after = caption.slice(cursor);
+    const next = `${before}@${username} ${after}`;
+    const nextCursor = before.length + username.length + 2;
+    setCaption(next);
+    setMentionQuery('');
+    setMentionSuggestions([]);
+    window.requestAnimationFrame(() => { textarea?.focus(); textarea?.setSelectionRange(nextCursor, nextCursor); });
+  }
+  function addTaggedUser(person) {
+    if (taggedUsers.some((row) => row.id === person.id)) { setTagQuery(''); setTagSuggestions([]); return; }
+    if (taggedUsers.length >= 10) { showError?.('You can tag up to 10 people on a post.'); return; }
+    setTaggedUsers((rows) => [...rows, person]);
+    setTagQuery(''); setTagSuggestions([]);
   }
   async function submit(event) {
     event.preventDefault();
     if (!file) { showError?.('Select an image or video first.'); return; }
     const body = new FormData(); body.append('media', file); body.append('media_kind', mediaKind); body.append('caption', caption);
+    if (kind !== 'story') {
+      body.append('photo_filter', photoFilter);
+      body.append('photo_theme', photoTheme);
+      body.append('tagged_usernames', JSON.stringify(taggedUsers.map((person) => person.username)));
+      if (musicFile) {
+        if (mediaKind !== 'image') { showError?.('Background music is available on photo posts.'); return; }
+        if (!musicRightsConfirmed) { showError?.('Confirm that you own or have permission to use this audio.'); return; }
+        body.append('music', musicFile);
+        body.append('music_title', musicTitle);
+        body.append('music_rights_confirmed', 'true');
+      }
+    }
     setBusy(true); setUploadProgress(null);
     try {
       const created = await api(`/api/v1/social/${kind === 'story' ? 'stories' : 'posts'}`, {
         method: 'POST', body, onUploadProgress: setUploadProgress,
       });
-      setFile(null); setCaption(''); setMediaKind('image'); onCreated?.(created);
+      setFile(null); setCaption(''); setMediaKind('image'); setPhotoFilter('original'); setPhotoTheme('classic');
+      setMusicFile(null); setMusicTitle(''); setMusicRightsConfirmed(false); setTaggedUsers([]); onCreated?.(created);
       flash?.(kind === 'story' ? 'Story added. It will expire after 24 hours.' : 'Post published with compressed, FLOOD GATE watermarked media.');
     } catch (error) { showError?.(error.message); }
     finally { setBusy(false); setUploadProgress(null); }
   }
+  const currentFilter = PHOTO_FILTERS_UI.find(([key]) => key === photoFilter)?.[2] || 'none';
   return <form className="social-composer fg-upload-composer" onSubmit={submit}>
-    <div className="fg-composer-topline"><div><span>{kind === 'story' ? 'NEW STORY' : 'NEW POST'}</span><h2>{kind === 'story' ? 'Share a moment' : 'Create a post'}</h2><p>Choose media, add a caption, and share it with FLOOD GATE.</p></div><div className="fg-media-type-switch" role="group" aria-label="Choose media type"><button type="button" className={mediaKind === 'image' ? 'active' : ''} disabled={busy} onClick={() => { setMediaKind('image'); if (file?.type.startsWith('video/')) setFile(null); }}><ImagePlus size={15} />Photo</button><button type="button" className={mediaKind === 'video' ? 'active' : ''} disabled={busy} onClick={() => { setMediaKind('video'); if (file?.type.startsWith('image/')) setFile(null); }}><Video size={15} />Video</button></div></div>
-    {preview ? <div className={`fg-upload-preview ${mediaKind}`}><div>{mediaKind === 'video' ? <video src={preview} controls muted playsInline /> : <img src={preview} alt="Preview of selected post media" />}</div><div className="fg-upload-file-row"><span className="fg-upload-file-icon">{mediaKind === 'video' ? <Video size={15} /> : <ImagePlus size={15} />}</span><span><b>{file.name}</b><small>{(file.size / (1024 * 1024)).toFixed(1)} MB · ready to post</small></span><button type="button" disabled={busy} onClick={() => setFile(null)} aria-label="Remove selected media"><X size={17} /></button></div></div> : <label className={`fg-upload-dropzone ${dragging ? 'dragging' : ''} ${busy ? 'disabled' : ''}`} onDragOver={(event) => { event.preventDefault(); if (!busy) setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); if (!busy) acceptFile(event.dataTransfer.files?.[0]); }}><input type="file" accept={mediaKind === 'video' ? 'video/mp4,video/quicktime,video/webm' : 'image/jpeg,image/png,image/webp'} onChange={(event) => { acceptFile(event.target.files?.[0]); event.target.value = ''; }} disabled={busy} /><span className="fg-upload-drop-icon">{mediaKind === 'video' ? <Video size={24} /> : <ImagePlus size={24} />}</span><b>Choose a {mediaKind === 'video' ? 'video' : 'photo'}</b><small>Drag it here or select it from your device</small><span className="fg-upload-select-button">Browse files</span><small>{mediaKind === 'video' ? 'MP4, MOV or WebM · up to 30 MB · 60 seconds' : 'JPG, PNG or WebP · up to 15 MB'}</small></label>}
-    <label className="fg-upload-caption"><span><b>Caption</b><small>Tell people what they’re seeing</small></span><textarea value={caption} onChange={(event) => setCaption(event.target.value)} rows={3} maxLength={captionLimit} placeholder={kind === 'story' ? 'What is happening today?' : 'Write a caption…'} /><small className="fg-caption-counter">{caption.length}/{captionLimit}</small></label>
+    <div className="fg-composer-topline"><div><span>{kind === 'story' ? 'NEW STORY' : 'NEW POST'}</span><h2>{kind === 'story' ? 'Share a moment' : 'Create a post'}</h2><p>Choose media, add a caption, and share it with FLOOD GATE.</p></div><div className="fg-media-type-switch" role="group" aria-label="Choose media type"><button type="button" className={mediaKind === 'image' ? 'active' : ''} disabled={busy} onClick={() => { setMediaKind('image'); if (file?.type.startsWith('video/')) setFile(null); }}><ImagePlus size={15} />Photo</button><button type="button" className={mediaKind === 'video' ? 'active' : ''} disabled={busy} onClick={() => { setMediaKind('video'); if (file?.type.startsWith('image/')) setFile(null); setMusicFile(null); setMusicTitle(''); setMusicRightsConfirmed(false); }}><Video size={15} />Video</button></div></div>
+    {preview ? <div className={`fg-upload-preview ${mediaKind}`}><div className="fg-upload-preview-stage" style={{ filter: currentFilter }}><div>{mediaKind === 'video' ? <video src={preview} controls muted playsInline /> : <img src={preview} alt="Preview of selected post media" />}</div>{THEME_OVERLAYS[photoTheme] && <span className="fg-preview-theme-overlay" style={{ background: THEME_OVERLAYS[photoTheme] }} />}</div><div className="fg-upload-file-row"><span className="fg-upload-file-icon">{mediaKind === 'video' ? <Video size={15} /> : <ImagePlus size={15} />}</span><span><b>{file.name}</b><small>{(file.size / (1024 * 1024)).toFixed(1)} MB · {photoFilter} filter · {photoTheme} theme</small></span><button type="button" disabled={busy} onClick={() => setFile(null)} aria-label="Remove selected media"><X size={17} /></button></div></div> : <label className={`fg-upload-dropzone ${dragging ? 'dragging' : ''} ${busy ? 'disabled' : ''}`} onDragOver={(event) => { event.preventDefault(); if (!busy) setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); if (!busy) acceptFile(event.dataTransfer.files?.[0]); }}><input type="file" accept={mediaKind === 'video' ? 'video/mp4,video/quicktime,video/webm' : 'image/jpeg,image/png,image/webp'} onChange={(event) => { acceptFile(event.target.files?.[0]); event.target.value = ''; }} disabled={busy} /><span className="fg-upload-drop-icon">{mediaKind === 'video' ? <Video size={24} /> : <ImagePlus size={24} />}</span><b>Choose a {mediaKind === 'video' ? 'video' : 'photo'}</b><small>Drag it here or select it from your device</small><span className="fg-upload-select-button">Browse files</span><small>{mediaKind === 'video' ? 'MP4, MOV or WebM · up to 30 MB · 60 seconds' : 'JPG, PNG or WebP · up to 15 MB'}</small></label>}
+    {kind !== 'story' && <section className="fg-creative-tools" aria-label="Photo filters and themes"><div className="fg-creative-section-head"><span><ImagePlus size={14} />Look</span><small>Applied to the uploaded media</small></div><div className="fg-filter-row" role="group" aria-label="Choose a filter">{PHOTO_FILTERS_UI.map(([key, label, filter]) => <button type="button" key={key} className={photoFilter === key ? 'active' : ''} onClick={() => setPhotoFilter(key)} disabled={busy}><span className={`fg-filter-swatch ${key}`} style={{ filter }} /><small>{label}</small></button>)}</div><div className="fg-theme-row" role="group" aria-label="Choose a theme">{PHOTO_THEMES_UI.map(([key, label]) => <button type="button" key={key} className={`fg-theme-chip ${key} ${photoTheme === key ? 'active' : ''}`} onClick={() => setPhotoTheme(key)} disabled={busy}><i />{label}</button>)}</div></section>}
+    <div className="fg-upload-caption"><span><b>Caption</b><small>Tell people what they’re seeing. Type @ to mention someone.</small></span><textarea id={`fg-caption-${kind}`} aria-label="Caption" ref={captionRef} value={caption} onChange={updateCaption} rows={3} maxLength={captionLimit} placeholder={kind === 'story' ? 'What is happening today?' : 'Write a caption… use @username to mention someone'} /><small className="fg-caption-counter">{caption.length}/{captionLimit}</small>{mentionSuggestions.filter((person) => person.username).length > 0 && <div className="fg-person-suggestions" role="listbox" aria-label="Mention an account">{mentionSuggestions.filter((person) => person.username).slice(0, 6).map((person) => <button type="button" key={`mention-${person.id}`} onMouseDown={(event) => event.preventDefault()} onClick={() => insertMention(person.username)}><Avatar author={person} size="small" api={api} /><span><VerifiedLabel author={person}>@{person.username}</VerifiedLabel><small>{person.full_name}</small></span></button>)}</div>}</div>
+    {kind !== 'story' && mediaKind === 'image' && <section className="fg-audio-tools"><div className="fg-creative-section-head"><span><Music2 size={14} />Photo soundtrack</span><small>Use audio you own or have permission to share</small></div><label className="fg-audio-picker"><input type="file" accept="audio/mpeg,audio/mp4,audio/x-m4a,audio/aac,audio/ogg,audio/wav,audio/x-wav,audio/webm" onChange={(event) => { chooseMusic(event.target.files?.[0]); event.target.value = ''; }} disabled={busy} /><Music2 size={17} /><span><b>{musicFile ? musicFile.name : 'Add a music file'}</b><small>MP3, M4A, AAC, OGG, WAV, WebM · up to 8 MB</small></span><i>{musicFile ? 'Replace' : 'Browse'}</i></label>{musicFile && <><label className="fg-audio-title">Track label<input value={musicTitle} maxLength={120} onChange={(event) => setMusicTitle(event.target.value)} placeholder="Track name" /></label><audio className="fg-audio-preview" controls preload="metadata" src={musicPreview}>Your browser cannot preview this audio.</audio><label className="fg-rights-confirm"><input type="checkbox" checked={musicRightsConfirmed} onChange={(event) => setMusicRightsConfirmed(event.target.checked)} /><span>I own this recording or have permission to use it in this post.</span></label></>}</section>}
+    {kind !== 'story' && <section className="fg-tag-tools"><label className="fg-tag-search"><span><AtSign size={14} />Tag people</span><input value={tagQuery} maxLength={24} onChange={(event) => setTagQuery(event.target.value.replace(/^@/, ''))} placeholder="Search by username or name" disabled={busy || taggedUsers.length >= 10} /></label>{taggedUsers.length > 0 && <div className="fg-tagged-people">{taggedUsers.map((person) => <span key={person.id}><VerifiedLabel author={person}>@{person.username}</VerifiedLabel><button type="button" onClick={() => setTaggedUsers((rows) => rows.filter((row) => row.id !== person.id))} aria-label={`Remove @${person.username}`}><X size={12} /></button></span>)}</div>}{tagSuggestions.filter((person) => person.username && !taggedUsers.some((row) => row.id === person.id)).length > 0 && <div className="fg-person-suggestions fg-tag-suggestions" role="listbox" aria-label="Tag an account">{tagSuggestions.filter((person) => person.username && !taggedUsers.some((row) => row.id === person.id)).slice(0, 6).map((person) => <button type="button" key={`tag-${person.id}`} onClick={() => addTaggedUser(person)}><Avatar author={person} size="small" api={api} /><span><VerifiedLabel author={person}>@{person.username}</VerifiedLabel><small>{person.full_name}</small></span><Plus size={14} /></button>)}</div>}</section>}
     {busy && <div className={`social-upload-progress ${uploadProgress === 100 ? 'processing' : ''}`} role="status" aria-live="polite"><div><b>{uploadProgress === 100 ? 'Saving your post' : 'Uploading media'}</b><span>{uploadProgress === 100 ? 'Upload complete · compressing and saving…' : uploadProgress == null ? 'Sending media to FLOOD GATE…' : `${uploadProgress}% uploaded`}</span></div><progress max="100" value={uploadProgress ?? undefined} aria-label={uploadProgress === 100 ? 'Media uploaded; post processing' : 'Media upload progress'} />{(uploadProgress == null || uploadProgress === 100) && <span className="social-upload-indeterminate" aria-hidden="true" />}</div>}
-    <div className="fg-composer-footer"><p><span>Media is compressed and FLOOD GATE watermarked after upload.</span><small>Posts stay visible until you remove them.</small></p><button className="fg-publish-button" disabled={busy || !file}>{busy ? uploadProgress === 100 ? 'Finishing…' : 'Uploading…' : kind === 'story' ? 'Share story' : 'Post'}</button></div>
+    <div className="fg-composer-footer"><p><span>Media is compressed and FLOOD GATE watermarked after upload.</span><small>Only add audio you have permission to share. Posts stay visible until you remove them.</small></p><button className="fg-publish-button" disabled={busy || !file || (kind !== 'story' && Boolean(musicFile) && !musicRightsConfirmed)}>{busy ? uploadProgress === 100 ? 'Finishing…' : 'Uploading…' : kind === 'story' ? 'Share story' : 'Post'}</button></div>
   </form>;
 }
 
@@ -618,13 +802,14 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
   }
   const author = post.author || {};
   const followLabel = author.following_me ? 'Following' : author.follow_pending ? 'Requested' : 'Follow';
-  return <article ref={cardRef} className={`fg-feed-post${heartBurst ? ' double-tap-liked' : ''}`} data-post-id={post.id} onPointerUp={handleMediaPointerUp}>
+  return <article ref={cardRef} className={`fg-feed-post${heartBurst ? ' double-tap-liked' : ''}`} data-post-id={post.id} data-theme={post.photo_theme || 'classic'} onPointerUp={handleMediaPointerUp}>
     <Media item={post} api={api} publicOnly={guest || publicOnly} muted={muted} suppressPlaybackUntilRef={suppressPlaybackUntilRef} />
     <div className="fg-video-gradient" aria-hidden="true" />
     <div key={heartBurstKey} className={`fg-double-tap-heart${heartBurst ? ' visible' : ''}`} aria-hidden="true"><Heart size={96} fill="currentColor" /></div>
     <div className="fg-post-meta">
       <button className="fg-author-name" onClick={() => onProfile(author.username)}><b><VerifiedLabel author={author}>@{author.username || 'community'}</VerifiedLabel></b></button>
-      <p>{post.caption || ' '}</p>
+      <p>{post.caption ? <PostCaption caption={post.caption} mentions={post.mentions} onProfile={onProfile} /> : ' '}</p>
+      {post.tagged_users?.length > 0 && <div className="fg-post-tagged-users" aria-label="People tagged in this post">{post.tagged_users.slice(0, 5).map((person) => <button type="button" key={person.id} onClick={() => onProfile(person.username)}><VerifiedLabel author={person}>@{person.username}</VerifiedLabel></button>)}</div>}
       <small>FLOOD GATE community · {timeLabel(post.created_at)}</small>
       <span className="fg-post-watermark">FLOOD GATE</span>
     </div>
@@ -635,6 +820,7 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
       <button className="fg-action-button" onClick={share} aria-label="Share post"><Share2 size={25} /><small>Share</small></button>
       <button className="fg-action-button" onClick={download} aria-label="Download watermarked post"><Download size={23} /><small>Download</small></button>
       {post.media_kind === 'video' && <button className="fg-action-button" onClick={onMute} aria-label={muted ? 'Turn sound on' : 'Mute video'}>{muted ? <VolumeX size={23} /> : <Volume2 size={23} />}<small>Sound</small></button>}
+      {post.media_kind === 'image' && post.audio_url && <PhotoMusicAction post={post} api={api} publicOnly={guest || publicOnly} onNotice={setNotice} />}
       <div className="fg-post-menu-wrap"><button className="fg-action-button" onClick={() => setMenuOpen((open) => !open)} aria-label="More post options"><MoreHorizontal size={24} /><small>More</small></button>{menuOpen && <div className="fg-post-menu"><button onClick={() => { setMenuOpen(false); onReport(post); }}>Report</button>{user && author.id === user.id && <button onClick={() => { setMenuOpen(false); onDelete(post); }}>Delete post</button>}</div>}</div>
     </aside>
     {notice && <button className="fg-action-notice" onClick={() => setNotice('')} role="status">{notice}</button>}

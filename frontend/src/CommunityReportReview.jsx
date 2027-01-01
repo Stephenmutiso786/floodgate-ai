@@ -3,7 +3,7 @@ import { BadgeCheck, Check, ExternalLink, RefreshCw, ShieldAlert, X } from 'luci
 import './community-report-review.css';
 
 function VerifiedUserLabel({ user, children }) {
-  return <span className="community-verified-user">{children}{user?.badge_verified === true && <BadgeCheck aria-label="Verified account" title="Identity application approved" />}</span>;
+  return <span className="community-verified-user">{children}{user?.badge_verified === true && <BadgeCheck aria-label="Verified account" title="Verified FLOOD GATE account" />}</span>;
 }
 
 export default function CommunityReportReview({ api, flash, showError }) {

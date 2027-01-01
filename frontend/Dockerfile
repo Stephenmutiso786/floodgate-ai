@@ -10,6 +10,7 @@ ENV NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1 \
     NGINX_ENVSUBST_FILTER=^(NGINX_LOCAL_RESOLVERS|API_PROXY_UPSTREAM)$ \
     API_PROXY_UPSTREAM=floodgate-ai.railway.internal:8080
 COPY 05-api-proxy-default.envsh /docker-entrypoint.d/05-api-proxy-default.envsh
+RUN chmod +x /docker-entrypoint.d/05-api-proxy-default.envsh
 COPY nginx.conf /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 8080

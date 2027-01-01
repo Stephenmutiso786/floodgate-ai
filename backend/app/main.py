@@ -178,14 +178,14 @@ def _audit(db: Session, actor_id: int | None, action: str, resource: str, resour
 
 
 def _apply_super_admin_profile_policy(db: Session, user: User) -> bool:
-    """Complete the privileged profile without granting a community verification badge."""
+    """Complete privileged profiles; the verified badge is derived from the role."""
     if user.role != "SUPER_ADMIN":
         return False
     changed = not user.profile_complete
     user.profile_complete = True
     if changed:
         _audit(db, user.id, "account.super_admin_profile_completed", "user", user.id,
-               {"identity_documents_required_for_badge": True})
+               {"automatic_super_admin_badge": True, "identity_documents_required_for_badge": False})
     return changed
 
 
