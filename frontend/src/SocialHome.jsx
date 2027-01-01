@@ -209,8 +209,8 @@ function YouTubeFeedPanel({ api = null, publicOnly = false }) {
   useEffect(() => { load(); }, []);
   function submit(event) { event.preventDefault(); load(query.trim()); }
   return <section className="fg-youtube-feed">
-    <div className="fg-explore-heading"><div><h2>YouTube videos</h2><p>Flood awareness and community videos already published on YouTube.</p></div><span>Cached for one hour</span></div>
-    <form className="fg-discover-search fg-video-search" onSubmit={submit}><Search size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search YouTube videos" aria-label="Search YouTube videos" /><button type="submit" disabled={loading}>{loading ? 'Loading…' : 'Search'}</button>{activeQuery && <button type="button" className="fg-clear-search" onClick={() => { setQuery(''); load(''); }}>Popular</button>}</form>
+    <div className="fg-explore-heading"><div><h2>Reels</h2><p>Flood awareness and community videos published on YouTube.</p></div><span>Cached for one hour</span></div>
+    <form className="fg-discover-search fg-video-search" onSubmit={submit}><Search size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search videos" aria-label="Search videos" /><button type="submit" disabled={loading}>{loading ? 'Loading…' : 'Search'}</button>{activeQuery && <button type="button" className="fg-clear-search" onClick={() => { setQuery(''); load(''); }}>Popular</button>}</form>
     {!configured && <p className="fg-video-empty">{message || 'The YouTube feed is not configured yet. A Super Admin can add the API key in API Management.'}</p>}
     {configured && !loading && !videos.length && <p className="fg-video-empty">{message || 'No videos are available in this feed right now.'}</p>}
     {loading && <p className="fg-video-empty">Loading YouTube videos…</p>}
@@ -328,13 +328,15 @@ async function downloadPostMedia(post, api) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function StreamVideo({ item, api, publicOnly, controls, muted, suppressPlaybackUntilRef }) {
+function StreamVideo({ item, api, publicOnly, controls, muted, onAutoplayBlocked, suppressPlaybackUntilRef }) {
   const videoRef = useRef(null);
   const apiRef = useRef(api);
+  const autoplayBlockedRef = useRef(onAutoplayBlocked);
   const requestedRef = useRef(false);
   const [src, setSrc] = useState('');
   const [active, setActive] = useState(false);
   apiRef.current = api;
+  autoplayBlockedRef.current = onAutoplayBlocked;
   useEffect(() => {
     let alive = true;
     async function prepare() {
@@ -363,12 +365,22 @@ function StreamVideo({ item, api, publicOnly, controls, muted, suppressPlaybackU
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !src) return;
-    if (active) video.play().catch(() => {}); else video.pause();
-  }, [src, active]);
+    if (!active) { video.pause(); return; }
+    video.muted = muted;
+    video.play().catch((error) => {
+      // Browsers block audible autoplay until the visitor interacts with the page.
+      // Keep the reel playing and expose the sound control in that case.
+      if (!muted && error?.name === 'NotAllowedError') {
+        video.muted = true;
+        video.play().catch(() => {});
+        autoplayBlockedRef.current?.();
+      }
+    });
+  }, [src, active, muted]);
   return <video ref={videoRef} className="social-media" src={src || undefined} playsInline muted={muted} loop controls={controls} preload={active ? 'auto' : 'none'} referrerPolicy="no-referrer" onClick={(event) => { if (controls || suppressPlaybackUntilRef?.current > Date.now()) return; const video = event.currentTarget; if (video.paused) video.play().catch(() => {}); else video.pause(); }} />;
 }
 
-function Media({ item, api, publicOnly = false, controls = false, muted = true, suppressPlaybackUntilRef }) {
+function Media({ item, api, publicOnly = false, controls = false, muted = true, onAutoplayBlocked, suppressPlaybackUntilRef }) {
   const [src, setSrc] = useState('');
   const placeholderRef = useRef(null);
   const apiRef = useRef(api);
@@ -401,7 +413,7 @@ function Media({ item, api, publicOnly = false, controls = false, muted = true, 
     }
     return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [item.id, item.media_url, publicOnly]);
-  if (item.media_kind === 'video') return <StreamVideo key={item.id} item={item} api={api} publicOnly={publicOnly} controls={controls} muted={muted} suppressPlaybackUntilRef={suppressPlaybackUntilRef} />;
+  if (item.media_kind === 'video') return <StreamVideo key={item.id} item={item} api={api} publicOnly={publicOnly} controls={controls} muted={muted} onAutoplayBlocked={onAutoplayBlocked} suppressPlaybackUntilRef={suppressPlaybackUntilRef} />;
   if (!src) return <div ref={placeholderRef} className="social-media-loading" aria-label="Loading watermarked media" />;
   return <img className="social-media" src={src} alt="Community post" loading="lazy" />;
 }
@@ -610,7 +622,7 @@ export function PublicSocialHome({ onRequestAuth, toolRequest }) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [story, setStory] = useState(null);
-  const [muted, setMuted] = useState(true);
+  const [muted, setMuted] = useState(false);
   const [activeTool, setActiveTool] = useState(null);
   const [notice, setNotice] = useState('');
   const feedRef = useRef(null);
@@ -698,13 +710,13 @@ export function PublicSocialHome({ onRequestAuth, toolRequest }) {
   return <div className="fg-social-app fg-social-public">
     <aside className="fg-social-sidebar" aria-label="Public community navigation"><button className="fg-social-brand" onClick={() => setView('for_you')}><img className="fg-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button><nav>{items.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'active' : ''} onClick={() => choose(id)}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="fg-sidebar-bottom"><button onClick={() => setView('discover')}>Discover community</button><button onClick={() => setView('guidelines')}>Community guidelines</button><button onClick={() => join('Join FLOOD GATE to post, follow, message, and report content.')}>Sign in or register</button><PwaInstallButton /></div></aside>
     <main className="fg-social-main">
-      {(view === 'for_you' || view === 'following' || view === 'youtube') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => join('Sign in to see posts from accounts you follow.', 'login')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>YouTube</button></header>}
-      <header className="fg-mobile-header"><button aria-label="Go to Home" onClick={() => setView('for_you')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch"><button onClick={() => join('Sign in to see posts from accounts you follow.', 'login')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>Videos</button></div><button aria-label="Discover" onClick={() => setView('discover')}><Search size={21} /></button><PwaInstallButton compact /></header>
+      {(view === 'for_you' || view === 'following' || view === 'youtube') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => join('Sign in to see posts from accounts you follow.', 'login')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>Reels</button></header>}
+      <header className="fg-mobile-header"><button aria-label="Go to Home" onClick={() => setView('for_you')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch"><button onClick={() => join('Sign in to see posts from accounts you follow.', 'login')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>Reels</button></div><button aria-label="Discover" onClick={() => setView('discover')}><Search size={21} /></button><PwaInstallButton compact /></header>
       {view === 'for_you' && <>
         {stories.length > 0 && <div className="fg-stories-strip"><button className="fg-story-add" onClick={() => join('Create an account to share a story.')}><span><Plus size={18} /></span><small>Your story</small></button>{stories.slice(0, 12).map((row) => <button key={row.id} className="fg-story-person" onClick={() => setStory(row)}><span><Avatar author={row.author} size="story" /></span><small><VerifiedLabel author={row.author}>@{row.author.username}</VerifiedLabel></small></button>)}</div>}
         <div className="fg-feed-scroll" ref={feedRef} onScroll={(event) => { const node = event.currentTarget; if (hasMore && !loadingMore && node.scrollHeight - node.scrollTop - node.clientHeight < 450) load(true); }}>
           {!!pendingPosts.length && <button className="fg-new-posts" onClick={revealPendingPosts}>{pendingPosts.length} new {pendingPosts.length === 1 ? 'post' : 'posts'} · tap to refresh</button>}
-          {posts.map((post) => <FeedPost key={post.id} post={post} guest publicOnly api={null} user={null} muted={muted} onMute={() => setMuted((value) => !value)} onComments={() => join('Sign in to comment on this community post.', 'login')} onFollow={() => join('Create an account to follow this creator.')} onReport={() => join('Sign in to report content for moderator review.', 'login')} onProfile={openProfile} />)}
+          {posts.map((post) => <FeedPost key={post.id} post={post} guest publicOnly api={null} user={null} muted={muted} onMute={() => setMuted((value) => !value)} onAutoplayBlocked={() => setMuted(true)} onComments={() => join('Sign in to comment on this community post.', 'login')} onFollow={() => join('Create an account to follow this creator.')} onReport={() => join('Sign in to report content for moderator review.', 'login')} onProfile={openProfile} />)}
           {loading && <div className="fg-feed-loading">Loading public community posts…</div>}
           {!loading && !posts.length && <section className="fg-feed-empty"><span><Users size={25} /></span><h2>No public posts yet</h2><p>Community photos and videos will appear here when members share them.</p><button onClick={() => join('Create an account to share a post.')}>Join the community</button></section>}
           {notice && <div className="fg-public-notice" role="status">{notice}</div>}
@@ -722,7 +734,7 @@ export function PublicSocialHome({ onRequestAuth, toolRequest }) {
   </div>;
 }
 
-function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, onMute, onComments, onFollow, onReport, onDelete, onProfile }) {
+function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, onMute, onAutoplayBlocked, onComments, onFollow, onReport, onDelete, onProfile }) {
   const [liked, setLiked] = useState(Boolean(post.liked_by_me));
   const [likes, setLikes] = useState(post.likes || 0);
   const [notice, setNotice] = useState('');
@@ -800,10 +812,19 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
     try { await downloadPostMedia(post, guest || publicOnly ? null : api); setNotice('Watermarked FLOOD GATE media downloaded.'); }
     catch (error) { setNotice(error.message); }
   }
+  function toggleSound() {
+    const video = cardRef.current?.querySelector('video');
+    const nextMuted = !muted;
+    if (video) {
+      video.muted = nextMuted;
+      if (!nextMuted) video.play().catch(() => {});
+    }
+    onMute();
+  }
   const author = post.author || {};
   const followLabel = author.following_me ? 'Following' : author.follow_pending ? 'Requested' : 'Follow';
   return <article ref={cardRef} className={`fg-feed-post${heartBurst ? ' double-tap-liked' : ''}`} data-post-id={post.id} data-theme={post.photo_theme || 'classic'} onPointerUp={handleMediaPointerUp}>
-    <Media item={post} api={api} publicOnly={guest || publicOnly} muted={muted} suppressPlaybackUntilRef={suppressPlaybackUntilRef} />
+    <Media item={post} api={api} publicOnly={guest || publicOnly} muted={muted} onAutoplayBlocked={onAutoplayBlocked} suppressPlaybackUntilRef={suppressPlaybackUntilRef} />
     <div className="fg-video-gradient" aria-hidden="true" />
     <div key={heartBurstKey} className={`fg-double-tap-heart${heartBurst ? ' visible' : ''}`} aria-hidden="true"><Heart size={96} fill="currentColor" /></div>
     <div className="fg-post-meta">
@@ -819,7 +840,7 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
       <button className="fg-action-button" onClick={() => onComments(post)} aria-label={`${post.comments || 0} comments`}><MessageCircle size={26} /><small>{(post.comments || 0).toLocaleString()}</small></button>
       <button className="fg-action-button" onClick={share} aria-label="Share post"><Share2 size={25} /><small>Share</small></button>
       <button className="fg-action-button" onClick={download} aria-label="Download watermarked post"><Download size={23} /><small>Download</small></button>
-      {post.media_kind === 'video' && <button className="fg-action-button" onClick={onMute} aria-label={muted ? 'Turn sound on' : 'Mute video'}>{muted ? <VolumeX size={23} /> : <Volume2 size={23} />}<small>Sound</small></button>}
+      {post.media_kind === 'video' && <button className="fg-action-button" onClick={toggleSound} aria-pressed={!muted} aria-label={muted ? 'Turn sound on' : 'Mute video'}>{muted ? <VolumeX size={23} /> : <Volume2 size={23} />}<small>Sound</small></button>}
       {post.media_kind === 'image' && post.audio_url && <PhotoMusicAction post={post} api={api} publicOnly={guest || publicOnly} onNotice={setNotice} />}
       <div className="fg-post-menu-wrap"><button className="fg-action-button" onClick={() => setMenuOpen((open) => !open)} aria-label="More post options"><MoreHorizontal size={24} /><small>More</small></button>{menuOpen && <div className="fg-post-menu"><button onClick={() => { setMenuOpen(false); onReport(post); }}>Report</button>{user && author.id === user.id && <button onClick={() => { setMenuOpen(false); onDelete(post); }}>Delete post</button>}</div>}</div>
     </aside>
@@ -854,7 +875,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   const [hasMore, setHasMore] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [createKind, setCreateKind] = useState('post');
-  const [muted, setMuted] = useState(true);
+  const [muted, setMuted] = useState(false);
   const [profile, setProfile] = useState(null);
   const [pictureVersion, setPictureVersion] = useState(0);
   const feedRef = useRef(null);
@@ -1084,13 +1105,13 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
       <div className="fg-sidebar-bottom">{!impersonating && <button onClick={() => showSocialView('settings')}>Settings</button>}<button onClick={() => showSocialView('guidelines')}>Community guidelines</button>{!impersonating && <PwaInstallButton />}<div className="fg-sidebar-account"><button onClick={() => openProfile(user.username)}><Avatar author={user} api={api} refreshKey={pictureVersion} /><span><b>@{user.username}</b><small>{user.full_name}</small></span></button><button className="fg-sidebar-signout" onClick={onSignOut} aria-label="Sign out">Sign out</button></div></div>
     </aside>
     <main className="fg-social-main">
-      {(view === 'for_you' || view === 'following' || view === 'youtube') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>YouTube</button></header>}
-      <header className={`fg-mobile-header ${['workspace', 'settings', 'guidelines'].includes(view) ? 'workspace-hidden' : ''}`}><button aria-label="Go to Home" onClick={() => showSocialView('for_you')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch" role="tablist" aria-label="Feed selection"><button className={view === 'following' ? 'active' : ''} onClick={() => showSocialView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => showSocialView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => showSocialView('youtube')}>Videos</button></div><button aria-label="Discover" onClick={() => showSocialView('discover')}><Search size={21} /></button>{!impersonating && <PwaInstallButton compact />}</header>
+      {(view === 'for_you' || view === 'following' || view === 'youtube') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>Reels</button></header>}
+      <header className={`fg-mobile-header ${['workspace', 'settings', 'guidelines'].includes(view) ? 'workspace-hidden' : ''}`}><button aria-label="Go to Home" onClick={() => showSocialView('for_you')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch" role="tablist" aria-label="Feed selection"><button className={view === 'following' ? 'active' : ''} onClick={() => showSocialView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => showSocialView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => showSocialView('youtube')}>Reels</button></div><button aria-label="Discover" onClick={() => showSocialView('discover')}><Search size={21} /></button>{!impersonating && <PwaInstallButton compact />}</header>
       {(view === 'for_you' || view === 'following') && <>
         {stories.length > 0 && <div className="fg-stories-strip"><button className="fg-story-add" onClick={() => { setCreateKind('story'); setCreateOpen(true); }}><span><Plus size={18} /></span><small>Your story</small></button>{stories.slice(0, 12).map((item) => <button key={item.id} className="fg-story-person" onClick={() => setStory(item)}><span><Avatar author={item.author} size="story" api={api} refreshKey={pictureVersion} /></span><small><VerifiedLabel author={item.author}>@{item.author.username}</VerifiedLabel></small></button>)}</div>}
         <div className="fg-feed-scroll" ref={feedRef} onScroll={(event) => { const node = event.currentTarget; if (hasMore && !feedLoading && node.scrollHeight - node.scrollTop - node.clientHeight < 450) loadOlder(); }}>
           {pendingPosts.length > 0 && <button className="fg-new-posts" onClick={revealPendingPosts}>{pendingPosts.length} new {pendingPosts.length === 1 ? 'post' : 'posts'} · Show now</button>}
-          {posts.map((post) => <FeedPost key={post.id} post={post} api={api} user={user} muted={muted} onMute={() => setMuted((value) => !value)} onComments={openComments} onFollow={(row) => row.author.following_me ? unfollow(row.author) : follow(row.author)} onReport={reportPost} onDelete={deletePost} onProfile={openProfile} />)}
+          {posts.map((post) => <FeedPost key={post.id} post={post} api={api} user={user} muted={muted} onMute={() => setMuted((value) => !value)} onAutoplayBlocked={() => setMuted(true)} onComments={openComments} onFollow={(row) => row.author.following_me ? unfollow(row.author) : follow(row.author)} onReport={reportPost} onDelete={deletePost} onProfile={openProfile} />)}
           {!posts.length && !feedLoading && <section className="fg-feed-empty"><span><Users size={25} /></span><h2>{view === 'following' ? 'Your Following feed is quiet' : 'Your community feed is ready'}</h2><p>{view === 'following' ? 'Follow FLOOD GATE community members to see their posts here.' : 'When people share community photos and videos, they appear here.'}</p><button onClick={() => setView(view === 'following' ? 'discover' : 'discover')}>Find people</button><button className="secondary" onClick={() => { setCreateKind('post'); setCreateOpen(true); }}>Create a post</button></section>}
           {feedLoading && <div className="fg-feed-loading">Loading community posts…</div>}
           {hasMore && !feedLoading && <button className="fg-load-more" onClick={loadOlder}>Load more posts</button>}
