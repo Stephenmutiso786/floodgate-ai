@@ -273,7 +273,6 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [profileDraft, setProfileDraft] = useState({ full_name: '', phone_number: '' });
   const [profileSaving, setProfileSaving] = useState(false);
-  const [authChecking, setAuthChecking] = useState(true);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [resetToken, setResetToken] = useState(null);
   const [guestAuthOpen, setGuestAuthOpen] = useState(false);
@@ -488,9 +487,6 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    const startupFallback = window.setTimeout(() => {
-      if (alive) setAuthChecking(false);
-    }, 3500);
     const url = new URL(window.location.href);
     const actionToken = url.searchParams.get('token');
     if (url.pathname.endsWith('/reset-password') && actionToken) setResetToken(actionToken);
@@ -504,15 +500,13 @@ export default function App() {
       if (!alive || tokenRef.current || !navigator.onLine) return;
       refreshSession().catch(() => {});
     };
-    refreshSession().catch(() => {}).finally(() => {
-      window.clearTimeout(startupFallback);
-      if (alive) setAuthChecking(false);
-    });
+    // The public experience works without a session. Restore saved sign-ins in
+    // the background so a slow or unavailable auth proxy cannot hide the app.
+    refreshSession().catch(() => {});
     window.addEventListener('online', recoverSession);
     document.addEventListener('visibilitychange', recoverSession);
     return () => {
       alive = false;
-      window.clearTimeout(startupFallback);
       window.removeEventListener('online', recoverSession);
       document.removeEventListener('visibilitychange', recoverSession);
     };
@@ -1001,7 +995,6 @@ export default function App() {
 
   const highCount = alerts.filter((alert) => ['HIGH', 'VERY HIGH', 'EXTREME'].includes(alert.severity)).length;
   const unreadCount = notifications.filter((item) => !item.read_at).length;
-  if (authChecking) return <div className="loading-screen" aria-label="Loading FLOOD GATE workspace"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><div className="loading-skeleton-shell"><span /><span /><span /></div><div className="loading-skeleton-grid"><span /><span /><span /></div></div>;
   if (!user || !token) {
     if (resetToken) return <AuthScreen notice={notice} resetToken={resetToken} onAuthenticated={setSession} theme={theme} setTheme={setTheme} />;
     return <><GuestExperience onRequestAuth={requestGuestAuth} theme={theme} setTheme={setTheme} />{guestAuthOpen && <AuthScreen modal initialMode={guestAuthMode} notice={guestAuthReason} onClose={() => setGuestAuthOpen(false)} onAuthenticated={finishGuestAuth} theme={theme} setTheme={setTheme} />}</>;

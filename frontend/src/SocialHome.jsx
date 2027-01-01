@@ -708,7 +708,12 @@ export function PublicSocialHome({ onRequestAuth, toolRequest }) {
         publicRequest(`/api/v1/social/feed?scope=for_you&limit=12${cursor}`),
         publicRequest('/api/v1/social/stories'),
       ]);
-      let nextPosts = append ? [...posts, ...feed.posts] : feed.posts;
+      const feedPosts = Array.isArray(feed?.posts) ? feed.posts : [];
+      const nextStories = Array.isArray(storyRows) ? storyRows : [];
+      if (!Array.isArray(feed?.posts) || !Array.isArray(storyRows)) {
+        setNotice('The community feed returned incomplete data. Try again shortly.');
+      }
+      let nextPosts = append ? [...posts, ...feedPosts] : feedPosts;
       if (!append && sharedPostRef.current) {
         try {
           const shared = await publicRequest(`/api/v1/social/posts/${encodeURIComponent(sharedPostRef.current)}`);
@@ -716,7 +721,9 @@ export function PublicSocialHome({ onRequestAuth, toolRequest }) {
         } catch (error) { setNotice(`Shared post could not be opened: ${error.message}`); }
       }
       setPosts(nextPosts);
-      cursorRef.current = feed.next_before_id || null; setHasMore(Boolean(feed.next_before_id)); setStories(storyRows);
+      cursorRef.current = feed?.next_before_id || null;
+      setHasMore(Boolean(feed?.next_before_id));
+      setStories(nextStories);
       if (sharedPostRef.current) window.setTimeout(() => feedRef.current?.querySelector(`[data-post-id="${sharedPostRef.current}"]`)?.scrollIntoView({ block: 'start' }), 80);
     } catch (error) { setNotice(error.message); }
     finally { loadingRef.current = false; setLoading(false); setLoadingMore(false); }
@@ -725,6 +732,10 @@ export function PublicSocialHome({ onRequestAuth, toolRequest }) {
   async function syncLatestPosts() {
     try {
       const feed = await publicRequest('/api/v1/social/feed?scope=for_you&limit=12');
+      if (!Array.isArray(feed?.posts)) {
+        setNotice('Could not sync new community posts because the feed response was incomplete.');
+        return;
+      }
       const known = new Set([...posts, ...pendingPosts].map((post) => post.id));
       const incoming = feed.posts.filter((post) => !known.has(post.id));
       if (!incoming.length) return;
@@ -744,7 +755,10 @@ export function PublicSocialHome({ onRequestAuth, toolRequest }) {
     event?.preventDefault?.();
     const term = search.trim().replace(/^@/, '');
     if (term.length < 2) { setProfiles([]); return; }
-    try { setProfiles((await publicRequest(`/api/v1/social/profiles/search?q=${encodeURIComponent(term)}`)).users); }
+    try {
+      const result = await publicRequest(`/api/v1/social/profiles/search?q=${encodeURIComponent(term)}`);
+      setProfiles(Array.isArray(result?.users) ? result.users : []);
+    }
     catch (error) { setNotice(error.message); }
   }
   async function openProfile(username) {
