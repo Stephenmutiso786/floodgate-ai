@@ -37,6 +37,7 @@
 .fg-pwa-install{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:34px;padding:0 10px;border:1px solid #ffffff25;border-radius:8px;background:#151719;color:#f4f6f6;font:650 10px Inter,ui-sans-serif,system-ui,sans-serif;cursor:pointer}
 .fg-pwa-install:hover:not(:disabled){border-color:#25d7cf;color:#25d7cf}
 .fg-pwa-install:disabled{cursor:default;opacity:.65}
+.fg-pwa-install-status{display:inline-flex;align-items:center;color:#8fded9;font-size:9px;line-height:1.4}
 .fg-sidebar-bottom .fg-pwa-install{width:100%;justify-content:flex-start;border-color:#25292b;background:#111314;color:#d5dadd}
 .fg-pwa-dialog-scrim{position:fixed;z-index:5000;inset:0;display:grid;place-items:center;padding:16px;background:#020405c9;backdrop-filter:blur(5px)}
 .fg-pwa-dialog{width:min(390px,100%);padding:18px;border:1px solid #343b3e;border-radius:16px;background:#111517;color:#f5f7f7;box-shadow:0 24px 80px #000a}
@@ -549,3 +550,29 @@
   .fg-social-tool-panel{padding:12px}
 }
 @media(max-width:370px){.fg-discover-tool-grid{grid-template-columns:1fr}.fg-discover-tool-grid>button{min-height:110px}}
+
+/* Settings directory and real account-security controls. */
+.fg-settings-directory{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin:2px 0 8px}
+.fg-settings-directory>section{min-width:0;padding:12px;border:1px solid #252e30;border-radius:13px;background:linear-gradient(145deg,#13191a,#101415)}
+.fg-settings-directory>section>small{display:block;margin:0 0 7px 3px;color:#66aaa5;font-size:8px;font-weight:850;letter-spacing:.14em}
+.fg-settings-directory>section>button{display:grid;grid-template-columns:20px minmax(0,1fr) 16px;align-items:center;gap:9px;width:100%;min-height:53px;padding:8px 6px;border:0;border-top:1px solid #252c2e;background:transparent;color:#d4dddd;text-align:left;cursor:pointer;transition:background .14s,color .14s}
+.fg-settings-directory>section>button>svg:first-child{color:#62d7d0}
+.fg-settings-directory>section>button>svg:last-child{color:#7d898b}
+.fg-settings-directory>section>button>span{display:grid;gap:3px;min-width:0}
+.fg-settings-directory>section>button b{font-size:10px;line-height:1.2}
+.fg-settings-directory>section>button small{overflow:hidden;color:#899598;font-size:8px;line-height:1.35;text-overflow:ellipsis;white-space:nowrap}
+.fg-settings-directory>section>button:hover{border-radius:7px;background:#1a2525;color:#fff}
+.fg-settings-directory>section>button:focus-visible,.fg-settings-security-actions button:focus-visible,.fg-settings-session-list button:focus-visible{outline:2px solid #71eee7;outline-offset:2px}
+.fg-settings-section-heading[id],.fg-settings-card[id]{scroll-margin-top:20px}
+.fg-settings-session-list{display:grid;gap:7px;margin:4px 0 12px}
+.fg-settings-session-list>article{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #283032}
+.fg-settings-session-list>article>span{display:grid;gap:4px;min-width:0}
+.fg-settings-session-list>article b{overflow-wrap:anywhere;color:#e6eded;font-size:9px}
+.fg-settings-session-list>article small,.fg-settings-session-list>small{color:#899598;font-size:8px;line-height:1.45}
+.fg-settings-session-list>article button,.fg-settings-security-actions button{flex:0 0 auto;min-height:30px;padding:0 9px;border:1px solid #344243;border-radius:7px;background:#192121;color:#dce8e7;font-size:8px;font-weight:750;cursor:pointer}
+.fg-settings-security-actions{display:flex;flex-wrap:wrap;gap:8px}
+.fg-settings-session-list>article button:disabled,.fg-settings-security-actions button:disabled{opacity:.45;cursor:not-allowed}
+.fg-settings-security-actions button:hover:not(:disabled),.fg-settings-session-list>article button:hover:not(:disabled){border-color:#43817d;background:#1c2a29}
+.fg-action-button:disabled{opacity:.48;cursor:not-allowed}
+.fg-reduce-motion *,html.fg-reduce-motion *{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+@media(max-width:800px){.fg-settings-directory{grid-template-columns:1fr;gap:7px}.fg-settings-directory>section{padding:10px 12px}.fg-settings-directory>section>button{min-height:49px}.fg-settings-session-list>article{align-items:flex-start}.fg-settings-session-list>article button{margin-top:2px}}

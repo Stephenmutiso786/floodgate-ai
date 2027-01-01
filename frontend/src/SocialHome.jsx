@@ -1,22 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, AtSign, BadgeCheck, Camera, CloudRain, Compass, Download, Heart, House, ImagePlus, Inbox, LayoutGrid, LockKeyhole, MessageCircle, MoreHorizontal, Music2, Play, Plus, Search, Send, Settings as SettingsIcon, Share2, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowLeft, AtSign, BadgeCheck, Bell, Camera, ChevronRight, CloudRain, Compass, Download, FileVideo, Heart, House, ImagePlus, Inbox, KeyRound, LayoutGrid, LockKeyhole, MessageCircle, MoreHorizontal, Music2, Play, Plus, RefreshCw, Search, Send, Settings as SettingsIcon, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
 import './social-home.css';
 import './social-feed.css';
 import SocialToolPanel from './SocialToolPanel.jsx';
 import CommunityGuidelines from './CommunityGuidelines.jsx';
 import API_BASE from './apiBase.js';
+import { apiConnectionMessage, fetchApi } from './apiFetch.js';
 import PwaInstallButton from './PwaInstallButton.jsx';
 
 async function publicRequest(path, init = {}) {
   let response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
+    response = await fetchApi(`${API_BASE}${path}`, {
       credentials: 'include',
       ...init,
       headers: { 'X-FG-Request': 'web', ...(init.headers || {}) },
     });
   } catch (cause) {
-    const error = new Error(`FLOOD GATE could not reach the API at ${API_BASE || window.location.origin}. Check the backend service and the frontend /api proxy.`);
+    const error = new Error(apiConnectionMessage(`${API_BASE}${path}`));
     error.cause = cause;
     throw error;
   }
@@ -58,7 +59,7 @@ function createScopedSocialApi(accessToken) {
         xhr.send(requestOptions.body);
       });
     }
-    const response = await fetch(`${API_BASE}${path}`, {
+    const response = await fetchApi(`${API_BASE}${path}`, {
       ...requestOptions,
       credentials: 'include',
       headers: { ...(requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? { 'Content-Type': 'application/json' } : {}),
@@ -218,22 +219,34 @@ function YouTubeFeedPanel({ api = null, publicOnly = false }) {
   </section>;
 }
 
-function SocialSettings({ api, user, isPrivate, onPrivacy, onUserUpdated, onOpenWorkspace, onDeactivate, pictureVersion, onPictureChanged, flash, showError }) {
+function SocialSettings({ api, user, isPrivate, onPrivacy, onUserUpdated, onOpenWorkspace, onDeactivate, onManagePosts, onRefreshFeed, onSignOut, pictureVersion, onPictureChanged, flash, showError }) {
   const [draft, setDraft] = useState({ full_name: user.full_name || '', phone_number: user.phone_number || '', bio: user.bio || '' });
   const [username, setUsername] = useState(user.username || '');
   const [usernameState, setUsernameState] = useState(null);
   const [suggestions, setSuggestions] = useState([]);
   const [preferences, setPreferences] = useState(null);
+  const [socialSettings, setSocialSettings] = useState(null);
+  const [sessions, setSessions] = useState([]);
   const [saving, setSaving] = useState(false);
   const [pictureBusy, setPictureBusy] = useState(false);
   const [usernameBusy, setUsernameBusy] = useState(false);
+  const [securityBusy, setSecurityBusy] = useState(false);
+  const [reduceMotion, setReduceMotion] = useState(() => {
+    try { return localStorage.getItem('fg-reduce-motion') === 'true'; } catch { return false; }
+  });
   useEffect(() => {
     setDraft({ full_name: user.full_name || '', phone_number: user.phone_number || '', bio: user.bio || '' });
     setUsername(user.username || '');
   }, [user.id, user.full_name, user.phone_number, user.bio, user.username]);
   useEffect(() => {
     api('/api/v1/auth/notification-preferences').then(setPreferences).catch((error) => showError?.(error.message));
+    api('/api/v1/social/settings').then(setSocialSettings).catch((error) => showError?.(error.message));
+    api('/api/v1/auth/sessions').then(setSessions).catch((error) => showError?.(error.message));
   }, [user.id]);
+  useEffect(() => {
+    document.documentElement.classList.toggle('fg-reduce-motion', reduceMotion);
+    try { localStorage.setItem('fg-reduce-motion', String(reduceMotion)); } catch { /* browser storage can be disabled */ }
+  }, [reduceMotion]);
   useEffect(() => {
     const normalized = username.trim().toLowerCase();
     if (normalized === user.username) { setUsernameState(true); setSuggestions([]); return undefined; }
@@ -280,11 +293,61 @@ function SocialSettings({ api, user, isPrivate, onPrivacy, onUserUpdated, onOpen
     try { setPreferences(await api('/api/v1/auth/notification-preferences', { method: 'PATCH', body: { [key]: value } })); }
     catch (error) { setPreferences(previous); showError?.(error.message); }
   }
+  async function updateSocialSetting(key, value) {
+    const previous = socialSettings;
+    setSocialSettings((current) => current ? { ...current, [key]: value } : current);
+    try { setSocialSettings(await api('/api/v1/social/settings', { method: 'PATCH', body: { [key]: value } })); }
+    catch (error) { setSocialSettings(previous); showError?.(error.message); }
+  }
+  function scrollToSetting(id) {
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  async function sendPasswordReset() {
+    setSecurityBusy(true);
+    try {
+      const result = await api('/api/v1/auth/password-reset/request', { method: 'POST', body: { email: user.email } });
+      flash?.(result.message || 'Password reset instructions were sent if email delivery is available.');
+    } catch (error) { showError?.(error.message); }
+    finally { setSecurityBusy(false); }
+  }
+  async function revokeSession(session) {
+    setSecurityBusy(true);
+    try {
+      await api(`/api/v1/auth/sessions/${encodeURIComponent(session.id)}`, { method: 'DELETE' });
+      setSessions((rows) => rows.filter((row) => row.id !== session.id));
+      if (session.is_current) onSignOut?.();
+      else flash?.('Device session ended.');
+    } catch (error) { showError?.(error.message); }
+    finally { setSecurityBusy(false); }
+  }
+  async function revokeAllSessions() {
+    setSecurityBusy(true);
+    try {
+      await api('/api/v1/auth/logout-all', { method: 'POST' });
+      onSignOut?.();
+    } catch (error) { showError?.(error.message); setSecurityBusy(false); }
+  }
   return <section className="fg-settings-view">
-    <header className="fg-settings-hero"><span>YOUR ACCOUNT</span><h1>Settings</h1><p>Keep your profile current and choose how FLOOD GATE reaches you.</p><div className="fg-settings-account"><Avatar author={user} size="small" api={api} refreshKey={pictureVersion} /><span><b><VerifiedLabel author={user}>{user.full_name || user.username}</VerifiedLabel></b><small>@{user.username}</small></span><i>ACCOUNT</i></div></header>
+    <header className="fg-settings-hero"><span>YOUR ACCOUNT</span><h1>Settings and privacy</h1><p>Manage your account, community privacy, warnings, and app experience.</p><div className="fg-settings-account"><Avatar author={user} size="small" api={api} refreshKey={pictureVersion} /><span><b><VerifiedLabel author={user}>{user.full_name || user.username}</VerifiedLabel></b><small>@{user.username}</small></span><i>ACCOUNT</i></div></header>
+
+    <nav className="fg-settings-directory" aria-label="Settings categories">
+      <section><small>ACTIVITY</small>
+        <button onClick={onManagePosts}><FileVideo size={17} /><span><b>Manage posts</b><small>Review your profile and posts</small></span><ChevronRight size={17} /></button>
+        <button onClick={onRefreshFeed}><RefreshCw size={17} /><span><b>Content preferences</b><small>Refresh your For You feed</small></span><ChevronRight size={17} /></button>
+        <button onClick={() => scrollToSetting('settings-notifications')}><Bell size={17} /><span><b>Notifications</b><small>Choose warning channels</small></span><ChevronRight size={17} /></button>
+      </section>
+      <section><small>ACCOUNT</small>
+        <button onClick={() => scrollToSetting('settings-account')}><UserRound size={17} /><span><b>Account</b><small>Profile and username</small></span><ChevronRight size={17} /></button>
+        <button onClick={() => scrollToSetting('settings-privacy')}><LockKeyhole size={17} /><span><b>Privacy</b><small>Posts, comments, messages, downloads</small></span><ChevronRight size={17} /></button>
+        <button onClick={() => scrollToSetting('settings-security')}><KeyRound size={17} /><span><b>Security &amp; permissions</b><small>Password and signed-in devices</small></span><ChevronRight size={17} /></button>
+      </section>
+      <section><small>APP</small>
+        <button onClick={() => scrollToSetting('settings-display')}><SettingsIcon size={17} /><span><b>App &amp; display</b><small>Accessibility preferences</small></span><ChevronRight size={17} /></button>
+      </section>
+    </nav>
 
     <div className="fg-settings-section-heading"><span><UserRound size={16} /></span><div><small>PROFILE</small><h2>Personal details</h2></div></div>
-    <section className="fg-settings-card fg-settings-profile-card"><div className="fg-settings-card-head"><div><h2>Profile information</h2><p>Your picture and verified badge appear next to your name across the community.</p></div><Avatar author={user} size="large" api={api} refreshKey={pictureVersion} /></div><label className="fg-picture-upload">{pictureBusy ? 'Uploading picture…' : <><Camera size={14} /> Change profile picture</>}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={uploadPicture} disabled={pictureBusy} /></label>
+    <section className="fg-settings-card fg-settings-profile-card" id="settings-account"><div className="fg-settings-card-head"><div><h2>Profile information</h2><p>Your picture and verified badge appear next to your name across the community.</p></div><Avatar author={user} size="large" api={api} refreshKey={pictureVersion} /></div><label className="fg-picture-upload">{pictureBusy ? 'Uploading picture…' : <><Camera size={14} /> Change profile picture</>}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={uploadPicture} disabled={pictureBusy} /></label>
       <form className="fg-settings-form" onSubmit={saveProfile}><label>Full name<input value={draft.full_name} minLength="2" maxLength="160" required onChange={(event) => setDraft((current) => ({ ...current, full_name: event.target.value }))} /></label><label>Bio<textarea rows="3" maxLength="240" value={draft.bio} placeholder="Tell the community a little about yourself" onChange={(event) => setDraft((current) => ({ ...current, bio: event.target.value }))} /><small>{draft.bio.length}/240 characters</small></label><label>Phone number<input type="tel" inputMode="tel" placeholder="+254712345678" pattern="\+[1-9][0-9]{7,14}" value={draft.phone_number} onChange={(event) => setDraft((current) => ({ ...current, phone_number: event.target.value }))} /><small>Changing your number turns phone alerts off until you verify it again.</small></label><button disabled={saving || draft.full_name.trim().length < 2}>{saving ? 'Saving…' : 'Save profile'}</button></form>
     </section>
 
@@ -294,13 +357,19 @@ function SocialSettings({ api, user, isPrivate, onPrivacy, onUserUpdated, onOpen
       <section className="fg-settings-card"><div className="fg-settings-card-title"><span><UserRound size={15} /></span><h2>Username</h2></div><p>Other members can find you with this unique username.</p><form className="fg-settings-form fg-username-form" onSubmit={saveUsername}><label>Username<input value={username} minLength="3" maxLength="24" pattern="[A-Za-z0-9_]+" required onChange={(event) => setUsername(event.target.value.toLowerCase())} /></label><button disabled={usernameBusy || usernameState !== true || username.trim().toLowerCase() === user.username}>{usernameBusy ? 'Saving…' : 'Save username'}</button></form>{usernameState === true && username.trim().toLowerCase() !== user.username && <small className="fg-setting-success">Username available</small>}{usernameState === false && <div className="fg-username-suggestions"><b>That username is taken. Try:</b>{suggestions.map((suggestion) => <button type="button" key={suggestion} onClick={() => setUsername(suggestion)}>@{suggestion}</button>)}</div>}</section>
     </div>
 
-    <div className="fg-settings-section-heading"><span><LockKeyhole size={16} /></span><div><small>YOUR EXPERIENCE</small><h2>Privacy and notifications</h2></div></div>
+    <div className="fg-settings-section-heading"><span><LockKeyhole size={16} /></span><div><small>YOUR EXPERIENCE</small><h2>Privacy</h2></div></div>
     <div className="fg-settings-grid">
-      <section className="fg-settings-card"><div className="fg-settings-card-title"><span><LockKeyhole size={15} /></span><h2>Privacy</h2></div><p>Choose who can follow you and view your posts.</p><label className="fg-setting-toggle"><span><b>Private profile</b><small>Approve new followers before they can see your posts.</small></span><input type="checkbox" checked={isPrivate} onChange={onPrivacy} /></label></section>
-      <section className="fg-settings-card"><div className="fg-settings-card-title"><span><ShieldAlert size={15} /></span><h2>Warning notifications</h2></div><p>FLOOD GATE selects an enabled phone delivery provider automatically.</p>{preferences ? <><label className="fg-setting-toggle"><span><b>Email warnings</b><small>{preferences.channels_available.email ? 'Receive approved warnings by email.' : 'Email delivery is not configured by the platform.'}</small></span><input type="checkbox" checked={preferences.email_alerts_enabled} disabled={!preferences.channels_available.email} onChange={(event) => updatePreference('email_alerts_enabled', event.target.checked)} /></label><label className="fg-setting-toggle"><span><b>Phone warnings</b><small>{preferences.phone_verified ? `${preferences.phone_number} · platform delivery: ${preferences.phone_delivery_channel || 'not available'}` : 'Verify your phone number before enabling alerts.'}</small></span><input type="checkbox" checked={preferences.phone_alerts_enabled} disabled={!preferences.phone_verified || !preferences.channels_available.sms && !preferences.channels_available.whatsapp} onChange={(event) => updatePreference('phone_alerts_enabled', event.target.checked)} /></label>{!preferences.phone_verified && <button className="fg-settings-link" onClick={() => onOpenWorkspace?.('Alerts')}>Verify a phone number<span>→</span></button>}</> : <p>Loading notification settings…</p>}</section>
+      <section className="fg-settings-card" id="settings-privacy"><div className="fg-settings-card-title"><span><LockKeyhole size={15} /></span><h2>Who can interact with you</h2></div><p>These options are enforced when people view, comment on, download, or message your account.</p><label className="fg-setting-toggle"><span><b>Private profile</b><small>Approve new followers before they can see your posts.</small></span><input type="checkbox" checked={isPrivate} onChange={onPrivacy} /></label>{socialSettings ? <><label className="fg-setting-toggle"><span><b>Allow comments</b><small>Let other members comment on your posts.</small></span><input type="checkbox" checked={socialSettings.allow_comments} onChange={(event) => updateSocialSetting('allow_comments', event.target.checked)} /></label><label className="fg-setting-toggle"><span><b>Allow direct messages</b><small>Messages remain limited to accounts that mutually follow each other.</small></span><input type="checkbox" checked={socialSettings.allow_messages} onChange={(event) => updateSocialSetting('allow_messages', event.target.checked)} /></label><label className="fg-setting-toggle"><span><b>Allow post downloads</b><small>Control whether other people can download your posted photos and videos.</small></span><input type="checkbox" checked={socialSettings.allow_downloads} onChange={(event) => updateSocialSetting('allow_downloads', event.target.checked)} /></label></> : <p>Loading privacy settings…</p>}</section>
+      <section className="fg-settings-card" id="settings-notifications"><div className="fg-settings-card-title"><span><Bell size={15} /></span><h2>Flood warning notifications</h2></div><p>In-app warnings appear in your FLOOD GATE inbox. Email and phone delivery depend on account verification and the providers enabled by the platform. Browser push notifications are not available in this web release.</p>{preferences ? <><label className="fg-setting-toggle"><span><b>In-app warnings</b><small>Show approved warnings in your notification inbox.</small></span><input type="checkbox" checked={preferences.in_app_alerts_enabled} onChange={(event) => updatePreference('in_app_alerts_enabled', event.target.checked)} /></label><label className="fg-setting-toggle"><span><b>Email warnings</b><small>{preferences.channels_available.email ? 'Receive approved warnings by email.' : 'Email delivery is not configured by the platform.'}</small></span><input type="checkbox" checked={preferences.email_alerts_enabled} disabled={!preferences.channels_available.email} onChange={(event) => updatePreference('email_alerts_enabled', event.target.checked)} /></label><label className="fg-setting-toggle"><span><b>Phone warnings</b><small>{preferences.phone_verified ? `${preferences.phone_number} · platform delivery: ${preferences.phone_delivery_channel || 'not available'}` : 'Verify your phone number before enabling alerts.'}</small></span><input type="checkbox" checked={preferences.phone_alerts_enabled} disabled={!preferences.phone_verified || !preferences.channels_available.sms && !preferences.channels_available.whatsapp} onChange={(event) => updatePreference('phone_alerts_enabled', event.target.checked)} /></label>{!preferences.phone_verified && <button className="fg-settings-link" onClick={() => onOpenWorkspace?.('Alerts')}>Verify a phone number<span>→</span></button>}</> : <p>Loading notification settings…</p>}</section>
     </div>
 
-    <div className="fg-settings-section-heading"><span><SettingsIcon size={16} /></span><div><small>ACCOUNT</small><h2>Account controls</h2></div></div>
+    <div className="fg-settings-section-heading" id="settings-display"><span><SettingsIcon size={16} /></span><div><small>APP &amp; DISPLAY</small><h2>Display and accessibility</h2></div></div>
+    <section className="fg-settings-card"><label className="fg-setting-toggle"><span><b>Reduce motion</b><small>Limit decorative animation in FLOOD GATE on this device.</small></span><input type="checkbox" checked={reduceMotion} onChange={(event) => setReduceMotion(event.target.checked)} /></label></section>
+
+    <div className="fg-settings-section-heading" id="settings-security"><span><KeyRound size={16} /></span><div><small>SECURITY &amp; SUPPORT</small><h2>Signed-in devices and password</h2></div></div>
+    <section className="fg-settings-card"><p>Review active browser sessions. Ending a session revokes its refresh token.</p><div className="fg-settings-session-list">{sessions.map((session) => <article key={session.id}><span><b>{session.user_agent || 'Browser session'}{session.is_current ? ' · This device' : ''}</b><small>{session.ip_address || 'IP not recorded'} · signed in {session.created_at ? new Date(session.created_at).toLocaleString() : 'at an unknown time'}</small></span><button disabled={securityBusy} onClick={() => revokeSession(session)}>End session</button></article>)}{!sessions.length && <small>No active device sessions found.</small>}</div><div className="fg-settings-security-actions"><button disabled={securityBusy} onClick={sendPasswordReset}>{securityBusy ? 'Working…' : 'Send password reset link'}</button><button disabled={securityBusy || !sessions.length} onClick={revokeAllSessions}>Sign out all devices</button></div></section>
+
+    <div className="fg-settings-section-heading"><span><UserRound size={16} /></span><div><small>ACCOUNT</small><h2>Account controls</h2></div></div>
     <button className="fg-settings-account-link" onClick={() => onOpenWorkspace?.('My profile')}><span><b>Identity details and account management</b><small>Review your account information and security details.</small></span><span>Open <b>→</b></span></button>
     {user.role !== 'SUPER_ADMIN' && <section className="fg-settings-card fg-deactivate-card"><div><h2>Deactivate account</h2><p>Your posts and profile will be hidden. You can sign in later to reactivate this account.</p></div><button onClick={onDeactivate}>Deactivate account</button></section>}
   </section>;
@@ -822,6 +891,8 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
     onMute();
   }
   const author = post.author || {};
+  const canComment = author.allow_comments !== false || author.id === user?.id;
+  const canDownload = author.allow_downloads !== false || author.id === user?.id;
   const followLabel = author.following_me ? 'Following' : author.follow_pending ? 'Requested' : 'Follow';
   return <article ref={cardRef} className={`fg-feed-post${heartBurst ? ' double-tap-liked' : ''}`} data-post-id={post.id} data-theme={post.photo_theme || 'classic'} onPointerUp={handleMediaPointerUp}>
     <Media item={post} api={api} publicOnly={guest || publicOnly} muted={muted} onAutoplayBlocked={onAutoplayBlocked} suppressPlaybackUntilRef={suppressPlaybackUntilRef} />
@@ -837,9 +908,9 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
     <aside className="fg-post-actions" aria-label="Post actions">
       <div className="fg-author-action"><button className="fg-avatar-button" onClick={() => onProfile(author.username)}><Avatar author={author} api={api} /></button>{(!user || author.id !== user.id) && <button className={`fg-follow-dot ${author.following_me ? 'following' : ''}`} onClick={() => onFollow(post)} aria-label={followLabel} title={followLabel}>{author.following_me ? <span>✓</span> : author.follow_pending ? <span>…</span> : <Plus size={14} />}</button>}</div>
       <button className={`fg-action-button ${liked ? 'liked' : ''}`} onClick={toggleLike} aria-pressed={liked} aria-label={`${likes} likes`}><Heart size={27} fill={liked ? 'currentColor' : 'none'} /><small>{likes.toLocaleString()}</small></button>
-      <button className="fg-action-button" onClick={() => onComments(post)} aria-label={`${post.comments || 0} comments`}><MessageCircle size={26} /><small>{(post.comments || 0).toLocaleString()}</small></button>
+      <button className="fg-action-button" onClick={() => onComments(post)} disabled={!canComment} title={canComment ? 'View comments' : 'Comments are turned off'} aria-label={canComment ? `${post.comments || 0} comments` : 'Comments are turned off'}><MessageCircle size={26} /><small>{canComment ? (post.comments || 0).toLocaleString() : 'Off'}</small></button>
       <button className="fg-action-button" onClick={share} aria-label="Share post"><Share2 size={25} /><small>Share</small></button>
-      <button className="fg-action-button" onClick={download} aria-label="Download watermarked post"><Download size={23} /><small>Download</small></button>
+      <button className="fg-action-button" onClick={download} disabled={!canDownload} title={canDownload ? 'Download post' : 'The creator turned off downloads'} aria-label={canDownload ? 'Download watermarked post' : 'Downloads are turned off'}><Download size={23} /><small>{canDownload ? 'Download' : 'Off'}</small></button>
       {post.media_kind === 'video' && <button className="fg-action-button" onClick={toggleSound} aria-pressed={!muted} aria-label={muted ? 'Turn sound on' : 'Mute video'}>{muted ? <VolumeX size={23} /> : <Volume2 size={23} />}<small>Sound</small></button>}
       {post.media_kind === 'image' && post.audio_url && <PhotoMusicAction post={post} api={api} publicOnly={guest || publicOnly} onNotice={setNotice} />}
       <div className="fg-post-menu-wrap"><button className="fg-action-button" onClick={() => setMenuOpen((open) => !open)} aria-label="More post options"><MoreHorizontal size={24} /><small>More</small></button>{menuOpen && <div className="fg-post-menu"><button onClick={() => { setMenuOpen(false); onReport(post); }}>Report</button>{user && author.id === user.id && <button onClick={() => { setMenuOpen(false); onDelete(post); }}>Delete post</button>}</div>}</div>
@@ -884,11 +955,17 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   const pendingPostRef = useRef(new URLSearchParams(window.location.search).get('social_post'));
 
   useEffect(() => {
+    try { document.documentElement.classList.toggle('fg-reduce-motion', localStorage.getItem('fg-reduce-motion') === 'true'); }
+    catch { document.documentElement.classList.remove('fg-reduce-motion'); }
+    return () => document.documentElement.classList.remove('fg-reduce-motion');
+  }, []);
+
+  useEffect(() => {
     if (activeWorkspace !== 'Home') setView('workspace');
   }, [activeWorkspace]);
 
   async function loadFeed(scope = view, append = false) {
-    if (loadingRef.current) return;
+    if (loadingRef.current) return false;
     loadingRef.current = true; setFeedLoading(true);
     try {
       const before = append && cursorRef.current ? `&before_id=${cursorRef.current}` : '';
@@ -909,7 +986,8 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
       setPosts(nextPosts); setStories(storyRows); setFollowRequests(requests);
       cursorRef.current = feed.next_before_id || null; setHasMore(Boolean(feed.next_before_id));
       if (sharedId) window.setTimeout(() => feedRef.current?.querySelector(`[data-post-id="${sharedId}"]`)?.scrollIntoView({ block: 'start' }), 80);
-    } catch (error) { if (error.status !== 401) showError?.(error.message); }
+      return true;
+    } catch (error) { if (error.status !== 401) showError?.(error.message); return false; }
     finally { loadingRef.current = false; setFeedLoading(false); }
   }
   async function loadConversations() {
@@ -1144,7 +1222,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
         {profile?.username === user.username && <><label className="fg-private-setting"><span><b>Private profile</b><small>Approve new followers before they see your posts.</small></span><input type="checkbox" checked={isPrivate} onChange={changePrivacy} /></label><button className="fg-create-profile-post" onClick={() => { setCreateKind('post'); setCreateOpen(true); }}><Plus size={18} />Create a post</button>{!!followRequests.length && <section className="fg-profile-requests"><h2>Follow requests · {followRequests.length}</h2>{followRequests.map((row) => <div key={row.id}><span><VerifiedLabel author={row.user}>@{row.user.username}</VerifiedLabel></span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}</>}
         <div className="fg-profile-posts">{profile?.posts?.map((post) => <button key={post.id} onClick={() => openPost(post)}><Media item={post} api={api} muted /><span>{post.media_kind === 'video' && <Play size={16} fill="currentColor" />} {post.likes.toLocaleString()} likes</span></button>)}{profile && !profile.posts?.length && <p>No posts on this profile yet.</p>}{!profile && <p>Loading profile…</p>}</div>
       </section>}
-      {view === 'settings' && !impersonating && <SocialSettings api={api} user={user} isPrivate={isPrivate} onPrivacy={changePrivacy} onUserUpdated={(updated) => { onUserUpdated?.(updated); setProfile((current) => current ? { ...current, ...updated } : current); }} onOpenWorkspace={(target) => { setView('workspace'); onOpenWorkspace?.(target); }} onDeactivate={onDeactivate} pictureVersion={pictureVersion} onPictureChanged={() => { setPictureVersion((value) => value + 1); loadFeed('for_you'); openProfile(user.username); }} flash={flash} showError={showError} />}
+      {view === 'settings' && !impersonating && <SocialSettings api={api} user={user} isPrivate={isPrivate} onPrivacy={changePrivacy} onUserUpdated={(updated) => { onUserUpdated?.(updated); setProfile((current) => current ? { ...current, ...updated } : current); }} onOpenWorkspace={(target) => { setView('workspace'); onOpenWorkspace?.(target); }} onManagePosts={() => { void openProfile(user.username); }} onRefreshFeed={async () => { if (loadingRef.current) { flash?.('Your feed is already loading.'); return; } showSocialView('for_you'); cursorRef.current = null; feedRef.current?.scrollTo({ top: 0, behavior: 'smooth' }); if (await loadFeed('for_you')) flash?.('For You feed refreshed.'); }} onSignOut={onSignOut} onDeactivate={onDeactivate} pictureVersion={pictureVersion} onPictureChanged={() => { setPictureVersion((value) => value + 1); loadFeed('for_you'); openProfile(user.username); }} flash={flash} showError={showError} />}
     </main>
     <nav className="fg-mobile-nav" aria-label="Community navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id || (id === 'for_you' && view === 'following') || (id === 'discover' && view === 'workspace') ? 'active' : ''} onClick={() => selectNav(id)} aria-current={view === id || (id === 'for_you' && view === 'following') || (id === 'discover' && view === 'workspace') ? 'page' : undefined}>{id === 'create' ? <span className="fg-create-nav"><Icon size={20} /></span> : <Icon size={20} />}<small>{label}</small></button>)}</nav>
     {createOpen && <div className="fg-dialog-scrim" role="presentation" onMouseDown={() => setCreateOpen(false)}><section className="fg-create-dialog" role="dialog" aria-modal="true" aria-label={createKind === 'story' ? 'Create a story' : 'Create a post'} onMouseDown={(event) => event.stopPropagation()}><header><button onClick={() => setCreateOpen(false)} aria-label="Close composer"><X size={20} /></button><b>Create</b><span /><button className="fg-dialog-story-toggle" onClick={() => setCreateKind(createKind === 'story' ? 'post' : 'story')}>{createKind === 'story' ? 'Post instead' : 'Add story'}</button></header><UploadComposer api={api} kind={createKind} onCreated={createKind === 'story' ? shareStory : sharePost} flash={flash} showError={showError} /></section></div>}

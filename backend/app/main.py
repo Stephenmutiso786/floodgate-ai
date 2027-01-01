@@ -384,6 +384,50 @@ async def logout(request: Request, response: Response, db: Session = Depends(get
     return ApiMessage(message="Session ended.")
 
 
+@app.get("/api/v1/auth/sessions")
+async def list_account_sessions(request: Request, user: User = Depends(get_authenticated_user),
+                                db: Session = Depends(get_db)):
+    now = utcnow()
+    rows = db.scalars(select(RefreshSession).where(
+        RefreshSession.user_id == user.id,
+        RefreshSession.revoked_at.is_(None),
+        RefreshSession.expires_at > now,
+    ).order_by(RefreshSession.created_at.desc()).limit(50)).all()
+    current = request.cookies.get("fg_refresh", "").split(".", 1)[0]
+    return [{"id": row.id, "created_at": row.created_at,
+             "last_used_at": row.last_used_at, "expires_at": row.expires_at,
+             "user_agent": row.user_agent, "ip_address": row.ip_address,
+             "is_current": row.id == current} for row in rows]
+
+
+@app.delete("/api/v1/auth/sessions/{session_id}", response_model=ApiMessage)
+async def revoke_account_session(session_id: str, request: Request, response: Response,
+                                 user: User = Depends(get_authenticated_user),
+                                 db: Session = Depends(get_db)):
+    session = db.get(RefreshSession, session_id)
+    if not session or session.user_id != user.id or session.revoked_at is not None:
+        raise HTTPException(status_code=404, detail="Active session not found.")
+    session.revoked_at = utcnow()
+    _audit(db, user.id, "account.session_revoked", "refresh_session", session.id)
+    if request.cookies.get("fg_refresh", "").startswith(f"{session.id}."):
+        _clear_refresh_cookie(response)
+    db.commit()
+    return ApiMessage(message="That device session has been ended.")
+
+
+@app.post("/api/v1/auth/logout-all", response_model=ApiMessage)
+async def logout_all_sessions(response: Response, user: User = Depends(get_authenticated_user),
+                             db: Session = Depends(get_db)):
+    ended = db.query(RefreshSession).filter(
+        RefreshSession.user_id == user.id,
+        RefreshSession.revoked_at.is_(None),
+    ).update({RefreshSession.revoked_at: utcnow()}, synchronize_session=False)
+    _clear_refresh_cookie(response)
+    _audit(db, user.id, "account.sessions_revoked", "user", user.id, {"count": ended})
+    db.commit()
+    return ApiMessage(message=f"Ended {ended} active session(s). Sign in again on this device.")
+
+
 @app.put("/api/v1/auth/username", response_model=UserPublic)
 async def update_username(payload: UsernameUpdate, request: Request,
                           user: User = Depends(get_authenticated_user), db: Session = Depends(get_db)):
@@ -757,6 +801,7 @@ def _notification_preferences(user: User, db: Session) -> NotificationPreference
     return NotificationPreferences(
         email_alerts_enabled=user.email_alerts_enabled,
         phone_alerts_enabled=user.phone_alerts_enabled,
+        in_app_alerts_enabled=user.in_app_alerts_enabled,
         phone_delivery_channel="sms" if sms_available else "whatsapp" if whatsapp_available else None,
         phone_verified=user.phone_verified,
         phone_number=user.phone_number,
@@ -1617,6 +1662,7 @@ async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN
     phone_channel = "sms" if sms_ready else "whatsapp" if whatsapp_ready else None
     target_users: set[int] = set()
     scheduled: dict[str, list[int]] = {"email": [], "sms": [], "whatsapp": []}
+    in_app_recipient_count = 0
     if alert.location_id:
         loc = db.get(MonitoredLocation, alert.location_id)
         if loc:
@@ -1629,14 +1675,16 @@ async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN
                 )).all())
     for user_id in target_users:
         recipient = db.get(User, user_id)
-        notification = InAppNotification(user_id=user_id, alert_id=alert.id,
-                                         title=alert.title,
-                                         message=f"{alert.area_label}: {alert.message} Safety action: {alert.safety_action}")
-        db.add(notification)
-        db.flush()
-        db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
-                                    channel="in_app", status="delivered", attempts=1,
-                                    provider_reference=f"in-app:{notification.id}"))
+        if recipient and recipient.in_app_alerts_enabled:
+            notification = InAppNotification(user_id=user_id, alert_id=alert.id,
+                                             title=alert.title,
+                                             message=f"{alert.area_label}: {alert.message} Safety action: {alert.safety_action}")
+            db.add(notification)
+            db.flush()
+            db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
+                                        channel="in_app", status="delivered", attempts=1,
+                                        provider_reference=f"in-app:{notification.id}"))
+            in_app_recipient_count += 1
         if recipient and recipient.is_active and recipient.is_verified and recipient.email_alerts_enabled:
             db.add(NotificationDelivery(alert_id=alert.id, user_id=user_id,
                                         channel="email", status="queued", attempts=0))
@@ -1669,7 +1717,7 @@ async def approve_alert(alert_id: int, user: User = Depends(require_roles(*ADMIN
                     delivery.status = "failed"
                     delivery.last_error = f"{channel.title()} delivery task could not be queued."
                 db.commit()
-    return {"alert": alert, "in_app_recipient_count": len(target_users),
+    return {"alert": alert, "in_app_recipient_count": in_app_recipient_count,
             "email_eligible_count": len(scheduled["email"]),
             "sms_eligible_count": len(scheduled["sms"]),
             "whatsapp_eligible_count": len(scheduled["whatsapp"]),

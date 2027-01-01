@@ -20,6 +20,7 @@ import KenyaCountyLayer from './KenyaCountyLayer.jsx';
 import { countyForCoordinates, loadKenyaCounties } from './kenyaCounties.js';
 import ExpandableMapFrame from './ExpandableMapFrame.jsx';
 import API from './apiBase.js';
+import { apiConnectionMessage, fetchApi } from './apiFetch.js';
 
 const ADMIN_ROLES = ['SUPER_ADMIN', 'ADMIN'];
 const MONITOR_ROLES = [...ADMIN_ROLES, 'MONITORING_OFFICER'];
@@ -310,7 +311,7 @@ export default function App() {
   const [draft, setDraft] = useState({ area_label: '', severity: 'MODERATE', title: '', message: '', safety_action: '', information_source: '' });
   const [emailAlerts, setEmailAlerts] = useState(false);
   const [notificationPreferences, setNotificationPreferences] = useState({
-    email_alerts_enabled: false, phone_alerts_enabled: false, phone_delivery_channel: null,
+    email_alerts_enabled: false, phone_alerts_enabled: false, in_app_alerts_enabled: true, phone_delivery_channel: null,
     phone_verified: false, phone_number: null, channels_available: { email: false, sms: false, whatsapp: false }
   });
   const [phoneInput, setPhoneInput] = useState('');
@@ -408,7 +409,7 @@ export default function App() {
             xhr.upload.addEventListener('progress', (event) => {
               onUploadProgress(event.lengthComputable ? Math.round((event.loaded / event.total) * 100) : null);
             });
-            xhr.addEventListener('error', () => reject(new Error(`FLOOD GATE could not reach the API at ${API || window.location.origin}. Check the backend service and the frontend /api proxy.`)));
+            xhr.addEventListener('error', () => reject(new Error(apiConnectionMessage(`${API}${path}`))));
             xhr.addEventListener('abort', () => reject(new Error('The upload was cancelled.')));
             xhr.addEventListener('load', () => {
               if (!xhr.status) { reject(new Error('The upload connection closed before the server responded.')); return; }
@@ -426,14 +427,14 @@ export default function App() {
             xhr.send(requestOptions.body);
           });
         }
-        return await fetch(`${API}${path}`, {
+        return await fetchApi(`${API}${path}`, {
           ...requestOptions,
           credentials: 'include',
           headers: { ...(requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? { 'Content-Type': 'application/json' } : {}), 'X-FG-Request': 'web', ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...requestOptions.headers },
           body: requestOptions.body && typeof requestOptions.body !== 'string' && !isFormData ? JSON.stringify(requestOptions.body) : requestOptions.body
         });
       } catch (cause) {
-        const error = new Error(`FLOOD GATE could not reach the API at ${API || window.location.origin}. Check the backend service and the frontend /api proxy.`);
+        const error = new Error(apiConnectionMessage(`${API}${path}`));
         error.cause = cause;
         throw error;
       }

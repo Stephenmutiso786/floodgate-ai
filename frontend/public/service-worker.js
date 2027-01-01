@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'flood-gate-pwa-';
-const CACHE_NAME = `${CACHE_PREFIX}v1`;
+const CACHE_NAME = `${CACHE_PREFIX}v2`;
 const SHELL_PATHS = [
   '/manifest.webmanifest',
   '/brand/flood-gate-mark.svg',

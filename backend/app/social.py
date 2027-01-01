@@ -23,7 +23,7 @@ from app.models import (AnonymousSocialLike, AuditLog, SocialBlock, SocialCommen
                         User, UserProfileImage, utcnow)
 from app.schemas import (SocialAppealReview, SocialCommentCreate, SocialMessageCreate,
                          SocialModerationActionCreate, SocialModerationAppealCreate,
-                         SocialReportCreate, PrivacyUpdate, SocialAdminFollowUpdate,
+                         SocialReportCreate, PrivacyUpdate, SocialSettingsUpdate, SocialAdminFollowUpdate,
                          SocialImpersonationCreate)
 from app.security import (bearer, get_current_user as platform_current_user,
                           get_authenticated_user, opaque_hash, require_roles)
@@ -168,6 +168,8 @@ def _user_card(user: User) -> dict[str, Any]:
     picture_version = int(user.updated_at.timestamp()) if user.updated_at else 0
     return {"id": user.id, "username": user.username, "full_name": user.full_name,
             "bio": user.bio, "is_private": user.is_private,
+            "allow_comments": user.allow_comments,
+            "allow_downloads": user.allow_downloads,
             "identity_status": user.identity_status,
             "badge_verified": user.badge_verified,
             "profile_picture_url": f"/api/v1/social/profiles/{user.username}/picture?v={picture_version}"
@@ -515,6 +517,9 @@ async def create_social_media_stream_token(post_id: int, user: User = Depends(ge
 async def download_social_post(post_id: int, viewer: User | None = Depends(optional_user),
                                db: Session = Depends(get_db)):
     post = _visible_post_or_404(db, post_id, viewer)
+    author = db.get(User, post.author_id)
+    if author and not author.allow_downloads and (not viewer or viewer.id != author.id):
+        raise HTTPException(status_code=403, detail="This creator has turned off post downloads.")
     extension = "mp4" if post.media_kind == "video" else "jpg"
     return Response(
         post.media_data,
@@ -581,7 +586,10 @@ async def toggle_anonymous_like(post_id: int, request: Request, response: Respon
 @router.get("/posts/{post_id}/comments")
 async def list_post_comments(post_id: int, limit: int = Query(default=100, ge=1, le=300),
                             viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
-    _visible_post_or_404(db, post_id, viewer)
+    post = _visible_post_or_404(db, post_id, viewer)
+    author = db.get(User, post.author_id)
+    if author and not author.allow_comments and (not viewer or viewer.id != author.id):
+        return []
     rows = db.scalars(select(SocialComment).where(SocialComment.post_id == post_id)
                       .order_by(SocialComment.created_at.asc()).limit(limit)).all()
     return [{"id": row.id, "post_id": row.post_id, "parent_id": row.parent_id,
@@ -592,7 +600,10 @@ async def list_post_comments(post_id: int, limit: int = Query(default=100, ge=1,
 @router.post("/posts/{post_id}/comments", status_code=status.HTTP_201_CREATED)
 async def create_post_comment(post_id: int, payload: SocialCommentCreate,
                               user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    _visible_post_or_404(db, post_id, user)
+    post = _visible_post_or_404(db, post_id, user)
+    author = db.get(User, post.author_id)
+    if author and not author.allow_comments and author.id != user.id:
+        raise HTTPException(status_code=403, detail="This creator has turned off comments.")
     parent = db.get(SocialComment, payload.parent_id) if payload.parent_id else None
     if payload.parent_id and (not parent or parent.post_id != post_id):
         raise HTTPException(status_code=404, detail="Reply target not found on this post.")
@@ -838,6 +849,33 @@ async def update_privacy(payload: PrivacyUpdate, user: User = Depends(get_curren
     return {"is_private": user.is_private}
 
 
+def _social_settings(user: User) -> dict[str, bool]:
+    return {"is_private": user.is_private, "allow_comments": user.allow_comments,
+            "allow_messages": user.allow_messages, "allow_downloads": user.allow_downloads}
+
+
+@router.get("/settings")
+async def get_social_settings(user: User = Depends(get_current_user)):
+    return _social_settings(user)
+
+
+@router.patch("/settings")
+async def update_social_settings(payload: SocialSettingsUpdate,
+                                 user: User = Depends(get_current_user),
+                                 db: Session = Depends(get_db)):
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=422, detail="Choose at least one setting to update.")
+    for name, value in changes.items():
+        if value is None:
+            raise HTTPException(status_code=422, detail="Privacy settings must be true or false.")
+        setattr(user, name, value)
+    _audit(db, user.id, "social.privacy_settings_updated", "user", user.id,
+           {"settings_updated": sorted(changes)})
+    db.commit()
+    return _social_settings(user)
+
+
 @router.post("/reports", status_code=status.HTTP_201_CREATED)
 async def create_content_report(payload: SocialReportCreate, request: Request,
                                 user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -900,6 +938,8 @@ async def start_conversation(username: str, user: User = Depends(get_current_use
     partner = db.scalar(select(User).where(User.username == username.lower(), User.is_active.is_(True)))
     if not partner or partner.id == user.id or partner.account_status != "active":
         raise HTTPException(status_code=404, detail="Account not found.")
+    if not partner.allow_messages:
+        raise HTTPException(status_code=403, detail="This account is not accepting new messages.")
     if _blocked_between(db, user.id, partner.id):
         raise HTTPException(status_code=403, detail="Messaging is unavailable while either account is blocked.")
     mutual = db.scalar(select(SocialFollow.id).where(
@@ -948,6 +988,10 @@ async def list_messages(conversation_id: int, before_id: int | None = Query(defa
 async def send_message(conversation_id: int, payload: SocialMessageCreate, request: Request,
                        user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     row = _conversation_for_user(db, conversation_id, user.id)
+    recipient_id = row.user_high_id if row.user_low_id == user.id else row.user_low_id
+    recipient = db.get(User, recipient_id)
+    if not recipient or not recipient.allow_messages:
+        raise HTTPException(status_code=403, detail="This account is not accepting messages.")
     await enforce_rate_limit(request, f"social-chat:{user.id}", limit=40, window_seconds=60)
     message = SocialMessage(conversation_id=row.id, sender_id=user.id, body=payload.body)
     row.updated_at = utcnow()

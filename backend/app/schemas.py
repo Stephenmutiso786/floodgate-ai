@@ -86,6 +86,13 @@ class PrivacyUpdate(BaseModel):
     is_private: bool
 
 
+class SocialSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    allow_comments: bool | None = None
+    allow_messages: bool | None = None
+    allow_downloads: bool | None = None
+
+
 class SocialCommentCreate(BaseModel):
     body: str = Field(min_length=1, max_length=1200)
     parent_id: int | None = Field(default=None, gt=0)
@@ -520,6 +527,7 @@ class AgricultureKnowledgeSourceUpdate(BaseModel):
 class NotificationPreferences(BaseModel):
     email_alerts_enabled: bool
     phone_alerts_enabled: bool
+    in_app_alerts_enabled: bool
     phone_delivery_channel: str | None
     phone_verified: bool
     phone_number: str | None
@@ -530,6 +538,7 @@ class NotificationPreferencesUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email_alerts_enabled: bool | None = None
     phone_alerts_enabled: bool | None = None
+    in_app_alerts_enabled: bool | None = None
 
 
 class PhoneVerificationRequest(BaseModel):
