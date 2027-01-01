@@ -181,6 +181,68 @@
 @media(max-width:800px){.fg-brand-logo{width:31px;height:31px}.fg-tools-view,.fg-settings-view{height:100%;padding:68px 13px calc(76px + env(safe-area-inset-bottom));}.fg-tools-view h1,.fg-settings-view h1{font-size:25px}.fg-tools-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.fg-tools-grid>button{grid-template-columns:30px minmax(0,1fr);min-height:133px;gap:4px 8px;padding:10px}.fg-tools-grid>button>span{width:30px;height:30px;border-radius:8px}.fg-tools-grid>button>span svg{width:17px;height:17px}.fg-tools-grid>button>b{font-size:10px}.fg-tools-grid>button>small{font-size:9px}.fg-settings-card{padding:13px}.fg-settings-form{grid-template-columns:1fr}.fg-settings-form label:first-child{grid-column:auto}.fg-username-form{grid-template-columns:1fr}.fg-username-form label:first-child{grid-column:auto}.fg-youtube-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.fg-youtube-card h3{font-size:9px}}
 @media(max-width:350px){.fg-tools-grid{grid-template-columns:1fr}.fg-youtube-grid{grid-template-columns:1fr}}
 
+/* Shared dark community surfaces for existing Flood Gate modules. */
+.fg-tools-view{width:min(100%,1280px);padding:clamp(24px,4vw,52px) clamp(15px,3.2vw,42px) calc(38px + env(safe-area-inset-bottom));background:radial-gradient(ellipse at 48% -20%,#13302e80,transparent 48%)}
+.fg-tools-view>header{max-width:1120px;margin:0 auto 26px;padding-bottom:18px;border-bottom:1px solid #22292b}
+.fg-tools-view>header>span{display:inline-flex;align-items:center;gap:8px;color:#55ddd5;font-size:9px;letter-spacing:.17em}
+.fg-tools-view>header>span:before{width:7px;height:7px;border-radius:50%;background:#42ddd3;box-shadow:0 0 12px #25d7cf80;content:""}
+.fg-tools-view h1{margin:9px 0 5px;font-size:clamp(26px,3.2vw,36px);letter-spacing:-.045em}
+.fg-tools-view>header>p{max-width:620px;font-size:12px;line-height:1.65}
+.fg-tools-grid{max-width:1120px;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:12px}
+.fg-tools-grid>button{position:relative;isolation:isolate;min-height:148px;padding:17px;border-color:#273033;border-radius:15px;background:linear-gradient(145deg,#14191b,#0e1112 85%);box-shadow:0 8px 28px #0003;transition:transform .18s ease,border-color .18s ease,background .18s ease,box-shadow .18s ease}
+.fg-tools-grid>button:before{position:absolute;z-index:-1;inset:0 auto 0 0;width:3px;background:linear-gradient(#29ddd3,#fe3b67);opacity:.65;content:""}
+.fg-tools-grid>button:hover{transform:translateY(-3px);border-color:#347a77;background:linear-gradient(145deg,#172120,#101516);box-shadow:0 14px 35px #0005}
+.fg-tools-grid>button>span{width:40px;height:40px;border-color:#2d5b59;border-radius:12px;background:linear-gradient(145deg,#173331,#10201f);color:#61e6de}
+.fg-tools-grid>button>b{font-size:13px;letter-spacing:-.01em}
+.fg-tools-grid>button>small{max-width:34ch;color:#a8b1b4;font-size:10px;line-height:1.55}
+.fg-tools-grid>button>i{margin-top:8px;color:#67e1da;font-size:9px}
+.fg-tools-view>.fg-settings-link{min-height:34px;margin:22px auto 0;padding:0 13px;border-color:#30383b;background:#15191b;color:#d4dddf}
+.fg-module-view{background:radial-gradient(ellipse at 52% -12%,#12302e45,transparent 52%),#08090b}
+.fg-module-header{min-height:82px;padding:14px clamp(16px,3vw,42px);border-color:#242a2d;background:#0c0f10eF;box-shadow:0 8px 28px #0002}
+.fg-module-header>button{border-color:#323a3c;border-radius:10px;background:#171c1e;color:#e9eeee;transition:border-color .16s ease,color .16s ease}
+.fg-module-header>div>span{display:flex;align-items:center;gap:7px}
+.fg-module-header>div>span:before{width:6px;height:6px;border-radius:50%;background:#35d7ce;content:""}
+.fg-module-header h1{font-size:clamp(18px,2.4vw,25px)}
+.fg-module-content{--accent:#43dcd4;--accent-strong:#25d7cf;background:radial-gradient(ellipse at 50% 0%,#14232125,transparent 48%);padding:clamp(17px,3vw,38px) clamp(13px,3.2vw,44px) calc(34px + env(safe-area-inset-bottom))}
+.fg-module-content .panel,.fg-module-content .stat-card,.fg-module-content .model-card,.fg-module-content .report-card,.fg-module-content .agri-dashboard-links,.fg-module-content .api-card,.fg-module-content .agri-record,.fg-module-content .animal-row,.fg-module-content .learning-case,.fg-module-content .learning-feedback-form{border-radius:15px!important;box-shadow:0 8px 28px #0002!important}
+.fg-module-content .command-heading,.fg-module-content .section-heading,.fg-module-content .agri-heading{margin-bottom:20px}
+.fg-module-content .command-heading h1,.fg-module-content .section-heading h1,.fg-module-content .agri-heading h1{letter-spacing:-.035em}
+.fg-module-content .command-eyebrow,.fg-module-content .section-heading small,.fg-module-content .agri-heading>div>small{letter-spacing:.15em}
+.fg-module-content .primary,.fg-module-content .enterprise-primary{border-radius:9px!important;background:linear-gradient(110deg,#32d9d0,#58e3dc)!important;color:#061211!important;box-shadow:0 5px 18px #25d7cf20}
+.fg-module-content .secondary,.fg-module-content .text-button{border-radius:9px}
+.fg-module-content .input:focus,.fg-module-content input:focus,.fg-module-content textarea:focus,.fg-module-content select:focus{border-color:#35d7ce!important;box-shadow:0 0 0 3px #25d7cf20!important}
+.fg-module-content .provider-row,.fg-module-content .location-card,.fg-module-content .admin-alert,.fg-module-content .audit-row{border-radius:10px}
+.fg-admin-follow-note{margin:-3px 0 10px;color:var(--muted,#aab3b7);font-size:10px;line-height:1.55}
+.fg-admin-follow-note b{color:var(--text,#f0f3f4)}
+.fg-suggested-section{max-width:960px;margin:0 auto 22px;padding:15px;border:1px solid #252e30;border-radius:14px;background:linear-gradient(145deg,#101718,#0d1011);box-shadow:0 9px 30px #0002}
+.fg-suggested-heading{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:11px}
+.fg-suggested-heading>div>span{color:#58dcd5;font-size:8px;font-weight:850;letter-spacing:.16em}
+.fg-suggested-heading h2{margin:4px 0 0;font-size:15px;letter-spacing:-.02em}
+.fg-suggested-heading>button{min-height:30px;padding:0 10px;border:1px solid #313b3d;border-radius:8px;background:#161c1d;color:#c9d2d4;font-size:9px;font-weight:750;cursor:pointer}
+.fg-suggested-heading>button:disabled{opacity:.55;cursor:wait}
+.fg-suggested-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:8px}
+.fg-suggested-grid>article{display:flex;align-items:center;gap:8px;min-width:0;padding:9px;border:1px solid #252c2e;border-radius:11px;background:#121617}
+.fg-suggested-grid .fg-result-main{gap:8px}
+.fg-suggested-grid .fg-result-main .social-avatar{width:36px;height:36px;flex:none}
+.fg-suggested-grid .fg-result-main b{font-size:10px}
+.fg-suggested-grid .fg-result-main small{max-width:20ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9px}
+.fg-suggested-grid .fg-follow-cta,.fg-suggested-grid .fg-follow-state{min-width:70px;min-height:29px;font-size:9px}
+.fg-suggestions-note{margin:6px 0 1px;color:#98a3a6;font-size:10px;line-height:1.5}
+@media(max-width:800px){
+  .fg-tools-view{padding:68px 14px calc(82px + env(safe-area-inset-bottom));background:radial-gradient(ellipse at 50% -10%,#14302e70,transparent 45%)}
+  .fg-tools-view>header{margin-bottom:17px;padding-bottom:14px}
+  .fg-tools-grid{gap:8px}
+  .fg-tools-grid>button{min-height:139px;padding:11px;border-radius:13px}
+  .fg-tools-grid>button>b{font-size:10px}
+  .fg-tools-grid>button>small{font-size:9px}
+  .fg-module-header{background:#0b0e0ff2}
+  .fg-suggested-section{margin-bottom:17px;padding:11px;border-radius:12px}
+  .fg-suggested-grid{grid-template-columns:1fr}
+  .fg-mobile-nav button{flex:1;min-width:0;padding-right:2px;padding-left:2px}
+  .fg-mobile-nav small{font-size:7.5px}
+}
+@media(max-width:360px){.fg-mobile-nav button{gap:2px}.fg-mobile-nav button svg{width:18px;height:18px}.fg-mobile-nav small{font-size:7px}}
+
 /* Existing FLOOD GATE modules render inside the community shell. */
 .fg-module-view{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;overflow:hidden;background:#050607;color:#f4f6f7}
 .fg-module-header{display:flex;align-items:center;gap:18px;flex:none;min-height:78px;padding:13px clamp(16px,3vw,36px);border-bottom:1px solid #202326;background:#08090a}

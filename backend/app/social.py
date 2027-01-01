@@ -8,7 +8,7 @@ import jwt
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import event, func, or_, select
+from sqlalchemy import case, event, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -538,6 +538,37 @@ async def search_profiles(q: str = Query(min_length=2, max_length=80),
                       if not viewer or not _blocked_between(db, viewer.id, user.id)]}
 
 
+@router.get("/profiles/suggestions")
+async def suggest_profiles(limit: int = Query(default=8, ge=1, le=24),
+                           viewer: User = Depends(get_authenticated_user),
+                           db: Session = Depends(get_db)):
+    conditions = [User.is_active.is_(True), User.account_status == "active",
+                  User.username.is_not(None), User.profile_complete.is_(True),
+                  User.id != viewer.id]
+    already_followed = select(SocialFollow.followed_id).where(
+        SocialFollow.follower_id == viewer.id,
+        SocialFollow.status.in_(("active", "pending")),
+    )
+    conditions.append(~User.id.in_(already_followed))
+    blocked = select(SocialBlock.id).where(or_(
+        (SocialBlock.blocker_id == viewer.id) & (SocialBlock.blocked_id == User.id),
+        (SocialBlock.blocker_id == User.id) & (SocialBlock.blocked_id == viewer.id),
+    )).exists()
+    conditions.append(~blocked)
+    rows = db.scalars(select(User).where(*conditions)
+                      .order_by(case((User.role == "SUPER_ADMIN", 0),
+                                     (User.role == "ADMIN", 1), else_=2),
+                                User.created_at.desc(), User.username.asc())
+                      .limit(limit)).all()
+    suggestions = []
+    for target in rows:
+        card = _user_card(target)
+        card["following_me"] = False
+        card["follow_pending"] = False
+        suggestions.append(card)
+    return {"users": suggestions}
+
+
 @router.get("/profiles/{username}/picture")
 async def social_profile_picture(username: str, viewer: User | None = Depends(optional_user),
                                  db: Session = Depends(get_db)):
@@ -871,17 +902,12 @@ async def update_social_follow(payload: SocialAdminFollowUpdate,
         SocialFollow.follower_id == follower.id,
         SocialFollow.followed_id == followed.id,
     ))
-    if payload.status != "removed" and _blocked_between(db, follower.id, followed.id):
-        raise HTTPException(status_code=409, detail="A block is active between these accounts; remove the block before enabling a follow.")
-    if payload.status == "removed":
-        if relationship:
-            db.delete(relationship)
-    elif relationship:
-        relationship.status = payload.status
-    else:
-        relationship = SocialFollow(follower_id=follower.id, followed_id=followed.id,
-                                    status=payload.status)
-        db.add(relationship)
+    if payload.status != "removed":
+        raise HTTPException(status_code=403,
+                            detail="Follow relationships must be created or accepted by the account holders. Super Admins may remove an existing relationship for a documented safety or support action.")
+    if not relationship:
+        raise HTTPException(status_code=404, detail="There is no existing follow relationship to remove.")
+    db.delete(relationship)
     _audit(db, user.id, "social.admin_follow_updated", "social_follow",
            relationship.id if relationship else None,
            {"follower_id": follower.id, "followed_id": followed.id,

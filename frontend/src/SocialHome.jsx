@@ -620,6 +620,9 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   const [messageText, setMessageText] = useState('');
   const [chatUsername, setChatUsername] = useState('');
   const [profiles, setProfiles] = useState([]);
+  const [suggestedProfiles, setSuggestedProfiles] = useState([]);
+  const [suggestionsBusy, setSuggestionsBusy] = useState(false);
+  const [suggestionsMessage, setSuggestionsMessage] = useState('');
   const [search, setSearch] = useState('');
   const [story, setStory] = useState(null);
   const [activeCommentPost, setActiveCommentPost] = useState(null);
@@ -679,9 +682,23 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
     try { setMessages(await api(`/api/v1/social/conversations/${id}/messages?limit=120`)); }
     catch (error) { showError?.(error.message); }
   }
+  async function loadSuggestedProfiles() {
+    setSuggestionsBusy(true);
+    setSuggestionsMessage('');
+    try {
+      const result = await api('/api/v1/social/profiles/suggestions?limit=8');
+      setSuggestedProfiles(result.users || []);
+      if (!(result.users || []).length) setSuggestionsMessage('More people will appear here as they join FLOOD GATE.');
+    } catch (error) {
+      setSuggestionsMessage(`Suggestions are unavailable right now. ${error.message}`);
+    } finally { setSuggestionsBusy(false); }
+  }
   useEffect(() => {
     if (view === 'for_you' || view === 'following') loadFeed(view);
-    if (view === 'discover' && !posts.length) loadFeed('for_you');
+    if (view === 'discover') {
+      loadSuggestedProfiles();
+      if (!posts.length) loadFeed('for_you');
+    }
   }, [view, user.id]);
   useEffect(() => {
     if (view !== 'for_you') return undefined;
@@ -724,6 +741,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
       const result = await api(`/api/v1/social/profiles/${encodeURIComponent(profileRow.username)}/follow`, { method: 'POST' });
       const patch = { following_me: result.status === 'active', follow_pending: result.status === 'pending' };
       setProfiles((rows) => rows.map((row) => row.id === profileRow.id ? { ...row, ...patch } : row));
+      setSuggestedProfiles((rows) => rows.map((row) => row.id === profileRow.id ? { ...row, ...patch } : row));
       setPosts((rows) => rows.map((post) => post.author?.id === profileRow.id ? { ...post, author: { ...post.author, ...patch } } : post));
       setProfile((row) => row?.id === profileRow.id ? { ...row, ...patch } : row);
       flash?.(result.status === 'pending' ? `Follow request sent to @${profileRow.username}.` : `Following @${profileRow.username}.`);
@@ -734,6 +752,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
       await api(`/api/v1/social/profiles/${encodeURIComponent(profileRow.username)}/follow`, { method: 'DELETE' });
       const patch = { following_me: false, follow_pending: false };
       setProfiles((rows) => rows.map((row) => row.id === profileRow.id ? { ...row, ...patch } : row));
+      setSuggestedProfiles((rows) => rows.map((row) => row.id === profileRow.id ? { ...row, ...patch } : row));
       setPosts((rows) => rows.map((post) => post.author?.id === profileRow.id ? { ...post, author: { ...post.author, ...patch } } : post));
       setProfile((row) => row?.id === profileRow.id ? { ...row, ...patch } : row);
       flash?.(`Unfollowed @${profileRow.username}.`);
@@ -814,6 +833,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   async function loadOlder() { if (hasMore) await loadFeed(view, true); }
   const navItems = [
     { id: 'for_you', label: 'Home', icon: House },
+    { id: 'discover', label: 'Discover', icon: Compass },
     ...(!impersonating ? [{ id: 'tools', label: 'Tools', icon: LayoutGrid }] : []),
     { id: 'create', label: 'Create', icon: Plus },
     { id: 'inbox', label: 'Inbox', icon: Inbox },
@@ -844,7 +864,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
       <button className="fg-social-brand" onClick={() => showSocialView('for_you')}><img className="fg-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button>
       <nav>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id || (id === 'for_you' && view === 'following') || (id === 'tools' && view === 'workspace') ? 'active' : ''} onClick={() => selectNav(id)}><Icon size={19} /><span>{label}</span>{id === 'inbox' && conversations.some((row) => row.unread_count > 0) && <i />}</button>)}</nav>
       {!!followRequests.length && <section className="fg-follow-requests"><b>Follow requests · {followRequests.length}</b>{followRequests.slice(0, 3).map((row) => <div key={row.id}><span><VerifiedLabel author={row.user}>@{row.user.username}</VerifiedLabel></span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}
-      <div className="fg-sidebar-bottom"><button onClick={() => showSocialView('discover')}>Discover people and videos</button>{!impersonating && <button onClick={() => showSocialView('settings')}>Settings</button>}<button onClick={() => showSocialView('guidelines')}>Community guidelines</button>{!impersonating && <PwaInstallButton />}<div className="fg-sidebar-account"><button onClick={() => openProfile(user.username)}><Avatar author={user} api={api} refreshKey={pictureVersion} /><span><b>@{user.username}</b><small>{user.full_name}</small></span></button><button className="fg-sidebar-signout" onClick={onSignOut} aria-label="Sign out">Sign out</button></div></div>
+      <div className="fg-sidebar-bottom">{!impersonating && <button onClick={() => showSocialView('settings')}>Settings</button>}<button onClick={() => showSocialView('guidelines')}>Community guidelines</button>{!impersonating && <PwaInstallButton />}<div className="fg-sidebar-account"><button onClick={() => openProfile(user.username)}><Avatar author={user} api={api} refreshKey={pictureVersion} /><span><b>@{user.username}</b><small>{user.full_name}</small></span></button><button className="fg-sidebar-signout" onClick={onSignOut} aria-label="Sign out">Sign out</button></div></div>
     </aside>
     <main className="fg-social-main">
       {(view === 'for_you' || view === 'following' || view === 'youtube') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>YouTube</button></header>}
@@ -865,6 +885,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
       {view === 'guidelines' && <CommunityGuidelines onBack={() => setView('for_you')} />}
       {view === 'discover' && <section className="fg-discover-view">
         <header><span>FLOOD GATE COMMUNITY</span><h1>Discover</h1><p>Find people and explore public community posts.</p></header>
+        <section className="fg-suggested-section" aria-labelledby="fg-suggested-heading"><div className="fg-suggested-heading"><div><span>COMMUNITY PICKS</span><h2 id="fg-suggested-heading">People to follow</h2></div><button type="button" onClick={loadSuggestedProfiles} disabled={suggestionsBusy}>{suggestionsBusy ? 'Refreshing…' : 'Refresh'}</button></div>{suggestionsBusy && !suggestedProfiles.length ? <p className="fg-suggestions-note">Finding community members…</p> : suggestedProfiles.length ? <div className="fg-suggested-grid">{suggestedProfiles.map((row) => <article key={row.id}><button className="fg-result-main" onClick={() => openProfile(row.username)}><Avatar author={row} api={api} refreshKey={pictureVersion} /><span><b><VerifiedLabel author={row}>@{row.username}</VerifiedLabel></b><small><VerifiedLabel author={row}>{row.full_name}</VerifiedLabel></small></span></button>{row.following_me ? <button className="fg-follow-state" onClick={() => unfollow(row)}>Following</button> : <button className="fg-follow-cta" onClick={() => follow(row)}>{row.follow_pending ? 'Requested' : 'Follow'}</button>}</article>)}</div> : <p className="fg-suggestions-note">{suggestionsMessage}</p>}</section>
         <form className="fg-discover-search" onSubmit={searchProfiles}><Search size={19} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search usernames" aria-label="Search usernames" /><button type="submit">Search</button></form>
         {profiles.length > 0 && <div className="fg-profile-results">{profiles.map((row) => <article key={row.id}><button className="fg-result-main" onClick={() => openProfile(row.username)}><Avatar author={row} api={api} refreshKey={pictureVersion} /><span><b><VerifiedLabel author={row}>@{row.username}</VerifiedLabel></b><small><VerifiedLabel author={row}>{row.full_name}</VerifiedLabel></small></span></button>{row.following_me ? <button className="fg-follow-state" onClick={() => unfollow(row)}>Following</button> : <button className="fg-follow-cta" onClick={() => follow(row)}>{row.follow_pending ? 'Requested' : 'Follow'}</button>}<button className="fg-block-cta" aria-label={`Block ${row.username}`} onClick={() => block(row)}><LockKeyhole size={15} /></button></article>)}</div>}
         <div className="fg-explore-heading"><h2>Community posts</h2><button onClick={() => setView('for_you')}>Open feed</button></div>
@@ -942,9 +963,6 @@ function SocialAdminControls({ api, admin, flash, showError }) {
   const [users, setUsers] = useState([]);
   const [selectedUser, setSelectedUser] = useState(null);
   const [follows, setFollows] = useState([]);
-  const [followerId, setFollowerId] = useState(String(admin.id));
-  const [followedId, setFollowedId] = useState('');
-  const [relationshipStatus, setRelationshipStatus] = useState('active');
   const [busy, setBusy] = useState(false);
   const [impersonation, setImpersonation] = useState(null);
   const impersonationApi = useMemo(() => impersonation ? createScopedSocialApi(impersonation.access_token) : null,
@@ -958,31 +976,19 @@ function SocialAdminControls({ api, admin, flash, showError }) {
     try { setFollows(await api(`/api/v1/social/admin/follows?user_id=${userId}&direction=both`)); }
     catch (error) { showError?.(error.message); }
   }
-  useEffect(() => { searchUsers(); }, []);
+  useEffect(() => { searchUsers(); chooseUser(admin); }, []);
   function chooseUser(target) {
-    setSelectedUser(target); setFollowerId(String(admin.id)); setFollowedId(String(target.id));
+    setSelectedUser(target);
     loadFollows(target.id);
   }
-  async function saveFollow(event) {
-    event.preventDefault();
-    if (!followerId || !followedId) return;
+  async function editFollow(row) {
+    if (!window.confirm(`Remove @${row.follower.username} → @${row.followed.username}? Do this only for a documented safety or support request.`)) return;
     setBusy(true);
     try {
       await api('/api/v1/social/admin/follows', { method: 'PUT', body: {
-        follower_id: Number(followerId), followed_id: Number(followedId), status: relationshipStatus,
+        follower_id: row.follower.id, followed_id: row.followed.id, status: 'removed',
       } });
-      flash?.(relationshipStatus === 'removed' ? 'Follow relationship removed.' : 'Follow relationship saved.');
-      if (selectedUser) await loadFollows(selectedUser.id);
-    } catch (error) { showError?.(error.message); }
-    finally { setBusy(false); }
-  }
-  async function editFollow(row, status) {
-    setBusy(true);
-    try {
-      await api('/api/v1/social/admin/follows', { method: 'PUT', body: {
-        follower_id: row.follower.id, followed_id: row.followed.id, status,
-      } });
-      flash?.(status === 'removed' ? 'Follow relationship removed.' : `Follow relationship set to ${status}.`);
+      flash?.('Follow relationship removed and recorded in the audit log.');
       await loadFollows(selectedUser.id);
     } catch (error) { showError?.(error.message); }
     finally { setBusy(false); }
@@ -1001,11 +1007,10 @@ function SocialAdminControls({ api, admin, flash, showError }) {
     catch (error) { showError?.(error.message); }
     finally { setImpersonation(null); }
   }
-  const relationshipUsers = useMemo(() => [admin, ...users.filter((row) => row.id !== admin.id)], [admin, users]);
   return <>
-    <section className="panel fg-admin-social-controls"><div className="section-heading compact"><div><h2>Community accounts and follows</h2><p>Search active accounts, inspect follows, and apply an audited follow state.</p></div></div><form className="fg-admin-user-search" onSubmit={searchUsers}><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search usernames or names" /><button>Search</button></form>
+    <section className="panel fg-admin-social-controls"><div className="section-heading compact"><div><h2>Community accounts and follows</h2><p>Review your followers and another account’s follow graph. Members create or accept their own follows; Super Admins can remove a relationship for a documented safety or support request.</p></div></div><form className="fg-admin-user-search" onSubmit={searchUsers}><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search usernames or names" /><button>Search</button></form>
       <div className="fg-admin-social-layout"><div className="fg-admin-user-list">{users.map((target) => <article key={target.id} className={selectedUser?.id === target.id ? 'active' : ''}><button onClick={() => chooseUser(target)}><span>{(target.username || target.full_name || 'F').slice(0, 1).toUpperCase()}</span><span><b><VerifiedLabel author={target}>@{target.username}</VerifiedLabel></b><small><VerifiedLabel author={target}>{target.full_name}</VerifiedLabel></small></span></button>{target.role !== 'SUPER_ADMIN' && target.role !== 'ADMIN' && target.id !== admin.id && <button className="fg-view-as" disabled={busy} onClick={() => startImpersonation(target)}>View as</button>}</article>)}{!users.length && <p>No active accounts match this search.</p>}</div>
-        <div className="fg-admin-follow-panel">{selectedUser ? <><h3>Follows for <VerifiedLabel author={selectedUser}>@{selectedUser.username}</VerifiedLabel></h3><form onSubmit={saveFollow}><label>Follower<select value={followerId} onChange={(event) => setFollowerId(event.target.value)}>{relationshipUsers.map((row) => <option key={row.id} value={row.id}>@{row.username} · {row.full_name}</option>)}</select></label><label>Following<select value={followedId} onChange={(event) => setFollowedId(event.target.value)}>{relationshipUsers.map((row) => <option key={row.id} value={row.id}>@{row.username} · {row.full_name}</option>)}</select></label><label>Status<select value={relationshipStatus} onChange={(event) => setRelationshipStatus(event.target.value)}><option value="active">Active follow</option><option value="pending">Pending request</option><option value="removed">Remove follow</option></select></label><button disabled={busy || !followerId || !followedId || followerId === followedId}>Save relationship</button></form><div className="fg-admin-follow-list">{follows.map((row) => <article key={row.id}><div><b><VerifiedLabel author={row.follower}>@{row.follower.username}</VerifiedLabel> → <VerifiedLabel author={row.followed}>@{row.followed.username}</VerifiedLabel></b><small>{row.status}</small></div><button disabled={busy} onClick={() => editFollow(row, row.status === 'active' ? 'pending' : 'active')}>{row.status === 'active' ? 'Set pending' : 'Activate'}</button><button disabled={busy} onClick={() => editFollow(row, 'removed')}>Remove</button></article>)}{!follows.length && <p>No follow relationships for this account yet.</p>}</div></> : <p>Select an account to see its followers and following.</p>}</div></div>
+        <div className="fg-admin-follow-panel">{selectedUser ? <><h3>Follows for <VerifiedLabel author={selectedUser}>@{selectedUser.username}</VerifiedLabel></h3><p className="fg-admin-follow-note">To have someone follow you, they can open your profile and choose Follow. This panel starts with your own account so you can review your current followers; select another account to inspect their connections.</p><div className="fg-admin-follow-list">{follows.map((row) => <article key={row.id}><div><b><VerifiedLabel author={row.follower}>@{row.follower.username}</VerifiedLabel> → <VerifiedLabel author={row.followed}>@{row.followed.username}</VerifiedLabel></b><small>{row.status}</small></div><button disabled={busy} onClick={() => editFollow(row)}>Remove</button></article>)}{!follows.length && <p>No follow relationships for this account yet.</p>}</div></> : <p>Select an account to see its followers and following.</p>}</div></div>
     </section>
     {impersonation && <div className="fg-impersonation-overlay" role="dialog" aria-modal="true" aria-label="Super Admin social impersonation"><header><div><b>Viewing FLOOD GATE as <VerifiedLabel author={impersonation.user}>@{impersonation.user.username}</VerifiedLabel></b><small>Time-limited social session · all changes are attributed to the Super Admin in the audit log.</small></div><button onClick={stopImpersonation}>Stop viewing as</button></header><SocialHome api={impersonationApi} user={{ ...impersonation.user, role: 'RESIDENT', is_active: true, account_status: 'active', profile_complete: true }} flash={flash} showError={showError} impersonating /></div>}
   </>;
