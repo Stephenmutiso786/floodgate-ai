@@ -364,11 +364,18 @@ export default function App() {
 
   function refreshSession() {
     if (!refreshPromiseRef.current) {
-      refreshPromiseRef.current = fetch(`${API}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' } })
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 10000);
+      refreshPromiseRef.current = fetch(`${API}/api/v1/auth/refresh`, {
+        method: 'POST', credentials: 'include', headers: { 'X-FG-Request': 'web' }, signal: controller.signal
+      })
         .then(decode).then((renewed) => {
           setSession(renewed);
           return renewed;
-        }).finally(() => { refreshPromiseRef.current = null; });
+        }).finally(() => {
+          window.clearTimeout(timeout);
+          refreshPromiseRef.current = null;
+        });
     }
     return refreshPromiseRef.current;
   }
@@ -481,6 +488,9 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
+    const startupFallback = window.setTimeout(() => {
+      if (alive) setAuthChecking(false);
+    }, 3500);
     const url = new URL(window.location.href);
     const actionToken = url.searchParams.get('token');
     if (url.pathname.endsWith('/reset-password') && actionToken) setResetToken(actionToken);
@@ -494,11 +504,15 @@ export default function App() {
       if (!alive || tokenRef.current || !navigator.onLine) return;
       refreshSession().catch(() => {});
     };
-    refreshSession().catch(() => {}).finally(() => { if (alive) setAuthChecking(false); });
+    refreshSession().catch(() => {}).finally(() => {
+      window.clearTimeout(startupFallback);
+      if (alive) setAuthChecking(false);
+    });
     window.addEventListener('online', recoverSession);
     document.addEventListener('visibilitychange', recoverSession);
     return () => {
       alive = false;
+      window.clearTimeout(startupFallback);
       window.removeEventListener('online', recoverSession);
       document.removeEventListener('visibilitychange', recoverSession);
     };
