@@ -178,15 +178,14 @@ def _audit(db: Session, actor_id: int | None, action: str, resource: str, resour
 
 
 def _apply_super_admin_profile_policy(db: Session, user: User) -> bool:
-    """Treat the privileged platform role as verified without collecting ID documents."""
+    """Complete the privileged profile without granting a community verification badge."""
     if user.role != "SUPER_ADMIN":
         return False
-    changed = not user.profile_complete or user.identity_status != "verified"
+    changed = not user.profile_complete
     user.profile_complete = True
-    user.identity_status = "verified"
     if changed:
-        _audit(db, user.id, "account.super_admin_identity_exempt", "user", user.id,
-               {"identity_documents_required": False, "verification_basis": "super_admin_role"})
+        _audit(db, user.id, "account.super_admin_profile_completed", "user", user.id,
+               {"identity_documents_required_for_badge": True})
     return changed
 
 
@@ -495,6 +494,7 @@ async def complete_profile(
     id_back: UploadFile | None = File(default=None),
     selfie_image: UploadFile | None = File(default=None),
     selfie_consent: bool = Form(default=False),
+    apply_for_badge: bool = Form(default=False),
     profile_picture: UploadFile | None = File(default=None),
     user: User = Depends(get_authenticated_user),
     db: Session = Depends(get_db),
@@ -504,13 +504,14 @@ async def complete_profile(
     if not re.fullmatch(r"\+[1-9]\d{7,14}", phone_number):
         raise HTTPException(status_code=422, detail="Enter a phone number in international format, for example +2547XXXXXXXX.")
     is_super_admin = user.role == "SUPER_ADMIN"
-    if not is_super_admin and (not national_id_number or not id_front or not id_back or not selfie_image):
+    identity_application = not is_super_admin or apply_for_badge
+    if identity_application and (not national_id_number or not id_front or not id_back or not selfie_image):
         raise HTTPException(status_code=422, detail="Submit your national ID number, front and back images, and a live camera selfie for identity review.")
-    if not is_super_admin and not selfie_consent:
+    if identity_application and not selfie_consent:
         raise HTTPException(status_code=422, detail="Consent to encrypted selfie storage and administrator identity review is required.")
     if db.scalar(select(User.id).where(User.phone_number == phone_number, User.id != user.id)):
         raise HTTPException(status_code=409, detail="That phone number is already associated with another account.")
-    if not is_super_admin:
+    if identity_application:
         national_id_number = re.sub(r"[\s-]", "", national_id_number or "")
         if not re.fullmatch(r"[A-Za-z0-9]{5,20}", national_id_number):
             raise HTTPException(status_code=422, detail="Enter a valid national ID number.")
@@ -533,7 +534,7 @@ async def complete_profile(
             stored_picture.mime_type = picture_mime
         user.has_profile_picture = True
 
-    if not is_super_admin:
+    if identity_application:
         identity = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user.id))
         if identity is None:
             identity = IdentityVerification(user_id=user.id, national_id_ciphertext="", front_image_ciphertext="",
@@ -559,13 +560,19 @@ async def complete_profile(
         user.phone_alerts_enabled = False
         user.sms_alerts_enabled = False
         user.whatsapp_alerts_enabled = False
-    user.identity_status = "verified" if is_super_admin else "pending"
+    if identity_application:
+        user.identity_status = "pending"
+    elif is_super_admin:
+        existing_identity = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user.id))
+        user.identity_status = existing_identity.status if existing_identity else "not_submitted"
     user.profile_complete = True
-    _audit(db, user.id, "account.profile_completed", "user", user.id,
-           {"identity_review": "role_verified" if is_super_admin else "pending",
-            "identity_documents_required": not is_super_admin, "phone_number_present": True,
+    _audit(db, user.id,
+           "identity.badge_application_submitted" if apply_for_badge else "account.profile_completed",
+           "user", user.id,
+           {"identity_review": "pending" if identity_application else "role_exempt",
+            "identity_documents_required_for_badge": identity_application, "phone_number_present": True,
             "profile_picture_present": user.has_profile_picture,
-            "identity_selfie_present": not is_super_admin})
+            "identity_selfie_present": identity_application})
     try:
         db.commit()
     except IntegrityError:
@@ -1454,10 +1461,12 @@ async def observation_review_queue(
             "reviewed_at": item.reviewed_at,
             "reporter": {"id": reporter.id, "username": reporter.username,
                          "full_name": reporter.full_name,
-                         "identity_status": reporter.identity_status} if reporter else None,
+                         "identity_status": reporter.identity_status,
+                         "badge_verified": reporter.badge_verified} if reporter else None,
             "reviewer": {"id": reviewer.id, "username": reviewer.username,
                          "full_name": reviewer.full_name,
-                         "identity_status": reviewer.identity_status} if reviewer else None,
+                         "identity_status": reviewer.identity_status,
+                         "badge_verified": reviewer.badge_verified} if reviewer else None,
             "risk_assessment": None,
             "data_notice": "Administrative review records the stated evidence; it does not turn this community report into a gauge measurement or flood forecast.",
         })
@@ -1854,6 +1863,8 @@ async def review_user_identity(user_id: int, payload: IdentityReviewUpdate,
     record = db.scalar(select(IdentityVerification).where(IdentityVerification.user_id == user_id))
     if not target or not record:
         raise HTTPException(status_code=404, detail="Identity submission not found.")
+    if actor.id == target.id:
+        raise HTTPException(status_code=403, detail="You cannot approve or reject your own badge application.")
     if payload.status == "verified" and (not record.selfie_image_ciphertext or not record.selfie_consent_at):
         raise HTTPException(status_code=409, detail="This submission has no consented selfie. Ask the account holder to submit updated identity evidence first.")
     target.identity_status = payload.status
@@ -1955,13 +1966,13 @@ async def update_user(user_id: int, payload: RoleUpdate, actor: User = Depends(r
         db.query(UserCountyAssignment).filter(UserCountyAssignment.user_id == target.id).delete()
     if target.role == "SUPER_ADMIN":
         _apply_super_admin_profile_policy(db, target)
-    elif previous_role == "SUPER_ADMIN" and target.identity_status == "verified":
+    elif previous_role == "SUPER_ADMIN":
         prior_identity = db.scalar(
             select(IdentityVerification).where(IdentityVerification.user_id == target.id)
         )
         target.identity_status = prior_identity.status if prior_identity else "not_submitted"
-        _audit(db, actor.id, "account.super_admin_identity_exemption_removed", "user", target.id,
-               {"identity_documents_required": False, "restored_document_status": target.identity_status,
+        _audit(db, actor.id, "account.super_admin_role_removed", "user", target.id,
+               {"identity_documents_required_for_badge": True, "restored_document_status": target.identity_status,
                 "reason": "role_changed"})
     if payload.is_active is not None:
         target.is_active = payload.is_active

@@ -44,6 +44,15 @@ class User(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     sessions: Mapped[list["RefreshSession"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     locations: Mapped[list["MonitoredLocation"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
+    identity_verification: Mapped["IdentityVerification | None"] = relationship(
+        back_populates="user", uselist=False, foreign_keys="IdentityVerification.user_id")
+
+    @property
+    def badge_verified(self) -> bool:
+        application = self.identity_verification
+        return bool(application and application.status == "verified" and
+                    application.reviewed_by_id and application.reviewed_at and
+                    application.selfie_image_ciphertext and application.selfie_consent_at)
 
 
 class UserCountyAssignment(Base):
@@ -85,6 +94,7 @@ class IdentityVerification(Base):
         ForeignKey("users.id", name="fk_observations_reviewed_by_id_users", ondelete="SET NULL"), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    user: Mapped[User] = relationship(back_populates="identity_verification", foreign_keys=[user_id])
 
 
 class RefreshSession(Base):

@@ -31,6 +31,7 @@ class UserPublic(BaseModel):
     is_verified: bool
     profile_complete: bool = True
     identity_status: str = "not_submitted"
+    badge_verified: bool = False
     phone_number: str | None = None
     phone_verified: bool = False
     has_profile_picture: bool = False

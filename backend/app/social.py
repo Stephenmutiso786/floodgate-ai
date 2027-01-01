@@ -153,6 +153,7 @@ def _user_card(user: User) -> dict[str, Any]:
     return {"id": user.id, "username": user.username, "full_name": user.full_name,
             "bio": user.bio, "is_private": user.is_private,
             "identity_status": user.identity_status,
+            "badge_verified": user.badge_verified,
             "profile_picture_url": f"/api/v1/social/profiles/{user.username}/picture?v={picture_version}"
             if user.has_profile_picture and user.username else None}
 
