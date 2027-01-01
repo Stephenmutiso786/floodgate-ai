@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BadgeCheck, Camera, CloudRain, Compass, Download, Heart, House, ImagePlus, Inbox, LayoutGrid, LockKeyhole, MessageCircle, MoreHorizontal, Play, Plus, Search, Send, Settings as SettingsIcon, Share2, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowLeft, BadgeCheck, Camera, CloudRain, Compass, Download, Heart, House, ImagePlus, Inbox, LayoutGrid, LockKeyhole, MessageCircle, MoreHorizontal, Play, Plus, Search, Send, Settings as SettingsIcon, Share2, ShieldAlert, UserMinus, UserPlus, Users, UserRound, Video, Volume2, VolumeX, X } from 'lucide-react';
 import './social-home.css';
 import './social-feed.css';
 import SocialToolPanel from './SocialToolPanel.jsx';
@@ -609,7 +609,7 @@ function FeedPost({ post, api, user, guest = false, publicOnly = false, muted, o
   </article>;
 }
 
-export default function SocialHome({ api, user, flash, showError, onRequestAuth, onOpenWorkspace, onUserUpdated, onDeactivate, toolItems = [], impersonating = false }) {
+export default function SocialHome({ api, user, flash, showError, onRequestAuth, onOpenWorkspace, onUserUpdated, onDeactivate, onSignOut, activeWorkspace = 'Home', workspaceContent = null, toolItems = [], impersonating = false, children }) {
   const [view, setView] = useState('for_you');
   const [posts, setPosts] = useState([]);
   const [pendingPosts, setPendingPosts] = useState([]);
@@ -640,6 +640,10 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   const cursorRef = useRef(null);
   const loadingRef = useRef(false);
   const pendingPostRef = useRef(new URLSearchParams(window.location.search).get('social_post'));
+
+  useEffect(() => {
+    if (activeWorkspace !== 'Home') setView('workspace');
+  }, [activeWorkspace]);
 
   async function loadFeed(scope = view, append = false) {
     if (loadingRef.current) return;
@@ -802,7 +806,7 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
   }
   async function openProfile(username = user.username) {
     if (!username) return;
-    try { setProfile(await api(`/api/v1/social/profiles/${encodeURIComponent(username)}`)); setView('profile'); }
+    try { setProfile(await api(`/api/v1/social/profiles/${encodeURIComponent(username)}`)); showSocialView('profile'); }
     catch (error) { showError?.(error.message); }
   }
   async function shareStory(created) { setStories((rows) => [created, ...rows.filter((row) => row.id !== created.id)]); setCreateOpen(false); }
@@ -815,15 +819,18 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
     { id: 'inbox', label: 'Inbox', icon: Inbox },
     { id: 'profile', label: 'Profile', icon: UserRound },
   ];
+  function showSocialView(nextView) {
+    if (activeWorkspace !== 'Home') onOpenWorkspace?.('Home');
+    setView(nextView);
+  }
   function selectNav(id) {
     if (id === 'create') { setCreateKind('post'); setCreateOpen(true); return; }
     if (id === 'profile') { openProfile(user.username); return; }
-    if (id === 'for_you') setView('for_you');
-    else setView(id);
+    showSocialView(id === 'for_you' ? 'for_you' : id);
   }
   function openPost(post) {
     pendingPostRef.current = String(post.id);
-    setView('for_you');
+    showSocialView('for_you');
     window.setTimeout(() => feedRef.current?.querySelector(`[data-post-id="${post.id}"]`)?.scrollIntoView({ block: 'start' }), 80);
   }
   function revealPendingPosts() {
@@ -834,14 +841,14 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
 
   return <div className="fg-social-app">
     <aside className="fg-social-sidebar" aria-label="FLOOD GATE community navigation">
-      <button className="fg-social-brand" onClick={() => setView('for_you')}><img className="fg-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button>
-      <nav>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id || (id === 'for_you' && view === 'following') ? 'active' : ''} onClick={() => selectNav(id)}><Icon size={19} /><span>{label}</span>{id === 'inbox' && conversations.some((row) => row.unread_count > 0) && <i />}</button>)}</nav>
+      <button className="fg-social-brand" onClick={() => showSocialView('for_you')}><img className="fg-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /><span><b>FLOOD GATE</b><small>COMMUNITY</small></span></button>
+      <nav>{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id || (id === 'for_you' && view === 'following') || (id === 'tools' && view === 'workspace') ? 'active' : ''} onClick={() => selectNav(id)}><Icon size={19} /><span>{label}</span>{id === 'inbox' && conversations.some((row) => row.unread_count > 0) && <i />}</button>)}</nav>
       {!!followRequests.length && <section className="fg-follow-requests"><b>Follow requests · {followRequests.length}</b>{followRequests.slice(0, 3).map((row) => <div key={row.id}><span><VerifiedLabel author={row.user}>@{row.user.username}</VerifiedLabel></span><button onClick={() => acceptFollow(row.id)}>Accept</button></div>)}</section>}
-      <div className="fg-sidebar-bottom"><button onClick={() => setView('discover')}>Discover people and videos</button>{!impersonating && <button onClick={() => setView('settings')}>Settings</button>}<button onClick={() => setView('guidelines')}>Community guidelines</button>{!impersonating && <PwaInstallButton />}</div>
+      <div className="fg-sidebar-bottom"><button onClick={() => showSocialView('discover')}>Discover people and videos</button>{!impersonating && <button onClick={() => showSocialView('settings')}>Settings</button>}<button onClick={() => showSocialView('guidelines')}>Community guidelines</button>{!impersonating && <PwaInstallButton />}<div className="fg-sidebar-account"><button onClick={() => openProfile(user.username)}><Avatar author={user} api={api} refreshKey={pictureVersion} /><span><b>@{user.username}</b><small>{user.full_name}</small></span></button><button className="fg-sidebar-signout" onClick={onSignOut} aria-label="Sign out">Sign out</button></div></div>
     </aside>
     <main className="fg-social-main">
       {(view === 'for_you' || view === 'following' || view === 'youtube') && <header className="fg-desktop-feed-head"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>YouTube</button></header>}
-      <header className="fg-mobile-header"><button aria-label={impersonating ? 'Go to Home' : 'Open FLOOD GATE tools'} onClick={() => setView(impersonating ? 'for_you' : 'tools')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch" role="tablist" aria-label="Feed selection"><button className={view === 'following' ? 'active' : ''} onClick={() => setView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => setView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => setView('youtube')}>Videos</button></div><button aria-label="Discover" onClick={() => setView('discover')}><Search size={21} /></button>{!impersonating && <PwaInstallButton compact />}</header>
+      <header className={`fg-mobile-header ${['tools', 'workspace', 'settings', 'guidelines'].includes(view) ? 'workspace-hidden' : ''}`}><button aria-label={impersonating ? 'Go to Home' : 'Open FLOOD GATE tools'} onClick={() => showSocialView(impersonating ? 'for_you' : 'tools')}><img className="fg-mobile-brand-logo" src="/brand/flood-gate-mark.svg" alt="" /></button><div className="fg-feed-switch" role="tablist" aria-label="Feed selection"><button className={view === 'following' ? 'active' : ''} onClick={() => showSocialView('following')}>Following</button><i /><button className={view === 'for_you' ? 'active' : ''} onClick={() => showSocialView('for_you')}>For you</button><i /><button className={view === 'youtube' ? 'active' : ''} onClick={() => showSocialView('youtube')}>Videos</button></div><button aria-label="Discover" onClick={() => showSocialView('discover')}><Search size={21} /></button>{!impersonating && <PwaInstallButton compact />}</header>
       {(view === 'for_you' || view === 'following') && <>
         {stories.length > 0 && <div className="fg-stories-strip"><button className="fg-story-add" onClick={() => { setCreateKind('story'); setCreateOpen(true); }}><span><Plus size={18} /></span><small>Your story</small></button>{stories.slice(0, 12).map((item) => <button key={item.id} className="fg-story-person" onClick={() => setStory(item)}><span><Avatar author={item.author} size="story" api={api} refreshKey={pictureVersion} /></span><small><VerifiedLabel author={item.author}>@{item.author.username}</VerifiedLabel></small></button>)}</div>}
         <div className="fg-feed-scroll" ref={feedRef} onScroll={(event) => { const node = event.currentTarget; if (hasMore && !feedLoading && node.scrollHeight - node.scrollTop - node.clientHeight < 450) loadOlder(); }}>
@@ -852,7 +859,8 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
           {hasMore && !feedLoading && <button className="fg-load-more" onClick={loadOlder}>Load more posts</button>}
         </div>
       </>}
-      {view === 'tools' && <section className="fg-tools-view"><header><span>FLOOD GATE PLATFORM</span><h1>Flood tools</h1><p>Open the flood, climate, agriculture and account modules from this workspace.</p></header><div className="fg-tools-grid">{toolItems.map(({ page, label, icon: Icon = LayoutGrid }) => <button key={page} onClick={() => onOpenWorkspace?.(page)}><span><Icon size={20} /></span><b>{label}</b><small>{({ Dashboard: 'Flood monitoring, forecasts and county map', Locations: 'Manage monitored locations', Weather: 'View sourced forecasts and weather history', 'Crop Scanner': 'Review crop photos and disease guidance', 'Livestock Health': 'Manage livestock health checks', 'Farm Predictions': 'Open farm and seasonal outlooks', 'My farms': 'Keep farm locations and records', Alerts: 'Warnings and delivery preferences', 'Community reports': 'Report local flooding and impacts', 'Operations report': 'Generate the operations PDF', Research: 'Review datasets and model governance', 'Agriculture & livestock': 'Agriculture knowledge and livestock tools', 'API Management': 'Configure provider connections', Administration: 'Manage users and platform records', 'Access Management': 'Review privileged access', 'Identity verification': 'Submit or review identity evidence', 'Community safety': 'Moderate reports and appeals' })[page] || 'Open this FLOOD GATE module'}</small><i>Open module <span aria-hidden="true">→</span></i></button>)}</div><button className="fg-settings-link" onClick={() => setView('discover')}>Open community Discover</button></section>}
+      {view === 'tools' && <section className="fg-tools-view"><header><span>FLOOD GATE PLATFORM</span><h1>Flood tools</h1><p>Open the flood, climate, agriculture and account modules from this workspace.</p></header><div className="fg-tools-grid">{toolItems.map(({ page, label, icon: Icon = LayoutGrid }) => <button key={page} onClick={() => { setView('workspace'); onOpenWorkspace?.(page); }}><span><Icon size={20} /></span><b>{label}</b><small>{({ Dashboard: 'Flood monitoring, forecasts and county map', Locations: 'Manage monitored locations', Weather: 'View sourced forecasts and weather history', 'Crop Scanner': 'Review crop photos and disease guidance', 'Livestock Health': 'Manage livestock health checks', 'Farm Predictions': 'Open farm and seasonal outlooks', 'My farms': 'Keep farm locations and records', Alerts: 'Warnings and delivery preferences', 'Community reports': 'Report local flooding and impacts', 'Operations report': 'Generate the operations PDF', Research: 'Review datasets and model governance', 'Agriculture & livestock': 'Agriculture knowledge and livestock tools', 'API Management': 'Configure provider connections', Administration: 'Manage users and platform records', 'Access Management': 'Review privileged access', 'Identity verification': 'Submit or review identity evidence', 'Community safety': 'Moderate reports and appeals' })[page] || 'Open this FLOOD GATE module'}</small><i>Open module <span aria-hidden="true">→</span></i></button>)}</div><button className="fg-settings-link" onClick={() => setView('discover')}>Open community Discover</button></section>}
+      {view === 'workspace' && <section className="fg-module-view" aria-label={`${activeWorkspace} FLOOD GATE module`}><header className="fg-module-header"><button type="button" onClick={() => { setView('tools'); onOpenWorkspace?.('Home'); }}><ArrowLeft size={17} /> All tools</button><div><span>FLOOD GATE MODULE</span><h1>{toolItems.find((item) => item.page === activeWorkspace)?.label || activeWorkspace}</h1></div></header><div className="fg-module-content">{workspaceContent}</div></section>}
       {view === 'youtube' && <section className="fg-discover-view fg-youtube-only"><YouTubeFeedPanel api={api} /></section>}
       {view === 'guidelines' && <CommunityGuidelines onBack={() => setView('for_you')} />}
       {view === 'discover' && <section className="fg-discover-view">
@@ -879,10 +887,11 @@ export default function SocialHome({ api, user, flash, showError, onRequestAuth,
       </section>}
       {view === 'settings' && !impersonating && <SocialSettings api={api} user={user} isPrivate={isPrivate} onPrivacy={changePrivacy} onUserUpdated={(updated) => { onUserUpdated?.(updated); setProfile((current) => current ? { ...current, ...updated } : current); }} onOpenWorkspace={onOpenWorkspace} onDeactivate={onDeactivate} pictureVersion={pictureVersion} onPictureChanged={() => { setPictureVersion((value) => value + 1); loadFeed('for_you'); openProfile(user.username); }} flash={flash} showError={showError} />}
     </main>
-    <nav className="fg-mobile-nav" aria-label="Community navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? 'active' : ''} onClick={() => selectNav(id)} aria-current={view === id ? 'page' : undefined}>{id === 'create' ? <span className="fg-create-nav"><Icon size={20} /></span> : <Icon size={20} />}<small>{label}</small></button>)}</nav>
+    <nav className="fg-mobile-nav" aria-label="Community navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={view === id || (id === 'tools' && view === 'workspace') ? 'active' : ''} onClick={() => selectNav(id)} aria-current={view === id || (id === 'tools' && view === 'workspace') ? 'page' : undefined}>{id === 'create' ? <span className="fg-create-nav"><Icon size={20} /></span> : <Icon size={20} />}<small>{label}</small></button>)}</nav>
     {createOpen && <div className="fg-dialog-scrim" role="presentation" onMouseDown={() => setCreateOpen(false)}><section className="fg-create-dialog" role="dialog" aria-modal="true" aria-label={createKind === 'story' ? 'Create a story' : 'Create a post'} onMouseDown={(event) => event.stopPropagation()}><header><button onClick={() => setCreateOpen(false)} aria-label="Close composer"><X size={20} /></button><b>Create</b><span /><button className="fg-dialog-story-toggle" onClick={() => setCreateKind(createKind === 'story' ? 'post' : 'story')}>{createKind === 'story' ? 'Post instead' : 'Add story'}</button></header><UploadComposer api={api} kind={createKind} onCreated={createKind === 'story' ? shareStory : sharePost} flash={flash} showError={showError} /></section></div>}
     {story && <div className="social-story-viewer" role="dialog" aria-modal="true" onMouseDown={() => setStory(null)}><div onMouseDown={(event) => event.stopPropagation()}><button onClick={() => setStory(null)} aria-label="Close story"><X size={18} /></button><div className="social-story-viewer-media"><Media item={story} api={api} controls /></div><p><b><VerifiedLabel author={story.author}>@{story.author.username}</VerifiedLabel></b> {story.caption}</p><small>Expires {new Date(story.expires_at).toLocaleString()}</small></div></div>}
     {activeCommentPost && <div className="fg-sheet-scrim" role="presentation" onMouseDown={() => setActiveCommentPost(null)}><section className="fg-comments-sheet" role="dialog" aria-modal="true" aria-label="Post comments" onMouseDown={(event) => event.stopPropagation()}><header><b>Comments · {activeCommentPost.comments || 0}</b><button onClick={() => setActiveCommentPost(null)} aria-label="Close comments"><X size={19} /></button></header><div className="fg-comments-list">{comments.map((row) => <article key={row.id}><Avatar author={row.author} size="small" api={api} refreshKey={pictureVersion} /><p><b><VerifiedLabel author={row.author}>@{row.author?.username}</VerifiedLabel></b> {row.body}<small>{timeLabel(row.created_at)}</small></p></article>)}{!comments.length && !commentsBusy && <p className="fg-no-comments">No comments yet. Start the conversation.</p>}</div><form onSubmit={sendComment}><Avatar author={user} size="small" api={api} refreshKey={pictureVersion} /><input value={commentText} onChange={(event) => setCommentText(event.target.value)} placeholder="Add a comment…" maxLength="1200" /><button disabled={commentsBusy || !commentText.trim()} aria-label="Post comment"><Send size={17} /></button></form></section></div>}
+    {children}
   </div>;
 }
 

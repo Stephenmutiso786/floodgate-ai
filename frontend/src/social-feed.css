@@ -180,3 +180,71 @@
 .fg-new-posts{position:sticky;z-index:4;top:8px;display:block;width:max-content;margin:8px auto;padding:9px 13px;border:0;border-radius:20px;background:#25d7cf;color:#071112;font-size:10px;font-weight:850;box-shadow:0 4px 20px #0008;cursor:pointer}
 @media(max-width:800px){.fg-brand-logo{width:31px;height:31px}.fg-tools-view,.fg-settings-view{height:100%;padding:68px 13px calc(76px + env(safe-area-inset-bottom));}.fg-tools-view h1,.fg-settings-view h1{font-size:25px}.fg-tools-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.fg-tools-grid>button{grid-template-columns:30px minmax(0,1fr);min-height:133px;gap:4px 8px;padding:10px}.fg-tools-grid>button>span{width:30px;height:30px;border-radius:8px}.fg-tools-grid>button>span svg{width:17px;height:17px}.fg-tools-grid>button>b{font-size:10px}.fg-tools-grid>button>small{font-size:9px}.fg-settings-card{padding:13px}.fg-settings-form{grid-template-columns:1fr}.fg-settings-form label:first-child{grid-column:auto}.fg-username-form{grid-template-columns:1fr}.fg-username-form label:first-child{grid-column:auto}.fg-youtube-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.fg-youtube-card h3{font-size:9px}}
 @media(max-width:350px){.fg-tools-grid{grid-template-columns:1fr}.fg-youtube-grid{grid-template-columns:1fr}}
+
+/* Existing FLOOD GATE modules render inside the community shell. */
+.fg-module-view{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;overflow:hidden;background:#050607;color:#f4f6f7}
+.fg-module-header{display:flex;align-items:center;gap:18px;flex:none;min-height:78px;padding:13px clamp(16px,3vw,36px);border-bottom:1px solid #202326;background:#08090a}
+.fg-module-header>button{display:flex;align-items:center;gap:7px;min-height:36px;padding:0 11px;border:1px solid #303538;border-radius:8px;background:#151719;color:#e4e8e9;font-size:11px;font-weight:700;white-space:nowrap}
+.fg-module-header>button:hover{border-color:#25d7cf;color:#25d7cf}
+.fg-module-header>div{display:grid;gap:3px;min-width:0}
+.fg-module-header>div>span{color:#25d7cf;font-size:8px;font-weight:850;letter-spacing:.16em}
+.fg-module-header h1{margin:0;color:#f4f6f7;font-size:clamp(17px,2.2vw,23px);letter-spacing:-.03em}
+.fg-module-content{--bg:#050607;--surface:#111416;--surface2:#15191b;--surface3:#0b0d0e;--border:#2a2f32;--text:#f0f3f4;--muted:#a0a9ad;--muted2:#7e898e;--accent:#25d7cf;--chart-grid:#33393c;--chart-label:#a9b1b4;--chart-tooltip:#111416;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:22px clamp(15px,3vw,36px) calc(30px + env(safe-area-inset-bottom));scrollbar-color:#444a4d transparent;color:#f0f3f4}
+.fg-module-content h1,.fg-module-content h2,.fg-module-content h3,.fg-module-content h4,.fg-module-content b{color:#f0f3f4}
+.fg-module-content p,.fg-module-content small,.fg-module-content label,.fg-module-content .muted{color:#aab3b7}
+.fg-module-content .panel,.fg-module-content .stat-card,.fg-module-content .model-card,.fg-module-content .report-card,.fg-module-content .agri-dashboard-links,.fg-module-content .api-card,.fg-module-content .agri-record,.fg-module-content .animal-row,.fg-module-content .learning-case,.fg-module-content .learning-feedback-form{border-color:#2a2f32!important;background:#111416!important;color:#f0f3f4;box-shadow:none}
+.fg-module-content .panel h3,.fg-module-content .section-heading h2,.fg-module-content .command-heading h1,.fg-module-content .profile-name,.fg-module-content .agri-page h1,.fg-module-content .api-management h1{color:#f0f3f4!important}
+.fg-module-content .command-heading,.fg-module-content .section-heading,.fg-module-content .agri-heading{color:#f0f3f4}
+.fg-module-content .command-eyebrow,.fg-module-content .section-heading small,.fg-module-content .agri-heading>div>small{color:#25d7cf!important}
+.fg-module-content .text-button,.fg-module-content .api-doc-link a{color:#51ded7!important}
+.fg-module-content .secondary,.fg-module-content .table-select{border-color:#343a3d!important;background:#202426!important;color:#eef2f3!important}
+.fg-module-content .primary{border-color:transparent!important;background:#25d7cf!important;color:#061111!important}
+.fg-module-content input:not([type=checkbox]):not([type=radio]),.fg-module-content textarea,.fg-module-content select,.fg-module-content .field input,.fg-module-content .field textarea,.fg-module-content .field select{border-color:#373d40!important;background:#151819!important;color:#f1f4f5!important;color-scheme:dark}
+.fg-module-content input::placeholder,.fg-module-content textarea::placeholder{color:#859094!important}
+.fg-module-content .location-card,.fg-module-content .admin-alert,.fg-module-content .provider-row,.fg-module-content td,.fg-module-content th,.fg-module-content .audit-row,.fg-module-content .report-card{border-color:#2a2f32!important}
+.fg-module-content .location-main,.fg-module-content td,.fg-module-content .plain-list,.fg-module-content .social-report-row>p,.fg-module-content .social-moderation-guide p{color:#c2c9cc}
+.fg-module-content .agri-record,.fg-module-content .animal-row,.fg-module-content .condition-list>div,.fg-module-content .consent-row,.fg-module-content .learning-example>div,.fg-module-content .learning-case,.fg-module-content .learning-feedback-form,.fg-module-content .social-reported-post,.fg-module-content .social-moderation-guide{border-color:#2b3033!important;background:#151819!important;color:#e5eaeb}
+.fg-module-content .agri-record small,.fg-module-content .animal-row small,.fg-module-content .api-card-foot small,.fg-module-content .condition-list small,.fg-module-content .learning-case-head small,.fg-module-content .learning-example pre{color:#a0a9ad!important}
+.fg-module-content .identity-status,.fg-module-content .state-tag{border-color:#343a3d;color:#d5dddd}
+.fg-module-content .agri-dashboard-card,.fg-module-content .api-tabs,.fg-module-content .api-module-list span{border-color:#2b3033!important;background:#191d1f!important;color:#e6ecec!important}
+.fg-module-content .agri-dashboard-card b,.fg-module-content .api-module-list b{color:#f0f3f4!important}
+.fg-module-content .health-dot.healthy{background:#48c99c}
+.fg-module-content .table-wrap{border-color:#2b3033}
+.fg-module-content .map,.fg-module-content .crop-camera-box,.fg-module-content .farm-media-preview{border-color:#2b3033!important;background:#0b0d0e!important}
+.fg-module-content .form-error,.fg-module-content .toast.failure{color:#ffd5d3}
+.fg-module-content .community-safety>.panel{background:#111416!important}
+.fg-module-content .account-setup-page{min-height:0!important;background:#050607!important;color:#f0f3f4!important}
+.fg-module-content .account-setup-topbar{border-color:#2a2f32!important;background:#08090a!important;color:#f0f3f4!important}
+.fg-module-content .account-setup-form,.fg-module-content .setup-section{border-color:#2a2f32!important;background:#111416!important}
+.fg-module-content .account-setup-intro h1,.fg-module-content .setup-section-title h2{color:#f0f3f4!important}
+.fg-module-content .account-setup-intro p,.fg-module-content .account-setup-intro>small,.fg-module-content .setup-section-title p,.fg-module-content .setup-field small,.fg-module-content .setup-account-line{color:#aab3b7!important}
+.fg-module-content .account-step,.fg-module-content .setup-section-title>span,.fg-module-content .identity-upload-icon,.fg-module-content .identity-privacy svg{color:#25d7cf!important}
+.fg-module-content .setup-progress i{background:#25d7cf!important}
+.fg-module-content .setup-field input{border-color:#373d40!important;background:#151819!important;color:#f1f4f5!important}
+.fg-module-content .identity-upload,.fg-module-content .identity-privacy,.fg-module-content .identity-selfie-captured{border-color:#343a3d!important;background:#151819!important;color:#e8eded!important}
+.fg-module-content .identity-upload-copy b,.fg-module-content .identity-privacy b{color:#f0f3f4!important}
+.fg-module-content .setup-submit-row{border-color:#2a2f32!important}
+.fg-module-content .setup-submit-row>span{color:#aab3b7!important}
+.fg-module-content .enterprise-primary{border-color:transparent!important;background:#25d7cf!important;color:#061111!important}
+.fg-module-content .social-moderation-actions button{border-color:#343a3d;background:#202426;color:#edf1f2}
+.fg-module-content .social-moderation-actions .danger-button{color:#ffaaa7}
+.fg-module-content .identity-review-dialog{background:#111416;color:#f0f3f4}
+.fg-sidebar-account{display:grid;gap:4px;margin-top:5px;padding-top:8px;border-top:1px solid #202326}
+.fg-sidebar-account>button:first-child{display:flex;align-items:center;gap:9px;min-width:0;padding:5px 4px;border:0;background:transparent;color:#eff2f3;text-align:left}
+.fg-sidebar-account>button:first-child>span:last-child{display:grid;gap:3px;min-width:0}
+.fg-sidebar-account b{overflow:hidden;font-size:10px;text-overflow:ellipsis;white-space:nowrap}
+.fg-sidebar-account small{overflow:hidden;color:#8f989d;font-size:9px;text-overflow:ellipsis;white-space:nowrap}
+.fg-sidebar-account .social-avatar{width:31px;height:31px;flex:none}
+.fg-sidebar-account .fg-sidebar-signout{justify-self:start;padding:6px 4px;color:#aeb6ba}
+.fg-module-view .fg-module-content:empty{display:grid;place-items:center}
+@media(max-width:800px){
+  .fg-mobile-header.workspace-hidden{display:none}
+  .fg-module-header{min-height:63px;gap:10px;padding:8px 12px}
+  .fg-module-header>button{min-height:34px;padding:0 8px;font-size:10px}
+  .fg-module-content{padding:15px 12px calc(82px + env(safe-area-inset-bottom))}
+  .fg-module-content .two-col,.fg-module-content .stats-grid,.fg-module-content .form-grid{grid-template-columns:1fr}
+  .fg-module-content .full-span{grid-column:auto}
+  .fg-module-content .section-heading,.fg-module-content .command-heading{align-items:flex-start;flex-direction:column}
+  .fg-module-content .command-actions,.fg-module-content .button-row{width:100%;flex-wrap:wrap}
+  .fg-module-content .command-actions>*{flex:1}
+}

@@ -2,8 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, TileLayer, WMSTileLayer, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet';
 import {
   Activity, Bell, CloudRain, Compass, Download, Droplets, FileText, Gauge, Globe2, Leaf,
-  LocateFixed, LogOut, MapPin, Menu, Moon, Plus, RefreshCw, ShieldAlert, Sun,
-  LockKeyhole, PanelLeftClose, PanelLeftOpen, Search, UserRound, MoreHorizontal,
+  LocateFixed, MapPin, Moon, Plus, RefreshCw, ShieldAlert, Sun,
+  LockKeyhole, UserRound,
   Trash2, Users, Waves, X, Eye, EyeOff, Layers3
 } from 'lucide-react';
 import {
@@ -56,12 +56,6 @@ const PORTAL_NAV = {
     { page: 'My profile', label: 'My profile', icon: UserRound },
   ],
 };
-const PORTAL_META = {
-  public: { title: 'Public Portal', subtitle: 'Monitor. Stay informed. Be safe.', section: 'YOUR FLOOD WATCH' },
-  operations: { title: 'Operations Portal', subtitle: 'Monitor. Respond. Coordinate.', section: 'FIELD OPERATIONS' },
-  administration: { title: 'System Administration', subtitle: 'Govern. Configure. Protect.', section: 'PLATFORM CONTROL' },
-};
-
 async function decode(response) {
   const contentType = response.headers.get('content-type') || '';
   let payload = null;
@@ -285,10 +279,6 @@ export default function App() {
   const [guestAuthMode, setGuestAuthMode] = useState('login');
   const [guestAuthReason, setGuestAuthReason] = useState('');
   const [page, setPageState] = useState('Home');
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [navCollapsed, setNavCollapsed] = useState(false);
-  const [commandQuery, setCommandQuery] = useState('');
-  const [commandSearchOpen, setCommandSearchOpen] = useState(false);
   const [theme, setTheme] = useState(() => localStorage.getItem('fg-reference-ui-v1') === '1' && localStorage.getItem('fg-theme') === 'dark' ? 'dark' : 'light');
   const [pictureUrl, setPictureUrl] = useState('');
   const [identityReview, setIdentityReview] = useState(null);
@@ -335,8 +325,6 @@ export default function App() {
   const isAdmin = ADMIN_ROLES.includes(user?.role);
   const isMonitor = MONITOR_ROLES.includes(user?.role);
   const portalKey = user?.role === 'MONITORING_OFFICER' ? 'operations' : isAdmin ? 'administration' : 'public';
-  const portalMeta = PORTAL_META[portalKey];
-  const portalTitle = user?.role === 'SUPER_ADMIN' ? 'Super Admin Portal' : user?.role === 'ADMIN' ? 'Administration Portal' : portalMeta.title;
 
   useEffect(() => {
     if (user) setProfileDraft({ full_name: user.full_name || '', phone_number: user.phone_number || '' });
@@ -352,11 +340,6 @@ export default function App() {
       { page: 'Access Management', label: 'Access management', icon: LockKeyhole }] : portalNav),
     ...(user?.role !== 'SUPER_ADMIN' && user?.identity_status !== 'verified' ? [{ page: 'Identity verification', label: 'Identity verification', icon: LockKeyhole }] : []),
   ];
-  const mobileNavItems = user?.role === 'SUPER_ADMIN'
-    ? ['Home', 'Administration', 'Community safety', 'API Management'].map((target) => administrationNav.find((item) => item.page === target)).filter(Boolean)
-    : administrationNav.slice(0, 4);
-  const activeNavItem = administrationNav.find((item) => item.page === page);
-  const commandMatches = administrationNav.filter((item) => !commandQuery.trim() || `${item.label} ${item.page}`.toLowerCase().includes(commandQuery.trim().toLowerCase())).slice(0, 6);
   const selectedLocation = useMemo(() => locations.find((item) => item.id === selectedId) || locations[0] || null, [locations, selectedId]);
 
   function setPage(nextPage) {
@@ -981,12 +964,13 @@ export default function App() {
   }
 
   if (user.account_status && user.account_status !== 'active') return <AccountRestriction api={api} user={user} onUpdated={setUser} onSignOut={signOut} />;
-  if (!user.profile_complete || page === 'Identity verification') return <AccountSetup user={user} api={api} theme={theme} setTheme={setTheme} isResubmission={user.profile_complete} onCancel={user.profile_complete ? () => setPage('My profile') : undefined} onComplete={(updated) => { setUser(updated); setPage(postSetupPageRef.current); postSetupPageRef.current = 'My profile'; flash(updated.role === 'SUPER_ADMIN' ? 'Profile complete. Your Super Admin role is verified; ID upload was not required.' : 'Identity evidence submitted. Administrator review is pending.'); }} />;
+  if (!user.profile_complete) return <AccountSetup user={user} api={api} theme={theme} setTheme={setTheme} isResubmission={false} onComplete={(updated) => { setUser(updated); setPage(postSetupPageRef.current); postSetupPageRef.current = 'My profile'; flash(updated.role === 'SUPER_ADMIN' ? 'Profile complete. Your Super Admin role is verified; ID upload was not required.' : 'Identity evidence submitted. Administrator review is pending.'); }} />;
   if (!user.username) return <UsernameSetup api={api} user={user} onComplete={(updated) => { setUser(updated); setPage('Home'); flash(`You are now @${updated.username}.`); }} />;
   if (workspaceLoading) return <div className={`loading-screen theme-${theme}`} aria-label="Loading FLOOD GATE records"><img className="logo loading-logo" src="/brand/flood-gate-mark.svg" alt="FLOOD GATE" /><div className="loading-skeleton-shell"><span /><span /><span /></div><div className="loading-skeleton-grid"><span /><span /><span /></div></div>;
 
   let content;
-  if (page === 'Home') content = <SocialHome api={api} user={user} flash={flash} showError={showError} onRequestAuth={requestGuestAuth} onUserUpdated={setUser} onDeactivate={deactivateAccount} onOpenWorkspace={(target = 'Dashboard') => setPage(target)} toolItems={administrationNav.filter((item) => !['Home', 'My profile'].includes(item.page))} />;
+  if (page === 'Home') content = null;
+  else if (page === 'Identity verification') content = <AccountSetup user={user} api={api} theme={theme} setTheme={setTheme} isResubmission onCancel={() => setPage('My profile')} onComplete={(updated) => { setUser(updated); setPage(postSetupPageRef.current); postSetupPageRef.current = 'My profile'; flash(updated.role === 'SUPER_ADMIN' ? 'Your Super Admin role is verified; ID upload was not required.' : 'Identity evidence submitted. Administrator review is pending.'); }} />;
   else if (page === 'Community safety') content = user.role === 'SUPER_ADMIN'
     ? <CommunitySafety api={api} user={user} flash={flash} showError={showError} />
     : <section className="panel"><Empty title="Access denied" body="Community moderation is restricted to Super Admins." /></section>;
@@ -1216,23 +1200,25 @@ export default function App() {
     {isAdmin && <><section className="panel"><h3>Account access and identity review</h3><div className="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email verified</th><th>Identity</th><th>Phone</th><th>County access</th><th>State</th><th>Access</th></tr></thead><tbody>{admin.users.map((target) => <tr key={target.id}><td><VerifiedName name={target.full_name} identityStatus={target.identity_status} /><small>{target.email}</small></td><td><select className="table-select" value={target.role} disabled={target.id === user.id} onChange={(event) => updateUserRole(target, event.target.value)}>{['RESIDENT', 'RESEARCHER', 'MONITORING_OFFICER', 'ADMIN', ...(user.role === 'SUPER_ADMIN' ? ['SUPER_ADMIN'] : [])].map((role) => <option key={role}>{role}</option>)}</select></td><td>{target.is_verified ? 'Yes' : 'No'}</td><td><span className={`state-tag ${target.identity_status || 'not_submitted'}`}>{target.role === 'SUPER_ADMIN' ? 'verified by role' : (target.identity_status || 'not submitted').replaceAll('_', ' ')}</span>{target.role !== 'SUPER_ADMIN' && target.identity_status && target.identity_status !== 'not_submitted' && <button className="text-button identity-review-link" disabled={identityBusy} onClick={() => openIdentityReview(target)}>Review documents</button>}</td><td>{target.phone_number ? `${target.phone_verified ? 'Verified' : 'Unverified'} · ${target.phone_number}` : 'Not added'}</td><td>{target.role === 'MONITORING_OFFICER' ? <CountyAssignmentEditor userId={target.id} counties={admin.countyAssignments?.[String(target.id)] || []} availableCounties={admin.countyNames} onSave={(counties) => saveCountyAssignments(target, counties)} /> : '—'}</td><td>{target.is_active ? 'Active' : 'Suspended'}</td><td><button className="text-button" disabled={target.id === user.id || target.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'} onClick={() => updateUserRole(target, target.role, !target.is_active)}>{target.is_active ? 'Suspend' : 'Reactivate'}</button></td></tr>)}</tbody></table></div></section><section className="panel"><h3>Notification delivery records</h3>{admin.deliveries?.length ? <div className="table-wrap"><table><thead><tr><th>Alert</th><th>User ID</th><th>Channel</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead><tbody>{admin.deliveries.slice(0, 100).map((item) => <tr key={item.id}><td>#{item.alert_id}</td><td>{item.user_id}</td><td>{item.channel}</td><td>{item.status}</td><td>{item.attempts}</td><td>{item.last_error || '—'}</td></tr>)}</tbody></table></div> : <p className="muted">No notification delivery records.</p>}</section><section className="panel"><h3>Recent audit activity</h3>{admin.audit.slice(0, 30).map((row) => <div className="audit-row" key={row.id}><b>{row.action}</b><span>{row.resource_type} {row.resource_id || ''}</span><small>{formatDate(row.created_at)}</small></div>)}</section></>}
     </>}</> : <section className="panel"><Empty title="Access denied" body="The administration workspace requires a monitoring officer or administrator role." /></section>;
 
-  return <div className={`workspace theme-${theme} portal-${portalKey} ${navCollapsed ? 'nav-collapsed' : ''} ${page === 'Home' ? 'social-mode' : ''}`}>
-    {menuOpen && <button className="sidebar-scrim" aria-label="Close portal navigation" onClick={() => setMenuOpen(false)} />}
-    <aside className={`sidebar ${menuOpen ? 'mobile-open' : ''}`}>
-      <Brand />
-      <button className="sidebar-collapse" onClick={() => setNavCollapsed((value) => !value)} aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'} title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}>{navCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}</button>
-      <div className="portal-sidebar-head"><small>SECURE WORKSPACE</small><b>{portalTitle}</b><span>{portalMeta.subtitle}</span></div>
-      <small className="nav-label">{portalMeta.section}</small>
-      <nav className="portal-nav" aria-label={`${portalTitle} navigation`}>
-        {administrationNav.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={`nav-item ${page === targetPage ? 'active' : ''}`} onClick={() => { setPage(targetPage); setMenuOpen(false); }}><Icon size={17} /><span>{label}</span>{targetPage === 'Alerts' && unreadCount > 0 && <span className="nav-count">{unreadCount}</span>}</button>)}
-      </nav>
-      <div className="sidebar-bottom"><button className="user-mini profile-shortcut" onClick={() => { setPage('My profile'); setMenuOpen(false); }} aria-label="Open my profile"><div className="avatar">{pictureUrl ? <img src={pictureUrl} alt="" /> : user.full_name.slice(0, 1).toUpperCase()}</div><div><b><VerifiedName name={user.full_name} identityStatus={user.identity_status} /></b><small>{user.role.replaceAll('_', ' ')}</small></div></button><button className="nav-item signout" onClick={signOut}><LogOut size={16} /><span>Sign out</span></button></div>
-    </aside>
-    <main className="main-content"><header className="topbar"><button className="nav-menu-button" title="Open portal navigation" aria-label="Open portal navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><Menu size={19} /></button><div className="crumb"><small>FLOOD GATE</small><span>/</span><small>{activeNavItem?.label || page}</small></div><div className="workspace-command-search"><Search size={15} /><input aria-label="Search workspace features" placeholder="Search features…" value={commandQuery} onFocus={() => setCommandSearchOpen(true)} onBlur={() => window.setTimeout(() => setCommandSearchOpen(false), 150)} onChange={(event) => { setCommandQuery(event.target.value); setCommandSearchOpen(true); }} onKeyDown={(event) => { if (event.key === 'Escape') { setCommandSearchOpen(false); setCommandQuery(''); } else if (event.key === 'Enter' && commandMatches[0]) { setPage(commandMatches[0].page); setCommandSearchOpen(false); setCommandQuery(''); } }} />{commandSearchOpen && <div className="workspace-search-results" role="listbox">{commandMatches.map((item) => <button key={item.page} role="option" aria-selected="false" onMouseDown={(event) => event.preventDefault()} onClick={() => { setPage(item.page); setCommandSearchOpen(false); setCommandQuery(''); }}><item.icon size={15} /><span>{item.label}</span><small>Open</small></button>)}{!commandMatches.length && <p>No matching workspace feature.</p>}</div>}</div><div className="top-actions"><span className="role-pill">{portalTitle}</span><button className="theme-button" aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setTheme((old) => old === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>{portalKey === 'public' && <button className="profile-button" title="Open alerts and preferences" onClick={() => setPage('Alerts')}><Bell size={17} />{unreadCount > 0 && <i />}</button>}</div></header>
-      <div className="page-container">{notice && <div className="toast success" role="status">{notice}<button onClick={() => setNotice('')}><X size={15} /></button></div>}{error && <div className="toast failure" role="alert">{error}<button onClick={() => setError('')}><X size={15} /></button></div>}{content}<footer className="app-footer">FLOOD GATE · Provider source and data freshness are shown with environmental information. Follow official emergency authority directions.</footer></div>
-    </main>
-    <nav className="mobile-module-nav" aria-label="Primary modules">{mobileNavItems.map(({ page: targetPage, label, icon: Icon }) => <button key={targetPage} className={page === targetPage ? 'active' : ''} onClick={() => { setPage(targetPage); setMenuOpen(false); }} aria-current={page === targetPage ? 'page' : undefined}><Icon size={18} /><span>{targetPage === 'API Management' ? 'APIs' : label}</span></button>)}<button onClick={() => setMenuOpen(true)} aria-label="Open all modules"><MoreHorizontal size={19} /><span>More</span></button></nav>
+  return <div className="workspace theme-dark social-mode">
+    {notice && <div className="toast success" role="status">{notice}<button onClick={() => setNotice('')}><X size={15} /></button></div>}
+    {error && <div className="toast failure" role="alert">{error}<button onClick={() => setError('')}><X size={15} /></button></div>}
+    <SocialHome
+      api={api}
+      user={user}
+      flash={flash}
+      showError={showError}
+      onRequestAuth={requestGuestAuth}
+      onUserUpdated={setUser}
+      onDeactivate={deactivateAccount}
+      onOpenWorkspace={(target = 'Dashboard') => setPage(target)}
+      onSignOut={signOut}
+      activeWorkspace={page}
+      workspaceContent={content}
+      toolItems={administrationNav.filter((item) => !['Home', 'My profile'].includes(item.page))}
+    >
     {identityReview && <div className="identity-dialog-backdrop" role="presentation" onMouseDown={() => setIdentityReview(null)}><section className="identity-review-dialog" role="dialog" aria-modal="true" aria-labelledby="identity-dialog-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="profile-card-kicker">PRIVATE IDENTITY REVIEW</span><h2 id="identity-dialog-title"><VerifiedName name={identityReview.user.full_name} identityStatus={identityReview.user.identity_status} /></h2><p>{identityReview.user.email} · ID {identityReview.documents.national_id_number}</p></div><button className="icon-button" aria-label="Close identity review" onClick={() => setIdentityReview(null)}><X size={17} /></button></header><div className="identity-review-images">{[['Front of national ID', identityReview.documents.front_image], ['Back of national ID', identityReview.documents.back_image], ...(identityReview.documents.selfie_image ? [['Captured identity selfie', identityReview.documents.selfie_image]] : [])].map(([label, image]) => <figure key={label}><img src={`data:${image.mime_type};base64,${image.data_base64}`} alt={label} /><figcaption>{label}{label === 'Captured identity selfie' && identityReview.documents.selfie_received_at ? ` · received ${formatDate(identityReview.documents.selfie_received_at)}` : ''}</figcaption></figure>)}</div>{!identityReview.documents.selfie_image && <p className="notice-line">This older identity submission has no selfie. It was received before live selfie capture was added.</p>}<p className="muted">Compare the selfie to the ID photo manually. The system does not perform automated face matching or liveness detection.</p><label className="field">Review note<textarea rows="2" maxLength="1000" value={identityNotes} onChange={(event) => setIdentityNotes(event.target.value)} placeholder="Required when rejecting; otherwise optional." /></label><footer><span>Document access and decision are recorded in the audit log.</span><div><button className="secondary" disabled={identityBusy || !identityNotes.trim()} onClick={() => submitIdentityReview('rejected')}>Reject</button><button className="primary" disabled={identityBusy} onClick={() => submitIdentityReview('verified')}>Mark verified</button></div></footer></section></div>}
+    </SocialHome>
   </div>;
 }
 
